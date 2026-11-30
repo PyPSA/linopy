@@ -146,6 +146,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 *I/O*
 
+- SCIP: a solve through an LP file no longer fails with `SCIP: read error!` when a binary variable is used in no constraint and not in the objective. Such a variable is now also written to the `bounds` section. ([\#1180](https://github.com/PyPSA/linopy/issues/1180))
 - GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - `to_netcdf` handles timezone-aware datetimes in indexes, coordinates and `Model.parameters`. ([\#1021](https://github.com/PyPSA/linopy/pull/1021))
 - Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write.

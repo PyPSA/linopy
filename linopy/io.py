@@ -303,15 +303,39 @@ def _zero_objective_term(m: Model) -> pl.DataFrame:
     return pl.DataFrame({"coeffs": np.zeros(len(vars)), "vars": vars})
 
 
+def _written_variables_tracker(m: Model) -> np.ndarray | None:
+    """
+    A boolean flag per variable label, to mark the variables written to a file.
+
+    ``None`` if no binary variable has the implied (0, 1) bounds, as only
+    those stay out of the bounds section and need the flags (see
+    [`bounds_to_file`][linopy.io.bounds_to_file]).
+    """
+    if all(_binary_has_nondefault_bounds(m.variables[n]) for n in m.variables.binaries):
+        return None
+    return np.zeros(m._xCounter, dtype=bool)
+
+
+def _mark_written(written: np.ndarray | None, labels: Any) -> None:
+    """Flag the variable ``labels`` as written; negative labels are ignored."""
+    if written is None:
+        return
+    labels = np.asarray(labels)
+    written[labels[labels >= 0]] = True
+
+
 def objective_to_file(
     m: Model,
     f: BufferedWriter,
     variable_scaling: np.ndarray | None,
     progress: bool = False,
     explicit_coordinate_names: bool = False,
+    written: np.ndarray | None = None,
 ) -> None:
     """
     Write out the objective of a model to a lp file.
+
+    ``written`` flags the variable labels that appear in the section.
     """
     if progress:
         logger.info("Writing objective.")
@@ -323,7 +347,9 @@ def objective_to_file(
     sense = m.objective.sense
     f.write(f"{sense}\n\nobj:\n\n".encode())
     if m.objective.expression.is_constant:
-        objective_write_linear_terms(f, _zero_objective_term(m), print_variable)
+        df = _zero_objective_term(m)
+        _mark_written(written, df["vars"])
+        objective_write_linear_terms(f, df, print_variable)
         return
     df = m.objective.to_polars()
 
@@ -331,10 +357,13 @@ def objective_to_file(
         df = _scale_objective_dataframe(df, variable_scaling, m.objective.scaling)
         if df.is_empty():
             df = _zero_objective_term(m)
+        _mark_written(written, df["vars"])
         objective_write_linear_terms(f, df, print_variable)
 
     elif m.is_quadratic:
         df = _scale_objective_dataframe(df, variable_scaling, m.objective.scaling)
+        for column in ("vars1", "vars2"):
+            _mark_written(written, df[column])
         objective_write_linear_terms(f, linear_part(df), print_variable)
 
         quads = df.filter(pl.col("vars1").ne(-1) & pl.col("vars2").ne(-1))
@@ -359,19 +388,33 @@ def bounds_to_file(
     progress: bool = False,
     slice_size: int = 2_000_000,
     explicit_coordinate_names: bool = False,
+    written: np.ndarray | None = None,
 ) -> None:
     """
     Write out variables of a model to a lp file.
+
+    Binary variables with the implied (0, 1) bounds are left out, except
+    those not flagged in ``written``, i.e. used in no constraint and not in
+    the objective. They would otherwise first appear in the binary section,
+    which SCIP's LP reader rejects as an unknown variable.
     """
+    binaries = {
+        n: _binary_has_nondefault_bounds(m.variables[n]) for n in m.variables.binaries
+    }
+    unused: dict[str, np.ndarray] = {}
+    if written is not None:
+        for n, nondefault in binaries.items():
+            labels = m.variables[n].labels.values.ravel()
+            labels = labels[labels >= 0]
+            labels = labels[~written[labels]]
+            if not nondefault and labels.size:
+                unused[n] = labels
+
     names = (
         list(m.variables.continuous)
         + list(m.variables.integers)
         + list(m.variables.semi_continuous)
-        + [
-            n
-            for n in m.variables.binaries
-            if _binary_has_nondefault_bounds(m.variables[n])
-        ]
+        + [n for n, nondefault in binaries.items() if nondefault or n in unused]
     )
     if not len(list(names)):
         return
@@ -392,6 +435,8 @@ def bounds_to_file(
         var = m.variables[name]
         for var_slice in var.iterate_slices(slice_size):
             df = var_slice.to_polars()
+            if name in unused:
+                df = df.filter(pl.col("labels").is_in(unused[name]))
             if variable_scaling is not None:
                 df = _scale_bounds_dataframe(df, variable_scaling)
 
@@ -590,12 +635,15 @@ def indicator_constraints_to_file(
     f: BufferedWriter,
     variable_scaling: np.ndarray,
     explicit_coordinate_names: bool = False,
+    written: np.ndarray | None = None,
 ) -> None:
     """
     Write indicator constraints to the s.t. section of an LP file.
 
     Indicator constraints appear in the Subject To section with the format:
     ``ic0: x0 = 1 -> +1.0 x1 <= 5.0``
+
+    ``written`` flags the variable labels that appear in the section.
     """
     if not len(m.constraints.indicator):
         return
@@ -630,6 +678,8 @@ def indicator_constraints_to_file(
             bvar_name = print_variable_scalar(binary_var_flat[i : i + 1])[0]
             valid = vars_flat[i] != -1
             var_names = print_variable_scalar(vars_flat[i][valid])
+            _mark_written(written, binary_var_flat[i : i + 1])
+            _mark_written(written, vars_flat[i][valid])
 
             terms = []
             for coeff, var_label, var_name in zip(
@@ -655,7 +705,13 @@ def constraints_to_file(
     progress: bool = False,
     slice_size: int = 2_000_000,
     explicit_coordinate_names: bool = False,
+    written: np.ndarray | None = None,
 ) -> None:
+    """
+    Write out the regular constraints of a model to a lp file.
+
+    ``written`` flags the variable labels that appear in the section.
+    """
     regular = m.constraints.regular
     if not len(regular):
         return
@@ -687,6 +743,7 @@ def constraints_to_file(
             df = part.to_polars(empty_var=empty_var)
             if df.height == 0:
                 continue
+            _mark_written(written, df["vars"])
             if scaled:
                 df = _scale_constraint_dataframe(
                     df, variable_scaling, constraint_scaling
@@ -742,6 +799,7 @@ def to_lp_file(
         start = time.time()
         variable_scaling = variable_scaling_lookup(m)
         active_variable_scaling = _non_identity(variable_scaling)
+        written = _written_variables_tracker(m)
 
         objective_to_file(
             m,
@@ -749,6 +807,7 @@ def to_lp_file(
             active_variable_scaling,
             progress=progress,
             explicit_coordinate_names=explicit_coordinate_names,
+            written=written,
         )
         constraints_to_file(
             m,
@@ -758,12 +817,14 @@ def to_lp_file(
             progress=progress,
             slice_size=slice_size,
             explicit_coordinate_names=explicit_coordinate_names,
+            written=written,
         )
         indicator_constraints_to_file(
             m,
             f=f,
             variable_scaling=variable_scaling,
             explicit_coordinate_names=explicit_coordinate_names,
+            written=written,
         )
         bounds_to_file(
             m,
@@ -772,6 +833,7 @@ def to_lp_file(
             progress=progress,
             slice_size=slice_size,
             explicit_coordinate_names=explicit_coordinate_names,
+            written=written,
         )
         binaries_to_file(
             m,

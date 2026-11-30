@@ -1162,6 +1162,47 @@ class TestLPBinaryBounds:
         m.to_file(fn)
         assert "bounds" not in fn.read_text()
 
+    def test_unused_binary_written_to_bounds(self, tmp_path: Path) -> None:
+        """A binary used nowhere is declared in the bounds section (#1180)."""
+        m = Model()
+        t = pd.RangeIndex(3, name="t")
+        used = m.add_variables(binary=True, coords=[t], name="used")
+        partly = m.add_variables(binary=True, coords=[t], name="partly")
+        unused = m.add_variables(binary=True, coords=[t], name="unused")
+        m.add_constraints(used.sum() + partly.isel(t=0) >= 1, name="c")
+        m.add_objective(used.sum())
+
+        fn = tmp_path / "binary_unused.lp"
+        m.to_file(fn)
+
+        bounds_section = fn.read_text().split("bounds")[1].split("binary")[0]
+        declared = {
+            int(line.split("x")[1].split()[0])
+            for line in bounds_section.splitlines()
+            if "x" in line
+        }
+        expected = {*partly.labels.values[1:], *unused.labels.values}
+        assert declared == expected
+        for label in expected:
+            assert f"+0.0 <=  x{label} <= +1.0" in bounds_section
+
+    @pytest.mark.skipif("scip" not in available_solvers, reason="SCIP not installed")
+    @pytest.mark.parametrize("objective", ["linear", "quadratic", "constant"])
+    def test_scip_reads_unused_binary(self, objective: str) -> None:
+        """SCIP's LP reader rejects a variable first seen in `binary` (#1180)."""
+        m = Model()
+        x = m.add_variables(lower=0, upper=10, name="x")
+        m.add_variables(binary=True, name="unused")
+        m.add_constraints(x >= 5, name="c")
+        m.add_objective(
+            {"linear": 1 * x, "quadratic": x * x, "constant": 0 * x}[objective]
+        )
+
+        status, condition = m.solve("scip", io_api="lp")
+
+        assert (status, condition) == ("ok", "optimal")
+        assert m.variables["unused"].solution.item() in (0, 1)
+
     def test_tightened_bounds_written(
         self, make_tightened_model: Callable[[], Model], tmp_path: Path
     ) -> None:
