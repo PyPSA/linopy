@@ -143,6 +143,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - `add_piecewise_formulation` no longer raises on a dimension labelled by tuples, e.g. `(period, timestep)` snapshots. ([\#1140](https://github.com/PyPSA/linopy/pull/1140))
 - The repr of a long expression shows the last terms of a `QuadraticExpression` after the `...` and prints the constant once. ([\#1023](https://github.com/PyPSA/linopy/pull/1023))
 - Expression methods that wrap xarray, e.g. `rename`, `assign_coords`, `sel` and `where`, keep the expression's name, like `Variable` methods. ([\#1213](https://github.com/PyPSA/linopy/pull/1213))
+- `from_long` and `Model.from_spec` match a polars or Arrow table against an object index by its values, e.g. pandas `Timestamp`s in an object index, instead of raising `InvalidOperationError`.
 
 *I/O*
 
