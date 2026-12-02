@@ -166,6 +166,39 @@ def test_a_table_leaving_a_coordinate_out_has_a_missing_row(
     np.testing.assert_array_equal(np.diag(values.values), [1.0, 2.0, 3.0])
 
 
+OMITTED = {
+    "t": table(COST, "cap"),
+    "f": pd.DataFrame({"t": [2, 0], "cap": [7.0, 5.0]}),
+    "f-and-t": pd.DataFrame({"cap": [4.0]}),
+}
+BROADCAST = {
+    "t": xr.DataArray(COST).expand_dims(t=T),
+    "f": xr.DataArray([5.0, np.nan, 7.0], coords={"t": T}).expand_dims(f=F),
+    "f-and-t": xr.full_like(CAP, 4.0),
+}
+OMITTED_SHAPES = {
+    f"{kind}-omits-{dims}": (wrap(OMITTED[dims]), BROADCAST[dims])
+    for dims in OMITTED
+    for kind, wrap in {
+        "pandas": lambda t: t,
+        "polars": polars,
+        "arrow": lambda t: ArrowStream(polars(t)),
+    }.items()
+}
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected"), OMITTED_SHAPES.values(), ids=OMITTED_SHAPES.keys()
+)
+def test_a_table_without_a_dim_column_holds_its_rows_along_that_dim(
+    program: Any, good: dict[str, Any], cap: Any, expected: xr.DataArray
+) -> None:
+    values, present = attach(program, {**good, "cap": cap}).read("cap")
+    assert values.dims == ("f", "t")
+    xr.testing.assert_equal(values, expected.transpose("f", "t").rename("cap"))
+    xr.testing.assert_equal(present, expected.notnull().transpose("f", "t"))
+
+
 DIMENSION_SHAPES = {
     "index": F,
     "list": list(F),
@@ -532,10 +565,20 @@ REFUSALS = [
         id="dense-duplicate-coordinate",
     ),
     pytest.param(
-        {"cap": table(COST, "cap")},
-        rf"parameter 'cap' arrived as a DataFrame with the columns \['f', 'cap'\], and "
-        rf"{EXACT_COLUMNS} \['f', 't', 'cap'\]",
-        id="table-missing-a-dim",
+        {"cap": CAP_TABLE[["f", "cap"]].rename(columns={"cap": "value"})},
+        rf"parameter 'cap'.*\['f', 'value'\].*{EXACT_COLUMNS} \['f', 't', 'cap'\], "
+        rf"less any of \['f', 't'\] it is constant over",
+        id="table-missing-a-dim-and-the-value",
+    ),
+    pytest.param(
+        {"cap": pd.DataFrame({"cap": [1.0, 2.0]})},
+        r"parameter 'cap' has more than one row for a coordinate",
+        id="table-of-no-dim-with-two-rows",
+    ),
+    pytest.param(
+        {"cap": pd.DataFrame({"t": [0, 0], "cap": [1.0, 2.0]})},
+        r"parameter 'cap' has more than one row for a coordinate: t=0 \(2 rows\)",
+        id="table-missing-a-dim-duplicate-row",
     ),
     pytest.param(
         {"cap": CAP_TABLE.rename(columns={"t": "q"})},

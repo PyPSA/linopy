@@ -626,3 +626,29 @@ def test_a_named_expression_is_framed_in_its_declared_order(
     spec = with_(yaml_dict(), expressions={"framed": body})
     folded = evaluate(spec, solved(spec, DISPATCH_DATA), "framed")["framed"]
     assert folded.dims == ("generator", "snapshot")
+
+
+P_MAX_SPEC = with_(
+    yaml_dict(), parameters={"p_max": {"dims": ["snapshot", "generator"]}}
+)
+P_MAX_FULL = pd.DataFrame(
+    {
+        "snapshot": [s for s in range(3) for _ in GENERATOR],
+        "generator": list(GENERATOR) * 3,
+        "p_max": [100.0, 200.0] * 3,
+    }
+)
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_table_without_a_dim_column_builds_as_its_full_table(build: Any) -> None:
+    full = build(P_MAX_SPEC, {**DISPATCH_DATA, "p_max": P_MAX_FULL})
+    lean = build(P_MAX_SPEC, DISPATCH_DATA)
+    assert_model_equal(lean, full)
+
+
+def test_a_table_without_a_dim_column_needs_a_row_per_label_of_the_others() -> None:
+    spec = with_(yaml_dict(), parameters={"cost": {"dims": ["snapshot", "generator"]}})
+    cost = DISPATCH_DATA["cost"].iloc[:1]
+    with pytest.raises(SpecDataError, match=r"parameter 'cost' at .*gas.*no row"):
+        Model.from_spec(spec, {**DISPATCH_DATA, "cost": cost})

@@ -372,8 +372,10 @@ def _pandas(obj: Any) -> Any:
     return obj
 
 
-def _check_table(what: str, df: Frame, columns: Sequence[str]) -> None:
-    """Refuse a table carrying labels in a named index, or whose columns are not exactly *columns*."""
+def _check_table(
+    what: str, df: Frame, columns: Sequence[str], omissible: Sequence[str] = ()
+) -> None:
+    """Refuse a table carrying labels in a named index, or whose columns are not *columns* less some of *omissible*."""
     named = (
         [n for n in df.index.names if n is not None]
         if isinstance(df, pd.DataFrame)
@@ -385,10 +387,17 @@ def _check_table(what: str, df: Frame, columns: Sequence[str]) -> None:
             f"columns, never in its index. Move them into columns with reset_index(), so that the "
             f"table has the columns {list(columns)}."
         )
-    if len(df.columns) != len(columns) or set(df.columns) != set(columns):
+    required = set(columns) - set(omissible)
+    if len(df.columns) != len(set(df.columns)) or not (
+        required <= set(df.columns) <= set(columns)
+    ):
+        omits = (
+            f", less any of {list(omissible)} it is constant over" if omissible else ""
+        )
         raise SpecDataError(
             f"{what} arrived as a DataFrame with the columns {list(df.columns)}, and it is read "
-            f"from exactly the columns {list(columns)}. Select them, e.g. table[{list(columns)}]."
+            f"from exactly the columns {list(columns)}{omits}. Select them, e.g. "
+            f"table[{list(columns)}]."
         )
 
 
@@ -513,6 +522,8 @@ def _rows_at(frame: Frame, columns: Sequence[str], mask: np.ndarray) -> list[tup
 
 def _coordinates_of(flat: np.ndarray, axes: Sequence[pd.Index]) -> list[tuple]:
     """The coordinates of the flat positions *flat* in the grid over *axes*."""
+    if not axes:
+        return [()] * len(flat)
     at = np.unravel_index(flat, tuple(len(i) for i in axes))
     return list(zip(*(index.take(i).tolist() for index, i in zip(axes, at))))
 
@@ -742,11 +753,13 @@ def _from_table(
     """
     A table of rows, one column per dim and the values under the parameter's name.
 
-    A coordinate the table leaves out is a missing row; a row holding no value
-    is refused, since it says the coordinate exists and denies it at once.
+    A dim without a column is one the values are constant over: each row
+    holds at every label of it. A coordinate the table leaves out is a missing
+    row; a row holding no value is refused, since it says the coordinate
+    exists and denies it at once.
     """
-    dims = declared.dims
-    _check_table(f"parameter '{name}'", df, [*dims, name])
+    _check_table(f"parameter '{name}'", df, [*declared.dims, name], declared.dims)
+    dims = [d for d in declared.dims if d in df.columns]
     for d in dims:
         unlabelled = _holes(df[d])
         if unlabelled.any():
@@ -776,23 +789,43 @@ def _from_table(
         pos, strays = _looked_up(f"parameter '{name}'", d, df[d], index)
         _refuse_strangers(name, d, strays, index)
         positions.append(pos)
-    at = _ravel(positions, [len(i) for i in onto.values()])
+    at = (
+        _ravel(positions, [len(i) for i in onto.values()])
+        if positions
+        else pl.Series(np.zeros(len(values), dtype=np.int64))
+    )
     if at.n_unique() != len(at):
         _refuse_duplicate_rows(name, at, onto)
-    return functools.partial(_on_grid, at, values, onto)
+    every = {d: coords[d] for d in declared.dims}
+    return functools.partial(_on_grid, at, values, onto, every)
 
 
 def _on_grid(
-    at: pl.Series, values: np.ndarray, onto: Mapping[str, pd.Index]
+    at: pl.Series,
+    values: np.ndarray,
+    onto: Mapping[str, pd.Index],
+    every: Mapping[str, pd.Index],
 ) -> Parameter:
     """
-    The *values* placed at the flat positions *at* of the grid *onto*, beside where a row is.
+    The *values* placed at the flat positions *at* of the grid *onto*, beside where a row is, broadcast over the rest of *every*.
 
-    One array the size of the grid is allocated, beside the mask of where a
-    row is: the grid of a table is its dims' full product, whatever few rows
-    it holds.
+    One array the size of the grid *onto* is allocated, beside the mask of
+    where a row is: the grid of a table is the full product of its dim
+    columns, whatever few rows it holds. A dim of *every* the table has no
+    column for is a read-only view along it, which allocates nothing.
     """
-    return Parameter(_scattered(at, values, onto), _present(at, onto))
+    parameter = Parameter(_scattered(at, values, onto), _present(at, onto))
+    rest = {d: index for d, index in every.items() if d not in onto}
+    if not rest:
+        return parameter
+    return Parameter(*(_spread(arr, rest, list(every)) for arr in parameter))
+
+
+def _spread(
+    arr: xr.DataArray, rest: Mapping[str, pd.Index], dims: list[str]
+) -> xr.DataArray:
+    """*arr* broadcast along the dims *rest*, its dims in the order *dims*."""
+    return arr.expand_dims(dict(rest)).transpose(*dims)
 
 
 def _scattered(

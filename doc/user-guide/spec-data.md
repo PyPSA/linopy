@@ -87,8 +87,9 @@ under its name, it is refused.
 **Parameters.** A parameter source is read for values, aligned onto the
 dimension members. A parameter over dimensions is
 
-- a table with exactly one column per dimension and the values in a column
-    named after the parameter, or
+- a table with one column per dimension and the values in a column named
+    after the parameter, where a dimension the values are constant over may
+    have no column: each row then holds at every label of it, or
 - a `DataArray` over the declared dimensions, in any order.
 
 A parameter over no dimension is one number (or a 0-d `DataArray`).
@@ -100,6 +101,11 @@ sources["cap"] = generators[["generator", "cap"]]
 sources["cost"] = pl.DataFrame(
     {"snapshot": [0, 0], "generator": ["g1", "g2"], "cost": [10.0, 20.0]}
 )
+```
+
+```python
+# cap: {dims: [snapshot, generator]}, the same capacity at every snapshot
+sources["cap"] = generators[["generator", "cap"]]
 ```
 
 A `Series`, a `dict`, a frame with its labels in the index or with a
