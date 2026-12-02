@@ -71,6 +71,9 @@ def _family(column: Column | pd.Index) -> str:
     if isinstance(dtype, pd.DatetimeTZDtype):
         return ZONED
     if not isinstance(dtype, pl.DataType) and dtype.kind == "O":
+        typed = column.infer_objects()
+        if typed.dtype.kind != "O":
+            return _family(typed)
         inferred = pd.api.types.infer_dtype(column)
         return INFERRED_FAMILIES.get(inferred, inferred)
     if not isinstance(dtype, pl.DataType) and dtype.kind in KIND_FAMILIES:
@@ -95,6 +98,8 @@ def _family(column: Column | pd.Index) -> str:
 
 
 def _as_polars(index: pd.Index) -> pl.Series:
+    if index.dtype == object:
+        index = index.infer_objects()
     if isinstance(index, pd.DatetimeIndex) and index.tz is not None:
         return pl.Series(index.asi8).cast(pl.Datetime(index.unit, "UTC"))
     if _family(index) == "date":

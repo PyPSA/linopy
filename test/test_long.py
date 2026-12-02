@@ -298,6 +298,18 @@ KEY_DTYPES: dict[str, tuple[Column, pd.Index, list[float] | tuple[type, str]]] =
         MIDNIGHT,
         [np.nan, 1],
     ),
+    "object-index-datetime": (MS, MIDNIGHT.astype(object), [1, np.nan]),
+    "object-index-int": (
+        pl.Series([20]),
+        pd.Index([10, 20], dtype=object),
+        [np.nan, 1],
+    ),
+    "object-index-tz": (
+        MS.dt.replace_time_zone("UTC"),
+        BERLIN.astype(object),
+        [np.nan, 1],
+    ),
+    "object-index-tz-naive": (MS, BERLIN.astype(object), NO_MATCH),
     "mixed-index": (pl.Series(["p"]), MIXED, [1, np.nan]),
     "mixed-index-pandas": (pd.Series([1]), MIXED, [np.nan, 1]),
     "mixed-index-stray": (pl.Series(["1"]), MIXED, NOT_IN),
