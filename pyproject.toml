@@ -57,7 +57,7 @@ docs = [
     "mkdocstrings-python==2.0.10",
     "mkdocs-jupyter==0.27.0; python_version >= '3.12'",
     "mkdocs-redirects==1.2.3",
-    "ipython==9.17.1",
+    "ipython==9.19.1",
     "ipykernel==7.4.0",
     "gurobipy>=13.0.0",
     "matplotlib==3.11.2",
