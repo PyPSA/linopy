@@ -189,6 +189,20 @@ def test_dimension_shapes_keep_source_order(
     assert list(coords) == ["f", "g", "t"]
 
 
+@pytest.mark.parametrize(
+    "labels", [[], pl.DataFrame({"c": pl.Series([], dtype=pl.String)})]
+)
+def test_an_empty_dimension_reads_an_empty_arrow_relation(labels: Any) -> None:
+    spec = {
+        "dimensions": {"e": {}, "c": {}},
+        "relations": {"c_e": {"key": "c", "values": "e", "missing": "absent"}},
+    }
+    empty = pl.Series([], dtype=pl.String)
+    rows = ArrowStream(pl.DataFrame({"c": empty, "e": empty}))
+    attached = attach(lower(spec), {"e": ["a"], "c": labels, "c_e": rows})
+    assert attached.coords["c"].empty
+
+
 def test_a_table_column_gives_a_dimension_through_unique(
     program: Any, good: dict[str, Any]
 ) -> None:
