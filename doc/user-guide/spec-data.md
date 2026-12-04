@@ -130,12 +130,13 @@ with mathspec's semantics: an unnamed key column is joined on and kept, and
 of a relation keyed by the stepped dimension alone.
 
 **Multi-dimensions.** A dimension declared `over: [unit, bus]` lists the
-combinations of its members that exist. Its source is a table with exactly
-one column per member and one row per combination, or a `pandas.MultiIndex`
-whose level names are the members. Every label must be a member of its
-column's dimension, and each combination appears once. linopy labels the
-dimension with tuples of member labels, in the order of the members sorted by
-name, so `connection` above has labels such as `("b1", "u1")`:
+tuples of member labels that exist. Its source is a table with exactly one
+column per member and one row per tuple, or a `pandas.MultiIndex` whose level
+names are the members. Every label must be a label of its member, and each
+tuple appears once; under `missing: refused` every combination of member labels
+needs a row. linopy labels the dimension with tuples of member labels, in the
+order of the members sorted by name, so `connection` below has labels such as
+`("b1", "u1")`:
 
 ```python
 # connection: {over: [unit, bus]}
@@ -144,15 +145,36 @@ sources["connection"] = pd.DataFrame({"unit": ["u1", "u1"], "bus": ["b1", "b2"]}
 sources["efficiency"] = pd.DataFrame(
     {"unit": ["u1"], "bus": ["b2"], "snapshot": [0], "efficiency": [0.9]}
 )
+# zone_of: {key: connection, values: zone}
+sources["zone_of"] = pd.DataFrame({"unit": ["u1"], "bus": ["b2"], "zone": ["z1"]})
 ```
 
-A table over a multi-dimension carries the member columns in its place, and a
-row at a combination the dimension does not list is refused. A grid is a
-`DataArray` over the tuple labels, or one stacked over the members with
-`DataArray.stack(connection=["unit", "bus"])`. `sum(x, over=unit)` groups the
-listed combinations and builds no grid over every combination of the members.
-A sum through a relation on a member, and a constraint or a `where:` over the
-members, read a multi-dimension on that grid.
+A parameter or relation table over a multi-dimension carries the member
+columns in its place, and a row at a tuple the dimension does not list is
+refused. A relation column over a multi-dimension has the name of the
+dimension, and no other column of the relation has the name of a member. A
+grid is a `DataArray` over the tuple labels, or one stacked over the members
+with `DataArray.stack(connection=["unit", "bus"])`.
+
+The dimension is also a relation of its own name, keyed by itself with one
+value column per member, which takes its rows from the labels and reads no
+table. A spec reads a member through it, as the language reference of
+[mathspec](https://mathspec.readthedocs.io) describes:
+
+| Written                                          | Result                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------- |
+| `at(capacity, by=connection[unit])`              | the capacity of the unit of each connection                |
+| `sum(flow, over=connection, by=connection[bus])` | the flows of each bus, added over its connections          |
+| `at(flow, by=connection[unit, bus])`             | `flow` spread onto `unit` and `bus`, absent off the tuples |
+
+A spread builds a grid over every combination of the members. A sum of a
+spread over a member, `sum(at(flow, by=connection[unit, bus]), over=unit)`, is
+built as the sum through the relation that it equals and takes no such grid.
+
+**Aliases.** A dimension declared `from_region: {alias: region}` has the
+labels of `region` and takes no source; labels given under its key must equal
+those of `region`. It is also the relation `{key: from_region, values: region}`
+that sends each label to itself, and reads no table.
 
 !!! note
 

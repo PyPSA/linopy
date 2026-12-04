@@ -48,6 +48,7 @@ from linopy.spec.evaluator import (
     _through,
     evaluate,
     refuse_made,
+    through_spread,
 )
 from linopy.spec.where import looked_up
 
@@ -525,11 +526,11 @@ class Evaluator:
         return Table(dims, blocks, const, table.zero)
 
     def summed(self, node: ms.Sum, ctx: Context) -> Table:
+        node, inner = through_spread(node, ctx)
         operand = node.operand
         join = (
             operand if isinstance(operand, ms.Join) and operand.columns.axes else None
         )
-        inner = widened(node, ctx)
         if join is not None:
             inner = widened(join, inner)
             table = self.through(self.table(join.operand, inner), join.columns)
@@ -582,13 +583,16 @@ class Evaluator:
         if not len(relation):
             raise Unsupported("a lookup through an empty relation")
         on = _positions(relation, {columns.dim(r): r for r in columns.joined})
-        add = _positions(relation, dict(zip(relation.key_dims, relation.declared.key)))
+        landed = columns.grouped if columns.spreads else relation.declared.key
+        add = _positions(relation, {columns.dim(r): r for r in landed})
         blocks = tuple(self.matched(b, on, add, drop=on) for b in table.blocks)
         const = table.const
         if const is not None:
             const = self.read(self.full(const, table.dims), columns)
-        elif not bool(relation.defined.all()):
-            const = xr.DataArray(0.0).where(relation.defined)
+        else:
+            held = relation.rows(landed) >= 0 if columns.spreads else relation.defined
+            if not bool(held.all()):
+                const = xr.DataArray(0.0).where(held)
         dims = _union([d for d in table.dims if d not in on], add)
         return Table(dims, blocks, const, table.homogeneous)
 

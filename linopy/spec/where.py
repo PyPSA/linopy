@@ -149,12 +149,18 @@ def looked_up(arr: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
 
     *arr* is read along each dimension *columns* joins on: at the label a
     value column holds, and along a key column it carries at the key's own label.
+    A call that spreads reads *arr* at the one row holding each combination
+    of member labels, and is absent where no row holds it.
     """
     table = ctx.relations[columns.name]
+    onto = columns.grouped_dims if columns.spreads else table.key_dims
     if not len(table):
         along = tuple(columns.dim(role) for role in columns.joined)
-        onto = {d: ctx.coords[d] for d in table.key_dims}
-        return operators.nothing_read(arr, along, onto)
+        return operators.nothing_read(arr, along, {d: ctx.coords[d] for d in onto})
+    if columns.spreads:
+        rows = table.rows(columns.grouped)
+        read = xr.DataArray(np.maximum(rows.values, 0), dims=rows.dims)
+        return operators.at(arr, {columns.joined_dims[0]: read}, rows >= 0)
     present = table.defined
     positions = {}
     for role in columns.joined:
