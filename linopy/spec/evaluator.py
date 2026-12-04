@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import functools
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from typing import TypeAlias, TypeVar, assert_never, cast
 
 import numpy as np
 import xarray as xr
 from mathspec import program as ms
 
+from linopy.constants import FACTOR_DIM
 from linopy.expressions import LinearExpression, QuadraticExpression
-from linopy.spec import frames, operators
-from linopy.spec.context import Array, Context, Term, Value, as_expression
+from linopy.spec import operators
+from linopy.spec.context import (
+    Array,
+    Context,
+    Term,
+    Value,
+    as_expression,
+    is_empty,
+    widened,
+)
 from linopy.spec.errors import SpecDataError, first_coordinates
 from linopy.spec.where import admitted, evaluate_where, groups_of, looked_up
 from linopy.variables import Variable
@@ -36,7 +46,9 @@ def fold(name: str, ctx: Context) -> xr.DataArray:
     refuse_holes(f"expression '{name}'", [declared.expression], ctx)
     value = evaluate(declared.expression, ctx)
     if isinstance(value, xr.DataArray):
-        return without_strays(value).rename(name).transpose(*declared.dims, ...)
+        return (
+            without_strays(value).rename(name).transpose(*ctx.frame(declared.dims), ...)
+        )
     return xr.DataArray(float(cast(float, value)), name=name)
 
 
@@ -69,6 +81,8 @@ def _evaluated(node: ms.Expression, ctx: Context) -> Value:
         return _dual(node.constraint, ctx)
     if isinstance(node, ms.ParameterReference):
         return ctx.parameter(node.name).values
+    if not ctx.solved and _sums_nothing(node, ctx) and ms.carries_variable(node):
+        return _nothing_summed(node, ctx)
     if isinstance(node, ms.Negate):
         return -evaluate(node.operand, ctx)
     if isinstance(node, _Binary):
@@ -76,20 +90,57 @@ def _evaluated(node: ms.Expression, ctx: Context) -> Value:
     if isinstance(node, ms.Sum):
         return _sum(node, ctx)
     if isinstance(node, ms.Join):
-        return looked_up(_operand(node.operand, ctx), node.columns, ctx)
-    if isinstance(node, ms.Reframe):
-        return frames.reframed(_operand(node.operand, ctx), node.dims, ctx)
+        return looked_up(_operand(node.operand, widened(node, ctx)), node.columns, ctx)
     if isinstance(node, ms.Translate):
-        return _moved(node, _operand(node.operand, ctx), ctx, node.fill)
+        return _moved(node, _operand(node.operand, widened(node, ctx)), ctx, node.fill)
     if isinstance(node, ms.WindowSum):
-        return _moved(node, _operand(node.operand, ctx), ctx, None)
+        return _moved(node, _operand(node.operand, widened(node, ctx)), ctx, None)
     if isinstance(node, ms.Cases):
-        regions = (
-            _in_region(evaluate(region.value, ctx), evaluate_where(region.when, ctx))
-            for region in node.regions
-        )
-        return functools.reduce(lambda a, b: operator.add(*_paired(a, b)), regions)
+        return _cases(node, ctx)
     assert_never(node)
+
+
+def _sums_nothing(node: ms.Expression, ctx: Context) -> bool:
+    """Whether *node* is over a dimension without a coordinate, or sums an operand that is."""
+    return is_empty((node.operand if isinstance(node, ms.Sum) else node).dims, ctx)
+
+
+def _nothing_summed(node: ms.Expression, ctx: Context) -> LinearExpression:
+    """
+    A term over a dimension without a coordinate, or a sum of one: the constant zero.
+
+    No term under it is built, but what it reads beside its terms is evaluated
+    all the same, so its data is read, checked and refused as anywhere else.
+    """
+    _data_under(node, ctx)
+    return operators.constant_term(ctx.model, _zeros(node, ctx))
+
+
+def _data_under(node: ms.Expression, ctx: Context) -> None:
+    """
+    Evaluate what *node* reads beside its terms: the operands that hold no
+    variable, the conditions of its cases, the amount and partition of a
+    shift or window. A use of every other operand is consumed unbuilt.
+    """
+    if isinstance(node, ms.Cases):
+        for region, rows in _regions(node, ctx):
+            _data_of(region.value, _narrowed(ctx, rows))
+        return
+    if isinstance(node, ms.Translate | ms.WindowSum):
+        _partition(node.partition, ctx)
+        _amount(_amount_of(node), ctx)
+    inner = widened(node, ctx)
+    for operand in ms.children(node):
+        _data_of(operand, inner)
+
+
+def _data_of(operand: ms.Expression, ctx: Context) -> None:
+    """Evaluate *operand* if it holds no variable, else what it reads beside its terms."""
+    if not ms.carries_variable(operand):
+        evaluate(operand, ctx)
+        return
+    ctx.memo.used(operand)
+    _data_under(operand, ctx)
 
 
 def _sum(
@@ -100,19 +151,17 @@ def _sum(
     the operand through the relation, the plain ones by summing them away.
     *of* evaluates an operand, :func:`evaluate` when not given.
     """
-    value = functools.partial(_operand, ctx=ctx) if of is None else of
     operand = node.operand
+    join = operand if isinstance(operand, ms.Join) and operand.columns.axes else None
+    inner = widened(node, ctx)
+    if join is not None:
+        inner = widened(join, inner)
+    value = functools.partial(_operand, ctx=inner) if of is None else of
     plain = [axis.dimension for axis in node.over if axis.column is None]
-    if isinstance(operand, ms.Join) and operand.columns.axes:
-        summed = _through(value(operand.operand), operand.columns, ctx)
-    elif isinstance(operand, ms.Reframe) and (
-        spread := frames.scattering(operand.dims, operand.operand.dims, ctx)
-    ):
-        summed = frames.scattered_sum(value(operand.operand), spread, plain, ctx)
-        members = ctx.program.dimensions[spread].over
-        plain = [d for d in plain if d not in members]
-    else:
+    if join is None:
         summed = value(operand)
+    else:
+        summed = _through(value(join.operand), join.columns, ctx)
     for dimension in plain:
         summed = operators.sum_over(summed, dimension)
     return summed
@@ -120,15 +169,15 @@ def _sum(
 
 def _through(array: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
     """*array* summed through the rows of the relation *columns* name, joined and grouped as the call says."""
-    rows = ctx.relations[columns.name].rows
-    joined = {columns.dim(r): rows[r].to_numpy() for r in columns.joined}
-    grouped = {columns.dim(r): rows[r].to_numpy() for r in columns.grouped}
+    table = ctx.relations[columns.name]
+    joined = {columns.dim(r): table.labels(r) for r in columns.joined}
+    grouped = {columns.dim(r): table.labels(r) for r in columns.grouped}
     onto = {d: ctx.coords[d] for d in grouped}
     return operators.grouped_sum(array, joined, grouped, onto)
 
 
 def _variable(name: str, ctx: Context) -> Value:
-    variable = ctx.model.variables[name]
+    variable = ctx.model.variables[ctx.rename(name)]
     missing = ctx.program.variables[name].missing
     if not ctx.solved:
         return variable if missing == "absent" else variable.fillna(missing)
@@ -152,11 +201,12 @@ def _dual(constraint: str, ctx: Context) -> xr.DataArray:
             f"the dual of constraint '{constraint}' has no symbolic form, read `.solution`"
         )
     built = ctx.model.constraints.data
+    renamed = ctx.rename(constraint)
     reported: xr.DataArray | None = None
-    if constraint in built:
-        reported = built[constraint]._dual
+    if renamed in built:
+        reported = built[renamed]._dual
     elif any(c._dual is not None for c in built.values()):
-        dims = ctx.program.constraints[constraint].dims
+        dims = ctx.frame(ctx.program.constraints[constraint].dims)
         shape = [len(ctx.coords[d]) for d in dims]
         coords = {d: ctx.coords[d] for d in dims}
         reported = xr.DataArray(np.full(shape, np.nan), coords, dims=dims)
@@ -197,10 +247,12 @@ def _combine(node: _Binary, ctx: Context) -> Value:
     left, right = evaluate(first, ctx), evaluate(second, ctx)
     kind = type(node).__name__.lower()
     if isinstance(left, Term) or isinstance(right, Term):
+        left, right = _off_rows(left, ctx), _off_rows(right, ctx)
         if isinstance(node, ms.Add):
             a, b = constant_of(left), constant_of(right)
             refuse_made(kind, (node,), op, a, b, ctx)
-        return op(*_paired(left, right))
+        made = op(*_paired(left, right))
+        return _without_dead_terms(made) if isinstance(node, ms.Multiply) else made
     if not isinstance(left, xr.DataArray) and not isinstance(right, xr.DataArray):
         return op(left, right)
     a, b = xr.DataArray(left), xr.DataArray(right)
@@ -212,6 +264,42 @@ def _combine(node: _Binary, ctx: Context) -> Value:
                 f"coordinates, so the data was attached against other labels than the model was built on."
             )
     return refuse_made(kind, (node,), op, a, b, ctx)
+
+
+def _without_dead_terms(made: Value) -> Value:
+    """
+    A quadratic *made* whose terms the data zeroes throughout, as its constant.
+
+    A quadratic has no sparse (CSR) backing, so one left standing densifies
+    every sparse term it meets; its constant is built on the model's store.
+    """
+    if not isinstance(made, QuadraticExpression):
+        return made
+    data = made.data
+    live = (data.coeffs != 0) & (data.vars != -1).any(FACTOR_DIM)
+    if bool(live.any()):
+        return made
+    return LinearExpression.from_constant(made.model, data.const)
+
+
+def _off_rows(value: Value, ctx: Context) -> Value:
+    """*value* with an infinity no built row reads set to zero, so a term's zero there does not make a NaN that core linopy refuses."""
+    if (
+        ctx.rows is None
+        or not isinstance(value, xr.DataArray)
+        or value.dtype.kind not in "fc"
+    ):
+        return value
+    infinite = np.isinf(value)
+    if not bool(infinite.any()):
+        return value
+    other = [d for d in ctx.rows.dims if d not in value.dims]
+    read = ctx.rows.any(other) if other else ctx.rows
+    off = infinite & ~read
+    if not bool(off.any()):
+        return value
+    ctx.memo.masked += 1
+    return value.where(~off, 0.0)
 
 
 def _paired(left: Value, right: Value) -> tuple[Value, Value]:
@@ -239,13 +327,20 @@ def refuse_made(
     left: xr.DataArray,
     right: xr.DataArray,
     ctx: Context,
+    widen: Callable[[xr.DataArray], xr.DataArray] | None = None,
 ) -> xr.DataArray:
-    """*op* of *left* and *right*, refused wherever it is not finite though both are present, the parameters *nodes* read named."""
-    made = cast(xr.DataArray, op(left, right))
+    """
+    *op* of *left* and *right*, refused wherever it is not finite though both
+    are present, the parameters *nodes* read named. *widen* puts the refused
+    coordinates on the rows of the expression the operands stand in for.
+    """
+    made = cast(xr.DataArray, operators.binary(op, left, right))
     if made.dtype.kind not in "fc" or bool(np.isfinite(made.values).all()):
         return made
     nan_made = made.isnull() & left.notnull() & right.notnull()
     bad = nan_made | (np.isinf(made) & _finite(left) & _finite(right))
+    if widen is not None:
+        bad = widen(bad)
     if ctx.rows is not None and bool(bad.any()):
         ctx.memo.masked += 1
         bad = bad & ctx.rows
@@ -285,6 +380,42 @@ def _in_region(value: Value, rows: xr.DataArray) -> Value:
     if isinstance(value, float | int):
         return rows * value
     return as_expression(value).where(rows, 0)
+
+
+def _cases(node: ms.Cases, ctx: Context) -> Value:
+    """
+    The cases of *node* added up, each its value where it applies and a hard
+    zero elsewhere.
+
+    A case's value is evaluated and checked only where it applies. A case
+    that applies nowhere is not evaluated, as its value is never read: a
+    zero over the dimensions of *node* stands in for it.
+    """
+    parts = [
+        _in_region(evaluate(region.value, _narrowed(ctx, rows)), rows)
+        for region, rows in _regions(node, ctx)
+    ]
+    if len(parts) < len(node.regions):
+        parts.append(_zeros(node, ctx))
+    total = functools.reduce(lambda a, b: operator.add(*_paired(a, b)), parts)
+    if not ctx.solved and ms.carries_variable(node) and isinstance(total, xr.DataArray):
+        return operators.constant_term(ctx.model, total)
+    return total
+
+
+def _regions(node: ms.Cases, ctx: Context) -> Iterator[tuple[ms.Region, xr.DataArray]]:
+    """The cases of *node* that apply somewhere, each with where it applies; a use of every other is consumed unread."""
+    for region in node.regions:
+        rows = evaluate_where(region.when, ctx)
+        if bool(rows.any()):
+            yield region, rows
+        else:
+            ctx.memo.skipped(region.value)
+
+
+def _narrowed(ctx: Context, rows: xr.DataArray) -> Context:
+    """*ctx* checking only the rows *rows* keeps of the ones it checks, so a case's value is refused only where it applies, as :func:`_marks` reads it."""
+    return replace(ctx, rows=rows if ctx.rows is None else ctx.rows & rows)
 
 
 def _amount(amount: int | str, ctx: Context) -> operators.Amount:
@@ -421,7 +552,7 @@ def _marks(
     if isinstance(node, ms.ParameterReference):
         return _parameter_marks(node, name, holes, ctx)
     if isinstance(node, ms.VariableReference):
-        labels = ctx.model.variables[node.name].labels
+        labels = ctx.model.variables[ctx.rename(node.name)].labels
         zeros = xr.zeros_like(labels, dtype=float)
         if ctx.program.variables[node.name].missing != "absent":
             return zeros
@@ -439,8 +570,6 @@ def _marks(
         return cast(xr.DataArray, _sum(node, ctx, lambda o: of(o).fillna(0.0)))
     if isinstance(node, ms.Join):
         return cast(xr.DataArray, looked_up(of(node.operand), node.columns, ctx))
-    if isinstance(node, ms.Reframe):
-        return cast(xr.DataArray, frames.reframed(of(node.operand), node.dims, ctx))
     if isinstance(node, ms.Translate | ms.WindowSum):
         operand = of(node.operand)
         if isinstance(node, ms.WindowSum):

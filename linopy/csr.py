@@ -49,7 +49,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse
 from numpy.typing import ArrayLike, DTypeLike
-from xarray import DataArray, Dataset, broadcast
+from xarray import DataArray, Dataset, IndexVariable, broadcast
 
 from linopy.common import lookup_table
 from linopy.config import options
@@ -66,6 +66,7 @@ from linopy.store import (
     Reason,
     Store,
     merged_grid,
+    on_cells,
 )
 
 if TYPE_CHECKING:
@@ -96,11 +97,17 @@ class Grid:
 
     indexes: dict[str, pd.Index]
     aux: AuxCoords = field(default_factory=dict)
+    _dataset: Dataset | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "aux", {n: (d, _readonly(v)) for n, (d, v) in self.aux.items()}
         )
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {**self.__dict__, "_dataset": None}
 
     @classmethod
     def from_dataset(cls, ds: Dataset | DataArray, dims: Iterable[str]) -> Grid:
@@ -122,8 +129,17 @@ class Grid:
         return tuple(len(i) for i in self.indexes.values())
 
     def to_dataset(self) -> Dataset:
-        """The grid's indexes and auxiliary coordinates as a coordinate-only Dataset."""
-        return Dataset(coords=self.indexes | self.aux)
+        """
+        The grid's indexes and auxiliary coordinates as a coordinate-only Dataset.
+
+        It is built once per grid and handed out as a shallow copy: building
+        one from the indexes costs several times the copy.
+        """
+        built = self._dataset
+        if built is None:
+            built = Dataset(coords=self.indexes | self.aux)
+            object.__setattr__(self, "_dataset", built)
+        return built.copy(deep=False)
 
     @property
     def size(self) -> int:
@@ -153,7 +169,7 @@ class Grid:
         """
         strides = self.strides
         positions = {
-            d: self.indexes[d].get_indexer(i)
+            d: _positions(self.indexes[d], i)
             if d in strides
             else np.zeros(len(i), dtype=np.int64)
             for d, i in other.indexes.items()
@@ -185,6 +201,36 @@ class Grid:
             if not isinstance(d, str) or d in dims
         }
         return Grid({d: self.indexes[d] for d in dims}, aux)
+
+    def isel(
+        self, indexers: Mapping[Any, int | slice], drop: bool = False
+    ) -> tuple[Grid, np.ndarray]:
+        """
+        The grid at the positions ``indexers`` picks, as ``Dataset.isel``
+        gives it, and the flat cell of this grid each of its cells comes from.
+        """
+        at = tuple(indexers.get(d, slice(None)) for d in self.dims)
+        rows = np.arange(self.size).reshape(self.shape)[at].reshape(-1)
+        picked = {d: i for d, i in indexers.items() if not isinstance(i, slice)}
+        indexes = {
+            d: index[position]
+            for (d, index), position in zip(self.indexes.items(), at)
+            if d not in picked
+        }
+        aux: AuxCoords = {}
+        if not drop:
+            aux = {
+                d: ((), IndexVariable((d,), self.indexes[d])[i].to_numpy())
+                for d, i in picked.items()
+            }
+        for name, (d, values) in self.aux.items():
+            if not isinstance(d, str) or d not in indexers:
+                aux[name] = (d, values)
+            elif d not in picked:
+                aux[name] = (d, values[indexers[d]])
+            elif not drop:
+                aux[name] = ((), values[indexers[d], ...])
+        return Grid(indexes, aux), rows
 
     def with_indexes(self, indexers: Mapping[Any, Any]) -> Grid:
         """
@@ -255,6 +301,7 @@ class CSRStore(Store):
     _positional_cache: _PositionalCache | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _canonical: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         csr = self.csr
@@ -340,7 +387,7 @@ class CSRStore(Store):
         scatter_codes: dict[str, np.ndarray] = {}
         indexes: dict[str, pd.Index] = {}
         aux: AuxCoords = {}
-        if len(keys) == 1:
+        if isinstance(grouper, pd.Series):
             codes, uniques = pd.factorize(frame.iloc[:, 0], sort=True)
             scatter_codes[group_dim] = codes
             indexes[group_dim] = pd.Index(uniques, name=group_dim)
@@ -473,7 +520,9 @@ class CSRStore(Store):
             else:
                 source = source[order]
         else:
-            bounds = np.searchsorted(rows, np.arange(grid.size + 1))
+            bounds = indptr_from_counts(
+                np.bincount(rows, minlength=grid.size), np.int64
+            )
         dtype = index_dtype(source.nnz, shape, self.model)
         indptr = source.indptr[bounds].astype(dtype, copy=False)
         indices = source.indices.astype(dtype, copy=False)
@@ -544,6 +593,10 @@ class CSRStore(Store):
     def dataarray(self, values: np.ndarray, name: str) -> DataArray:
         return self.grid.dataarray(values, name=name)
 
+    @property
+    def is_constant(self) -> bool:
+        return self.n_cells > 0 and not self.csr.nnz
+
     def has_terms(self) -> np.ndarray:
         return np.diff(self.csr.indptr) > 0
 
@@ -574,7 +627,17 @@ class CSRStore(Store):
         return self.csr @ np.nan_to_num(sol) + self.const
 
     def canonical(self) -> CSRStore:
-        return replace(self, csr=canonical(self.csr))
+        """
+        See :meth:`Store.canonical`; returns this store if it is canonical.
+        A store remembers being canonical, and so does one :meth:`with_grid`
+        or :meth:`prune` derives from it; any other store checks again.
+        """
+        if self._canonical:
+            return self
+        csr = canonical(self.csr)
+        store = self if csr is self.csr else replace(self, csr=csr)
+        object.__setattr__(store, "_canonical", True)
+        return store
 
     def nnz(self, active_rows: np.ndarray) -> int:
         return int(np.diff(self.csr.indptr)[active_rows].sum())
@@ -584,8 +647,9 @@ class CSRStore(Store):
     ) -> scipy.sparse.csr_array:
         """
         The stored rows at ``active_rows`` with label columns replaced by
-        dense positions, ``data`` and ``indptr`` the stored arrays where all
-        rows are active. The result arrays are cached by weak reference,
+        dense positions and explicit zeros dropped, ``data`` and ``indptr``
+        the stored arrays where all rows are active and no coefficient is
+        zero. The result arrays are cached by weak reference,
         keyed on ``label_index.label_to_pos``, which is rebuilt whenever
         variables are added or removed, and on ``active_rows``: while a
         caller such as a ``ModelSnapshot`` holds them, repeated calls return
@@ -607,6 +671,10 @@ class CSRStore(Store):
             ):
                 return _positional_csr(data, cols, indptr, len(indptr) - 1, n_cols)
         rows = self.csr if active_rows.all() else self.csr[active_rows]
+        if not rows.data.all():
+            if rows is self.csr:
+                rows = rows.copy()
+            rows.eliminate_zeros()
         positional = _csr_from_label_columns(
             rows.data, rows.indices, rows.indptr, rows.shape[0], label_index, name
         )
@@ -620,7 +688,9 @@ class CSRStore(Store):
         return positional
 
     def with_grid(self, grid: Grid) -> CSRStore:
-        return replace(self, grid=grid)
+        store = replace(self, grid=grid)
+        object.__setattr__(store, "_canonical", self._canonical)
+        return store
 
     def live_terms(self) -> np.ndarray:
         """
@@ -633,12 +703,15 @@ class CSRStore(Store):
     def prune(self, tol: float = 0.0) -> CSRStore:
         """
         Drop the coefficients of at most ``tol`` in magnitude; cell activeness
-        stays with ``const``.
+        stays with ``const``. Returns this store if none is that small.
         """
-        csr = self.csr.copy()
-        csr.data[np.abs(csr.data) <= tol] = 0
-        csr.eliminate_zeros()
-        return replace(self, csr=csr)
+        keep = ~(np.abs(self.csr.data) <= tol)
+        if keep.all():
+            return self
+        arrays = keep_entries(self.csr.data, self.csr.indices, self.csr.indptr, keep)
+        store = replace(self, csr=scipy.sparse.csr_array(arrays, shape=self.csr.shape))
+        object.__setattr__(store, "_canonical", self._canonical)
+        return store
 
     def scale(
         self,
@@ -685,19 +758,34 @@ class CSRStore(Store):
         reindex: bool = False,
     ) -> CSRStore | Reason:
         """
-        See :meth:`Store.combine`; ``const`` and ``factor`` must lie on the
-        grid dims, the auxiliary coordinates are those ``const`` carries.
+        See :meth:`Store.combine`; the cells are spread over the dims
+        ``const`` adds to the grid, the auxiliary coordinates are those
+        ``const`` carries.
         """
-        dims = self.grid.dims
-        if set(const.dims) != set(dims):
-            return f"{op.__name__}(constant over new dimensions)"
+        new = [str(d) for d in const.dims if d not in self.grid.dims]
+        dims = (*self.grid.dims, *new)
         const = const.transpose(*dims)
         grid = Grid.from_dataset(const, dims)
-        store = self.reindex(grid) if reindex else self
+        if new:
+            store = self.broadcast(grid)
+        else:
+            store = self.reindex(grid) if reindex else self
         if factor is not None:
             factor = factor.broadcast_like(const).transpose(*dims)
             store = store._scaled_terms(factor.to_numpy().reshape(-1), op)
         return store.assign_const(const.to_numpy().reshape(-1)).with_grid(grid)
+
+    def on_cells(self, value: Any) -> float | np.ndarray | None:
+        return on_cells(value, self.grid.dims, self.grid.to_dataset())
+
+    def moved(self, rhs: float | np.ndarray) -> tuple[CSRStore, DataArray]:
+        store = self.absorbed()
+        const = store.const.reshape(self.grid.shape)
+        with np.errstate(all="ignore"):
+            moved = rhs - const
+        check_arithmetic_nan(moved, operator.sub, rhs, const)
+        zero = np.broadcast_to(0.0, store.n_cells)
+        return store.assign_const(zero), self.grid.dataarray(moved)
 
     def absorbed(self, report: bool = False) -> CSRStore:
         """
@@ -730,16 +818,12 @@ class CSRStore(Store):
         Gather rows into the cells of ``grid``, cell ``i`` taking row
         ``rows[i]`` with its terms, explicit zeros included, and its constant;
         ``-1`` leaves the cell absent without terms. Auxiliary coordinates
-        are ``grid``'s. Returns this store when every row stays in place on
-        an equal grid.
+        are ``grid``'s. Where every row stays in place, only the grid
+        changes, and an equal grid returns this store.
         """
         n = self.n_cells
-        if (
-            rows.shape == (n,)
-            and grid == self.grid
-            and np.array_equal(rows, np.arange(n))
-        ):
-            return self
+        if rows.shape == (n,) and np.array_equal(rows, np.arange(n)):
+            return self if grid == self.grid else self.with_grid(grid)
         present = rows >= 0
         const = np.where(present, self.const[rows], np.nan)
         csr = self.csr[np.where(present, rows, 0)]
@@ -813,7 +897,7 @@ class CSRStore(Store):
 
     def rename(self, names: Mapping[str, str]) -> CSRStore:
         """Relabel grid dims; the CSR row layout is unchanged."""
-        return replace(self, grid=self.grid.rename(names))
+        return self.with_grid(self.grid.rename(names))
 
     def same_grid(self, other: CSRStore) -> bool:
         """Whether both live on the same cells, auxiliary coordinates aside."""
@@ -1039,7 +1123,7 @@ def coo_to_csr(
         order, indptr = _grouped(rows, shape[0])
         data, indices = data[order], indices[order]
     else:
-        indptr = np.searchsorted(rows, np.arange(shape[0] + 1))
+        indptr = indptr_from_counts(np.bincount(rows, minlength=shape[0]), dtype)
     csr_arrays = (data, indices, indptr.astype(dtype, copy=False))
     return scipy.sparse.csr_array(csr_arrays, shape=shape)
 
@@ -1239,6 +1323,13 @@ def _cell_rows(
             for d in dims
         ]
     )
+
+
+def _positions(index: pd.Index, labels: pd.Index) -> np.ndarray:
+    """The position of each of ``labels`` in ``index``, by position where both are equal."""
+    if index.equals(labels):
+        return np.arange(len(labels))
+    return index.get_indexer(labels)
 
 
 def _outer_sum(axis_positions: list[np.ndarray]) -> np.ndarray:

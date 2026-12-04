@@ -33,6 +33,7 @@ from linopy.constants import SOS_DIM_ATTR, SOS_TYPE_ATTR
 from linopy.constraints import Constraint
 from linopy.objective import Objective, linear_part
 from linopy.scaling import constraint_scaling_lookup, variable_scaling_lookup
+from linopy.semantics import warn_outside_linopy
 from linopy.store import Store
 
 if TYPE_CHECKING:
@@ -58,6 +59,9 @@ TZ_ATTR = "_linopy_tz"
 
 
 TQDM_COLOR = "#80bfff"
+
+# Lowest value HiGHS accepts for its option `small_matrix_value`.
+HIGHS_MIN_SMALL_MATRIX_VALUE = 1e-12
 
 
 name_sanitizer = str.maketrans("-+*^[] ", "_______")
@@ -289,6 +293,16 @@ def objective_write_quadratic_terms(
     f.write(b"] / 2\n")
 
 
+def _zero_objective_term(m: Model) -> pl.DataFrame:
+    """
+    A zero-coefficient term on the first live variable.
+
+    LP readers such as GLPK reject an objective section without terms.
+    """
+    vars = m.variables.label_index.vlabels[:1]
+    return pl.DataFrame({"coeffs": np.zeros(len(vars)), "vars": vars})
+
+
 def objective_to_file(
     m: Model,
     f: BufferedWriter,
@@ -308,10 +322,15 @@ def objective_to_file(
 
     sense = m.objective.sense
     f.write(f"{sense}\n\nobj:\n\n".encode())
+    if m.objective.expression.is_constant:
+        objective_write_linear_terms(f, _zero_objective_term(m), print_variable)
+        return
     df = m.objective.to_polars()
 
     if m.is_linear:
         df = _scale_objective_dataframe(df, variable_scaling, m.objective.scaling)
+        if df.is_empty():
+            df = _zero_objective_term(m)
         objective_write_linear_terms(f, df, print_variable)
 
     elif m.is_quadratic:
@@ -645,6 +664,13 @@ def constraints_to_file(
         m, explicit_coordinate_names=explicit_coordinate_names
     )
     scaled = variable_scaling is not None or constraint_scaling is not None
+    vlabels = m.variables.label_index.vlabels
+    if not vlabels.size and m.constraints.ncons:
+        raise ValueError(
+            "The model has constraint rows without a term, but no variable "
+            "to write them with."
+        )
+    empty_var = int(vlabels[0]) if vlabels.size else None
 
     f.write(b"\n\ns.t.\n\n")
     names = list(regular)
@@ -657,7 +683,8 @@ def constraints_to_file(
 
     for name in names:
         con = regular[name]
-        for df in map(Constraint.to_polars, con.iterate_slices(slice_size)):
+        for part in con.iterate_slices(slice_size):
+            df = part.to_polars(empty_var=empty_var)
             if df.height == 0:
                 continue
             if scaled:
@@ -848,7 +875,38 @@ def matrices_to_file(M: Matrices, fn: Path, names: Printers, sos: list[SosSet]) 
         raise RuntimeError(
             "Package highspy not installed. It is required to write matrices to file."
         )
-    h = solvers.Highs._build_solver_model(M, names=names, sos=sos)
+    if M.indicator_b.size:
+        raise NotImplementedError(
+            "Indicator constraints cannot be written with HiGHS, which "
+            "linopy uses for MPS files. Use io_api='lp' or io_api='direct'."
+        )
+    # On passing a model, HiGHS drops matrix and Hessian entries with
+    # |value| <= small_matrix_value (default 1e-9) and rejects ones above
+    # large_matrix_value (default 1e15). The file must hold the model as it is,
+    # down to the lowest cut HiGHS allows.
+    for values, what in ((M.A, "constraint matrix"), (M.Q, "quadratic objective")):
+        if values is None:
+            continue
+        tiny = np.abs(values.data)
+        tiny = tiny[(tiny > 0) & (tiny <= HIGHS_MIN_SMALL_MATRIX_VALUE)]
+        if tiny.size:
+            warn_outside_linopy(
+                f"The {what} has {tiny.size} nonzero coefficient(s) with an "
+                f"absolute value in [{tiny.min():.3g}, {tiny.max():.3g}], at or "
+                f"below {HIGHS_MIN_SMALL_MATRIX_VALUE:g}. HiGHS, which linopy "
+                "uses for MPS files, cannot write them, so the file omits them. "
+                "Use io_api='lp' or io_api='direct' to keep them.",
+                UserWarning,
+            )
+    h = solvers.Highs._build_solver_model(
+        M,
+        names=names,
+        sos=sos,
+        options={
+            "small_matrix_value": HIGHS_MIN_SMALL_MATRIX_VALUE,
+            "large_matrix_value": np.inf,
+        },
+    )
     h.writeModel(str(fn))
 
 

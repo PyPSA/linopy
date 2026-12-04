@@ -23,6 +23,7 @@ from spec_helpers import (  # noqa: E402
     WHERE_DATA,
     WHERE_SPEC,
     S,
+    eager,
     solved,
     table,
     with_,
@@ -35,7 +36,7 @@ from linopy import (  # noqa: E402
     QuadraticExpression,
 )
 from linopy.spec import SpecDataError, evaluate  # noqa: E402
-from linopy.testing import assert_linequal  # noqa: E402
+from linopy.testing import assert_conequal, assert_linequal  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # operators, built as a constraint and folded as a named expression
@@ -142,6 +143,61 @@ def test_an_operator_builds_and_folds_alike(operators_model: Model, key: str) ->
     xr.testing.assert_allclose(folded, want.rename(f"probe_{name}"))
 
 
+HOURS = pd.date_range("2030-01-01", periods=12, freq="h", name="t")
+SEASON = ["a", "b", "a", "a", "c", "b", "a", "a", "b", "a", "a", "a"]
+HOURLY = pd.DataFrame({"s": SEASON, "v": np.arange(1.0, 13.0)}, index=HOURS)
+EDGES = {"none": "", "fill": ", edge=0", "wrap": ", edge='wrap'"}
+
+
+def hourly_shift(offset: int, edge: str, within: str) -> dict[str, Any]:
+    shifted = f"shift(x, along=t, offset={offset}{EDGES[edge]}{within})"
+    return {
+        "dimensions": {
+            "t": {"dtype": "datetime", "ordered": True},
+            "s": {"dtype": "str"},
+        },
+        "relations": {"season_of": {"key": "t", "values": "s"}},
+        "parameters": {"v": {"dims": ["t"]}},
+        "variables": {
+            "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
+            "y": {"dims": ["t"], "bounds": {"lower": -100, "upper": 100}},
+        },
+        "constraints": {
+            "fix": {"dims": ["t"], "expression": "x == v"},
+            "link": {"dims": ["t"], "expression": f"y == {shifted}"},
+        },
+        "objective": {"sense": "minimize", "expression": "sum(x)"},
+    }
+
+
+def pandas_shift(
+    values: pd.api.typing.SeriesGroupBy, offset: int, edge: str
+) -> pd.Series:
+    if edge == "wrap":
+        return values.transform(lambda group: np.roll(group.to_numpy(), offset))
+    return values.shift(offset, fill_value=0.0 if edge == "fill" else None)
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["in-groups", "whole-axis"])
+@pytest.mark.parametrize("edge", EDGES)
+@pytest.mark.parametrize("offset", [-7, -1, 0, 1, 7])
+def test_a_shift_on_a_datetime_axis_matches_a_pandas_shift(
+    offset: int, edge: str, grouped: bool
+) -> None:
+    within = ", within=season_of[s]" if grouped else ""
+    sources = {
+        "t": HOURS,
+        "s": ["a", "b", "c"],
+        "season_of": HOURLY.s.rename_axis("t").reset_index(),
+        "v": HOURLY.v.rename_axis("t").reset_index(),
+    }
+    m = solved(hourly_shift(offset, edge, within), sources)
+    groups = HOURLY.s if grouped else np.zeros(len(HOURLY))
+    want = pandas_shift(HOURLY.groupby(groups).v, offset, edge)
+    rows = m.constraints["link"].labels != -1
+    np.testing.assert_allclose(m.solution["y"].where(rows), want, equal_nan=True)
+
+
 AMOUNT_SPEC: dict[str, Any] = {
     "dimensions": {"t": {"dtype": "int", "ordered": True}, "g": {"dtype": "int"}},
     "relations": {"grp": {"key": "t", "values": "g", "missing": "absent"}},
@@ -194,6 +250,36 @@ def test_a_missing_shift_amount_is_refused_where_a_live_row_reads_it(
         ]
 
 
+@pytest.mark.parametrize(
+    "within", ["", ", within=season_of[s]"], ids=["axis", "groups"]
+)
+@pytest.mark.parametrize("edge", ["edge=0", "edge='wrap'"])
+def test_an_absent_entity_offset_shifts_to_no_row(edge: str, within: str) -> None:
+    e = pd.Index(["a", "b"], name="e")
+    shifted = f"shift(x, along=t, offset=lag, {edge}{within})"
+    spec = {
+        "dimensions": {
+            "t": {"dtype": "int", "ordered": True},
+            "s": {"dtype": "str"},
+            "e": {"dtype": "str"},
+        },
+        "relations": {"season_of": {"key": "t", "values": "s"}},
+        "parameters": {"lag": {"dims": ["e"], "dtype": "int", "missing": "absent"}},
+        "variables": {"x": {"dims": ["t", "e"]}},
+        "constraints": {"c": {"dims": ["t", "e"], "expression": f"x + {shifted} >= 0"}},
+    }
+    data = {
+        "t": TT,
+        "s": S,
+        "e": e,
+        "season_of": pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]}),
+        "lag": pd.DataFrame({"e": ["a"], "lag": [1]}),
+    }
+    m = Model.from_spec(spec, data)
+    live = m.constraints["c"].labels != -1
+    assert live.sum("t").values.tolist() == [4, 0]
+
+
 WINDOW_SPEC: dict[str, Any] = {
     "dimensions": {"t": {"dtype": "int", "ordered": True}},
     "parameters": {"v": {"dims": ["t"]}},
@@ -220,6 +306,61 @@ def test_a_trailing_sum_wider_than_its_axis_wraps_onto_the_whole_axis() -> None:
     want = xr.DataArray([V.sum()] * len(TT), coords={"t": TT}, name="recent")
     xr.testing.assert_allclose(
         evaluate(spec, solved(spec, WINDOW_DATA), "recent")["recent"], want
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "data", "expected"),
+    [
+        pytest.param("sum-back", {}, [1, 1, 0, 8], id="sum-back"),
+        pytest.param("sum-back-wrap", {}, [9, 1, 0, 8], id="sum-back-wrap"),
+        pytest.param("sum-back-in-groups", {}, [1, 1, 0, 8], id="sum-back-in-groups"),
+        pytest.param(
+            "sum-back-group-width", {}, [1, 0, 0, 8], id="sum-back-group-width"
+        ),
+        pytest.param(
+            "sum-back-group-width",
+            {"width": pd.DataFrame({"s": S, "width": [1, 0]})},
+            [1, 0, 0, 0],
+            id="width-of-zero-is-zero",
+        ),
+        pytest.param(
+            "sum-back-in-groups",
+            {"season_of": pd.DataFrame({"t": TT[:3], "s": list("aab")})},
+            [1, 1, 0, np.nan],
+            id="member-in-no-group-keeps-no-row",
+        ),
+        pytest.param(
+            "sum-back-group-width",
+            {"width": pd.DataFrame({"s": S[:1], "width": [1]})},
+            [1, 0, np.nan, np.nan],
+            id="absent-width-keeps-no-row",
+        ),
+    ],
+)
+def test_a_defined_window_of_absent_terms_sums_to_zero_like_sum(
+    key: str, data: dict[str, Any], expected: list[float]
+) -> None:
+    live = xr.DataArray([True, False, False, True], coords=[TT])
+    x = {**operator_spec()["variables"]["x"], "where": "live"}
+    spec = with_(
+        operator_spec(),
+        parameters={
+            "live": {"dims": ["t"], "dtype": "bool"},
+            "width": {"dims": ["s"], "dtype": "int", "missing": "absent"},
+        },
+        variables={"x": x},
+    )
+    m = solved(spec, {**OPERATOR_DATA, "live": live, **data})
+    name = key.replace("-", "_")
+    want = xr.DataArray(expected, coords=[TT], name=f"probe_{name}")
+    built = m.constraints[f"link_{name}"].labels != -1
+    assert built.values.tolist() == want.notnull().values.tolist()
+    xr.testing.assert_allclose(
+        m.solution[f"y_{name}"].where(built), want.rename(f"y_{name}")
+    )
+    xr.testing.assert_allclose(
+        evaluate(spec, m, f"probe_{name}")[f"probe_{name}"], want
     )
 
 
@@ -278,7 +419,7 @@ def test_a_relation_that_maps_nothing_leaves_every_group_at_the_empty_sum() -> N
 
     assert m.objective.value == pytest.approx(0.0)
     assert isinstance(m.expressions["per_bus"], LinearExpression)
-    assert m.expressions["per_bus"].nterm == 0
+    assert not m.expressions["per_bus"].has_terms.any()
     per_bus = evaluate(spec, m, "per_bus")["per_bus"]
     assert per_bus.indexes["bus"].tolist() == ["north", "south"]
     np.testing.assert_allclose(per_bus.values, [0.0, 0.0])
@@ -375,7 +516,7 @@ SELF_MAP_SPEC: dict[str, Any] = {
     ],
 )
 def test_a_relation_into_its_own_dimension_joins_on_it(
-    backend: Model, built: str, folds: list[str], want: list[float]
+    built: str, folds: list[str], want: list[float]
 ) -> None:
     t = TT[:3]
     data = {
@@ -383,13 +524,14 @@ def test_a_relation_into_its_own_dimension_joins_on_it(
         "v": pd.DataFrame({"t": t, "v": V[:3]}),
         "next_of": pd.DataFrame({"t": t, "next": [1, 2, 2]}),
     }
-    m = Model.from_spec(SELF_MAP_SPEC, data, sparse=backend.sparse)
+    m = Model.from_spec(SELF_MAP_SPEC, data)
     m.solve(solver_name="highs", output_flag=False)
     assert m.solution[built].values.tolist() == pytest.approx(want)
     for folded in evaluate(SELF_MAP_SPEC, m, *folds, sources=data).values():
         assert folded.values.tolist() == pytest.approx(want)
 
 
+E = pd.Index(["e1", "e2", "e3"], name="e")
 RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "into-another-dim": (
         with_(
@@ -414,21 +556,142 @@ RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             "next_of": pd.DataFrame({"t": TT, "next": [1, 2, 2, 0]}),
         },
     ),
+    "beside-a-relation-that-maps-nothing": (
+        with_(
+            GROUPED_SPEC,
+            variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
+            expressions={
+                "summed": "imports + sum(out, over=generator, by=gen_bus[bus])"
+            },
+        ),
+        {
+            **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+            "gen_bus": pd.DataFrame({"generator": [], "bus": []}, dtype=object),
+        },
+    ),
+    **{
+        name: (
+            {
+                "dimensions": {
+                    "t": {"dtype": "int", "ordered": True},
+                    "s": {"dtype": "str"},
+                    "e": {"dtype": "str"},
+                },
+                "relations": {
+                    "season_of": {"key": "t", "values": "s", "missing": "absent"}
+                },
+                "parameters": {"lag": {"dims": ["e"], "dtype": "int"}},
+                "variables": {"x": {"dims": ["t", "e"]}},
+                "expressions": {
+                    "summed": f"x + shift(2 * x, along=t, offset=lag, {edge})"
+                },
+            },
+            {
+                "t": TT,
+                "s": S,
+                "e": E,
+                "season_of": pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]}),
+                "lag": pd.DataFrame({"e": E, "lag": [0, 1, 1]}),
+            },
+        )
+        for name, edge in {
+            "shift-by-an-entity-offset": "edge=0",
+            "shift-in-groups-by-an-entity-offset": "edge='wrap', within=season_of[s]",
+        }.items()
+    },
+    "at-of-a-term": (
+        with_(
+            GROUPED_SPEC,
+            variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
+            expressions={"summed": "out + at(2 * imports, by=gen_bus[bus])"},
+        ),
+        grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+    ),
+    "at-along-its-own-key": (
+        {
+            "dimensions": {
+                "t": {"dtype": "int", "ordered": True},
+                "e": {"dtype": "str"},
+            },
+            "relations": {
+                "source_of": {
+                    "key": ["e", "t"],
+                    "values": {"source": "t"},
+                    "missing": "absent",
+                }
+            },
+            "variables": {"x": {"dims": ["e", "t"]}},
+            "expressions": {
+                "summed": "at(shift(2 * x, along=t, offset=1), by=source_of[source])"
+            },
+        },
+        {
+            "t": TT,
+            "e": E,
+            "source_of": pd.DataFrame(
+                {"e": ["e1", "e1", "e3"], "t": [1, 3, 0], "source": [0, 2, 3]}
+            ),
+        },
+    ),
+    "cases-beside-data-over-more-dimensions": (
+        {
+            "dimensions": {
+                "t": {"dtype": "int", "ordered": True},
+                "e": {"dtype": "str"},
+            },
+            "parameters": {
+                "lag": {"dims": ["e"], "dtype": "int"},
+                "v": {"dims": ["t"]},
+            },
+            "variables": {"x": {"dims": ["e"]}},
+            "expressions": {
+                "summed": {
+                    "dims": ["e", "t"],
+                    "cases": {"lagged": {"when": "lag > 0", "expression": "x"}},
+                    "otherwise": "v",
+                }
+            },
+        },
+        {
+            "t": TT,
+            "e": E,
+            "lag": pd.DataFrame({"e": E, "lag": [0, 1, 1]}),
+            "v": pd.DataFrame({"t": TT, "v": V}),
+        },
+    ),
 }
 
 
 @pytest.mark.parametrize(
     ("spec", "data"), RELATION_SUMS.values(), ids=list(RELATION_SUMS)
 )
-def test_a_relation_sum_keeps_the_backing_and_matches_dense(
-    backend: Model, spec: dict[str, Any], data: dict[str, Any]
+def test_a_relation_sum_keeps_the_backing_and_matches_the_eager_path(
+    spec: dict[str, Any], data: dict[str, Any]
 ) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", PerformanceWarning)
-        m = Model.from_spec(spec, data, sparse=backend.sparse)
+        m = Model.from_spec(spec, data)
     summed = m.expressions["summed"]
-    assert summed.is_sparse == backend.sparse
-    assert_linequal(summed, Model.from_spec(spec, data).expressions["summed"])
+    assert summed.is_sparse
+    assert_linequal(summed, eager(spec, data).expressions["summed"])
+
+
+def test_a_rhs_over_a_dimension_the_term_lacks_keeps_the_backing() -> None:
+    """A sparse term met a rhs over another dimension by densifying."""
+    spec = {
+        "dimensions": {"t": {"dtype": "int", "ordered": True}, "e": {"dtype": "str"}},
+        "parameters": {"cap": {"dims": ["t", "e"]}},
+        "variables": {"x": {"dims": ["t"]}},
+        "constraints": {"limit": {"dims": ["t", "e"], "expression": "2 * x <= cap"}},
+    }
+    cap = xr.DataArray(np.arange(12.0).reshape(4, 3), coords=[TT, E], name="cap")
+    data = {"t": TT, "e": E, "cap": cap}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        m = Model.from_spec(spec, data)
+    limit = m.constraints["limit"]
+    assert limit.lhs.is_sparse
+    assert_conequal(limit, eager(spec, data).constraints["limit"])
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +951,29 @@ def test_a_where_picks_the_rows_it_names(case: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("predicate", "rows"),
+    [
+        pytest.param("false AND t > 1", None, id="false-flag-first"),
+        pytest.param("t > 1 AND false", None, id="false-flag-last"),
+        pytest.param("t < 2 AND t > 1", None, id="disjoint"),
+        pytest.param("flag AND late", None, id="disjoint-bool-parameter"),
+        pytest.param("t > 0 AND t < 3", [1, 2], id="overlapping"),
+        pytest.param("late AND cost > 2 AND t < 3", [2], id="overlapping-three"),
+    ],
+)
+def test_a_where_joined_by_and_builds_only_the_rows_all_its_conditions_hold(
+    predicate: str, rows: list[int] | None
+) -> None:
+    row = {"dims": ["t"], "expression": "x >= 0", "where": predicate}
+    m = Model.from_spec(with_(WHERE_SPEC, constraints={"k": row}), WHERE_DATA)
+    if rows is None:
+        assert "k" not in m.constraints
+        return
+    labels = m.constraints["k"].labels
+    assert labels["t"][(labels != -1).to_numpy()].to_numpy().tolist() == rows
+
+
+@pytest.mark.parametrize(
     ("predicate", "match"),
     [
         ("position(t) == 7", "names position 7 of 't', which has 4"),
@@ -753,3 +1039,61 @@ def test_a_window_width_no_member_carries_is_a_window_of_nothing() -> None:
         "probe_sum_back_group_width"
     ]
     assert bool(folded.isnull().all())
+
+
+def test_a_lookup_into_an_empty_dimension_reads_nothing() -> None:
+    """`at` gathered by position, and an empty target has no position 0 to stand in for a hole."""
+    spec = {
+        "dimensions": {"outage": {}, "line": {}, "transformer": {}},
+        "relations": {
+            "Outage_line": {"key": "outage", "values": "line", "missing": "absent"},
+            "Outage_transformer": {
+                "key": "outage",
+                "values": "transformer",
+                "missing": "absent",
+            },
+        },
+        "variables": {"s": {"dims": ["line"]}, "t": {"dims": ["transformer"]}},
+        "expressions": {
+            "flow": {
+                "dims": ["outage"],
+                "cases": {
+                    "line": {
+                        "when": "Outage_line",
+                        "expression": "at(s, by=Outage_line[line])",
+                    }
+                },
+                "otherwise": "at(t, by=Outage_transformer[transformer])",
+            }
+        },
+        "constraints": {"cap": {"dims": ["outage"], "expression": "flow <= 1"}},
+    }
+    sources = {
+        "outage": ["a"],
+        "line": ["a"],
+        "transformer": pd.Index([], dtype=object),
+        "Outage_line": pd.DataFrame({"outage": ["a"], "line": ["a"]}),
+        "Outage_transformer": pd.DataFrame(
+            {"outage": [], "transformer": []}, dtype=object
+        ),
+    }
+    m = Model.from_spec(spec, sources)
+    assert int((m.constraints["cap"].labels != -1).sum()) == 1
+
+
+def test_a_grouped_sum_onto_a_mostly_empty_grid_does_not_warn() -> None:
+    from linopy.spec.operators import grouped_sum
+
+    rows = np.arange(200)
+    onto = {"a": pd.Index(rows, name="a"), "p": pd.Index(range(101), name="p")}
+    grouped = {"a": rows, "p": rows % 101}
+    summed = {}
+    for sparse in (True, False):
+        x = Model(sparse=sparse).add_variables(coords=[onto["a"]], name="x")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = grouped_sum(1 * x, {"a": rows}, grouped, onto)
+        assert isinstance(result, LinearExpression)
+        summed[sparse] = result
+    assert summed[True].is_sparse
+    assert_linequal(summed[True], summed[False])

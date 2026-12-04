@@ -113,7 +113,7 @@ from linopy.constants import (
     PerformanceWarning,
 )
 from linopy.csr import CSRStore, Grid, _densify_notice
-from linopy.long import Relation, _positions
+from linopy.long import Relation, _is_arrow_table, _positions, _to_numpy
 from linopy.semantics import (
     AbsentType,
     FillValueLike,
@@ -155,12 +155,34 @@ from linopy.types import (
 )
 
 if TYPE_CHECKING:
+    from xarray.core.types import ErrorOptionsWithWarn
+
     from linopy.constraints import (
         AnonymousScalarConstraint,
         Constraint,
     )
     from linopy.model import Model
     from linopy.variables import ScalarVariable, Variable
+
+
+MethodT = TypeVar("MethodT", bound=Callable[..., Any])
+
+
+def keeps_name(method: MethodT) -> MethodT:
+    """
+    Wrap the expression method ``method`` to give its result the expression's
+    name. Subclass overrides of a wrapped method are wrapped too, see
+    :meth:`BaseExpression.__init_subclass__`.
+    """
+
+    @functools.wraps(method)
+    def wrapper(expr: BaseExpression, /, *args: Any, **kwargs: Any) -> Any:
+        result = method(expr, *args, **kwargs)
+        result.attrs["name"] = expr.attrs["name"]
+        return result
+
+    wrapper.keeps_name = True  # type: ignore[attr-defined]
+    return cast(MethodT, wrapper)
 
 
 def exprwrap(
@@ -182,7 +204,7 @@ def exprwrap(
     if new_default_kwargs:
         _exprwrap.__doc__ += f" with default arguments: {new_default_kwargs}"
 
-    return _exprwrap
+    return keeps_name(_exprwrap)
 
 
 def _expr_unwrap(
@@ -228,8 +250,10 @@ def _resolve_group(group: Any, data: Dataset) -> Any:
     like ``groupby(data["name"])``, mirroring xarray. Other inputs (Series,
     DataFrame, DataArray, multi-key lists) are returned unchanged.
     """
-    if isinstance(group, pl.DataFrame) or (
-        isinstance(group, pd.DataFrame) and group.index.name is None
+    if (
+        isinstance(group, pl.DataFrame)
+        or (isinstance(group, pd.DataFrame) and group.index.name is None)
+        or _is_arrow_table(group)
     ):
         raise TypeError(
             "Grouping by a frame needs a pandas index named after a dimension, "
@@ -625,7 +649,8 @@ class LinearExpressionGroupby:
             if isinstance(self.obj, LinearExpression) and self.obj.is_sparse:
                 data = self.obj._fallback(reason).data
             else:
-                _densify_notice(reason, self.model)
+                if not carries_factor:
+                    _densify_notice(reason, self.model)
                 data = self.data
         else:
             data = self.data
@@ -712,7 +737,7 @@ class LinearExpressionGroupby:
                     f"relation member column {m!r} must name a dimension "
                     f"of {list(dims)}."
                 )
-        labels = relation.frame[group].to_numpy()
+        labels = _to_numpy(relation.frame[group])
         codes, _ = pd.factorize(labels, sort=True)
         order = np.argsort(codes, kind="stable")
         rows = pd.RangeIndex(len(order), name=RELATION_DIM)
@@ -875,6 +900,27 @@ class LinearExpressionRolling:
         return LinearExpression(ds, self.model)
 
 
+def _constant_polars(const: DataArray, columns: list[str]) -> pl.DataFrame:
+    """
+    The present cells of a constant expression in the long format of
+    ``to_polars``: one row per non-NaN ``const``, the term ``columns`` null.
+    """
+    values = const.values.reshape(-1)
+    df = pl.DataFrame({"const": values[~np.isnan(values)]})
+    nulls = [pl.lit(None).alias(c) for c in columns if c != "const"]
+    return df.with_columns(nulls).select(columns)
+
+
+def _log_extra_rhs_dims(rhs: DataArray, dims: Iterable[Hashable]) -> None:
+    """Log the dims a constant rhs adds to the expression's, each a copy of its rows."""
+    if extra_dims := set(rhs.dims) - set(dims):
+        logger.warning(
+            f"Constant RHS contains dimensions {extra_dims} not present "
+            f"in the expression, which might lead to inefficiencies. "
+            f"Consider collapsing the dimensions by taking min/max."
+        )
+
+
 def _grid_of(ds: Dataset | DataArray, dims: tuple[str, ...]) -> Grid | None:
     """
     The grid of ``ds`` over ``dims``, or None if ``ds`` leaves it: other or
@@ -888,6 +934,16 @@ def _grid_of(ds: Dataset | DataArray, dims: tuple[str, ...]) -> Grid | None:
         return None
     grid = Grid.from_dataset(ds, dims)
     return grid if set(ds.coords) == set(dims) | set(grid.aux) else None
+
+
+def _on_grid_positions(grid: Grid, indexers: Mapping[Any, Any]) -> bool:
+    """Whether ``indexers`` picks dims of ``grid`` by integer or slice only."""
+    return all(
+        d in grid.indexes
+        and isinstance(i, slice | int | np.integer)
+        and not isinstance(i, bool)
+        for d, i in indexers.items()
+    )
 
 
 def _const_grid(grid: Grid, const: DataArray) -> Grid | None:
@@ -904,18 +960,21 @@ def _const_grid(grid: Grid, const: DataArray) -> Grid | None:
 
 def _check_full_const(value: Any, like: DataArray) -> None:
     """
-    Raise if the constant ``value`` holds a NaN (§5) or, aligned to ``like``,
-    leaves a cell of ``like`` uncovered.
+    Raise if the constant ``value``, aligned to ``like``, is missing at a cell
+    where ``like`` is present: a NaN (§5) or an uncovered coordinate. A NaN
+    where ``like`` is absent keeps that cell absent.
     """
     value = DataArray(value)
+    missing = value.broadcast_like(like).isnull() & like.notnull()
+    if not missing.any():
+        return
     if value.isnull().any():
         check_user_nan("`const`")
-    if value.broadcast_like(like).isnull().any():
-        raise ValueError(
-            "The assigned `const` does not cover every coordinate of the "
-            "expression. Reindex it to the expression's coordinates first, "
-            "e.g. with .reindex_like(expr.const, fill_value=0)."
-        )
+    raise ValueError(
+        "The assigned `const` does not cover every coordinate of the "
+        "expression. Reindex it to the expression's coordinates first, "
+        "e.g. with .reindex_like(expr.const, fill_value=0)."
+    )
 
 
 def _densified_operand(other: DataArray, reason: str) -> DataArray:
@@ -951,6 +1010,13 @@ class BaseExpression(ABC):
 
     @abstractmethod
     def linear_terms(self) -> tuple[np.ndarray, np.ndarray]: ...
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for name, method in list(vars(cls).items()):
+            inherited = getattr(super(cls, cls), name, None)
+            if getattr(inherited, "keeps_name", False):
+                setattr(cls, name, keeps_name(method))
 
     def __init__(self, data: Dataset | Any | None, model: Model) -> None:
         from linopy.model import Model
@@ -1023,7 +1089,8 @@ class BaseExpression(ABC):
     @property
     def is_constant(self) -> bool:
         """True if the expression contains no variables."""
-        return self.data.sizes[TERM_DIM] == 0
+        vars_ = self.data.vars.values
+        return not self.data.sizes[TERM_DIM] or bool(vars_.size and vars_.max() < 0)
 
     def print(self, display_max_rows: int = 20, display_max_terms: int = 20) -> None:
         """
@@ -1328,8 +1395,17 @@ class BaseExpression(ABC):
                 "expression, or nothing at all with fill_value=linopy.ABSENT."
             )
         other = as_expression(other, model=self.model, dims=self.coord_dims)
-        if isinstance(other, LinearExpression) and isinstance(
-            self, QuadraticExpression
+        if isinstance(self, LinearExpression) and isinstance(
+            other, QuadraticExpression
+        ):
+            return merge(
+                [self.to_quadexpr(), other],
+                cls=QuadraticExpression,
+                join=join,
+                fill_value=fill_value,
+            )
+        if isinstance(self, QuadraticExpression) and isinstance(
+            other, LinearExpression
         ):
             other = other.to_quadexpr()
         return merge(
@@ -1517,6 +1593,7 @@ class BaseExpression(ABC):
         """
         return self.__matmul__(other)
 
+    @keeps_name
     def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
         """
         Get selection from the expression.
@@ -1811,20 +1888,14 @@ class BaseExpression(ABC):
         return constraints.Constraint(
             all_to_lhs.reset_const(),
             sign,
-            const.copy(deep=False, data=-const.values),
+            const.copy(deep=False, data=0.0 - const.values),
             self.model,
         )
 
     def _broadcast_rhs(self, rhs: ConstantLike) -> DataArray:
         """Broadcast a constant RHS onto the expression's coordinates."""
         rhs = broadcast_to_coords(rhs, coords=self.coords, strict=False)
-        extra_dims = set(rhs.dims) - set(self.coord_dims)
-        if extra_dims:
-            logger.warning(
-                f"Constant RHS contains dimensions {extra_dims} not present "
-                f"in the expression, which might lead to inefficiencies. "
-                f"Consider collapsing the dimensions by taking min/max."
-            )
+        _log_extra_rhs_dims(rhs, self.coord_dims)
         return rhs
 
     def reset_const(self) -> Self:
@@ -1845,6 +1916,7 @@ class BaseExpression(ABC):
         """
         return self.const.isnull()
 
+    @keeps_name
     def where(
         self,
         cond: DataArray | Callable[[Any], DataArray],
@@ -1903,6 +1975,7 @@ class BaseExpression(ABC):
             self.data.where(cond, other=_other, drop=drop), self.model
         )
 
+    @keeps_name
     def fillna(
         self,
         value: int
@@ -2141,8 +2214,9 @@ class BaseExpression(ABC):
         """
         Assign the data variables ``fields``, replacing existing ones wholesale.
 
-        An assigned ``const`` must be NaN-free and cover every coordinate of
-        the expression, as for the ``const`` setter.
+        An assigned ``const`` must cover every present cell of the expression
+        without NaN, as for the ``const`` setter; NaN at an absent cell keeps it
+        absent.
         """
         if "const" in fields:
             _check_full_const(fields["const"], self.const)
@@ -2262,6 +2336,10 @@ class LinearExpression(BaseExpression):
         obj._attrs = {"name": None}
         return obj
 
+    def __init__(self, data: Dataset | Any | None, model: Model) -> None:
+        self._attrs = {"name": None}
+        super().__init__(data, model)
+
     def _set_data(self, data: Dataset) -> None:
         self._store = DenseStore(absorb_absence(data), self._model)
 
@@ -2334,7 +2412,7 @@ class LinearExpression(BaseExpression):
     @property
     def is_constant(self) -> bool:
         """True if the expression contains no variables."""
-        return self._store.nterm == 0
+        return self._store.is_constant
 
     @property
     def coord_dims(self) -> tuple[Hashable, ...]:
@@ -2509,15 +2587,26 @@ class LinearExpression(BaseExpression):
         if isinstance(store, DenseStore):
             store = DenseStore(store.ds.copy(deep=False), self._model)
         obj = type(self)._from_store(store, self._model)
-        obj._attrs = dict(self._attrs)
+        obj._attrs = dict(self.attrs)
         return obj
 
-    def isel(self, *args: Any, **kwargs: Any) -> Self:
+    def isel(
+        self,
+        indexers: Mapping[Any, Any] | None = None,
+        drop: bool = False,
+        missing_dims: ErrorOptionsWithWarn = "raise",
+        **indexers_kwargs: Any,
+    ) -> Self:
         """
         Select by position as ``Dataset.isel``. For a CSR-backed expression,
         returns a CSR-backed result when the selection stays on the grid.
         """
-        return self._gathered("isel", super().isel, *args, **kwargs)
+        picks = indexers or indexers_kwargs
+        sole = not (indexers and indexers_kwargs)
+        if self.is_sparse and sole and _on_grid_positions(self._store.grid, picks):
+            return type(self)._from_store(self._store.isel(picks, drop), self._model)
+        args = (indexers, drop, missing_dims)
+        return self._gathered("isel", super().isel, *args, **indexers_kwargs)
 
     def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
         return self._gathered("__getitem__", super().__getitem__, selector)
@@ -2665,27 +2754,17 @@ class LinearExpression(BaseExpression):
         self, sign: SignLike, rhs: SideLike, join: JoinOptions | None = None
     ) -> Constraint:
         store = self._store
-        if isinstance(store, DenseStore) and join is None:
+        if isinstance(store, CSRStore) and not isinstance(sign, str):
+            dense = self._fallback("to_constraint(non-scalar sign)")
+            return dense.to_constraint(sign, rhs, join)
+        if join is None:
             operand = store.on_cells(rhs)
             if operand is not None:
                 lhs, moved = store.moved(operand)
                 return constraints.Constraint(
                     type(self)._from_store(lhs, self.model), sign, moved, self.model
                 )
-        if not isinstance(store, CSRStore):
-            return super().to_constraint(sign, rhs, join)
-        if not isinstance(sign, str):
-            dense = self._fallback("to_constraint(non-scalar sign)")
-            return dense.to_constraint(sign, rhs, join)
-        rhs = as_constant(rhs)
-        if join is not None or not isinstance(rhs, CONSTANT_TYPES):
-            return self.sub(rhs, join=join).to_constraint(sign, 0)
-        rhs_da = constraints.rhs_on_grid(store, rhs)
-        if isinstance(rhs_da, str):
-            return self._fallback(rhs_da).to_constraint(sign, rhs, join)
-        return constraints.Constraint(
-            self.reset_const(), sign, rhs_da - self.const, self.model
-        )
+        return super().to_constraint(sign, rhs, join)
 
     @overload
     def __add__(
@@ -2796,7 +2875,7 @@ class LinearExpression(BaseExpression):
             if isinstance(other, LinearExpression):
                 pair: list[LinearExpression] = [self, other]
                 if not (self.is_constant or other.is_constant):
-                    pair = _dense_copies(pair, "mul(quadratic product)")
+                    pair = _dense_copies(pair, None)
                 return pair[0]._multiply_by_linear_expression(pair[1])
             return self._apply_constant_op(other, operator.mul)
         except TypeError:
@@ -2958,7 +3037,7 @@ class LinearExpression(BaseExpression):
                 "reindexing"
             )
         store = self._store
-        reason = _reindex_reason(indexers, store.dims, fill_value, method, copy)
+        reason = _reindex_reason(indexers, self.indexes, fill_value, method, copy)
         if not isinstance(store, CSRStore) or reason is not None:
             dense = self._fallback(reason)
             kwargs: dict[str, Any] = dict(method=method, tolerance=tolerance, copy=copy)
@@ -3006,8 +3085,13 @@ class LinearExpression(BaseExpression):
         return type(self)._from_store(store.with_grid(grid), self._model)
 
     def to_quadexpr(self) -> QuadraticExpression:
-        """Convert LinearExpression to QuadraticExpression."""
-        data = self.data
+        """
+        Convert LinearExpression to QuadraticExpression.
+
+        A QuadraticExpression has no sparse (CSR) backing; a CSR-backed
+        expression converts to dense without a densify notice.
+        """
+        data = self._dense_store(None).ds
         vars = data.vars.expand_dims(FACTOR_DIM)
         fill_value = self._fill_value["vars"]
         vars = xr.concat([vars, xr.full_like(vars, fill_value)], dim=FACTOR_DIM)
@@ -3026,13 +3110,10 @@ class LinearExpression(BaseExpression):
         -------
         df : polars.DataFrame
         """
+        if self.is_constant:
+            return _constant_polars(self.const, ["vars", "coeffs", "const"])
         if self.is_sparse:
             df = pl.DataFrame(self._store_terms())
-        elif self.is_constant:
-            df = pl.DataFrame(
-                {"const": self.data["const"].values.reshape(-1)}
-            ).with_columns(pl.lit(None).alias("coeffs"), pl.lit(None).alias("vars"))
-            return df.select(["vars", "coeffs", "const"])
         else:
             df = filter_nulls_polars(to_polars(self.data))
         df = maybe_group_terms_polars(df)
@@ -3045,12 +3126,8 @@ class LinearExpression(BaseExpression):
         columns, dropping absent cells and zero coefficients like the dense
         long format.
         """
-        counts, vars_, coeffs = self._store.terms()
-        return {
-            "const": np.repeat(self._store.const, counts),
-            "coeffs": coeffs.astype(float),
-            "vars": vars_.astype(self.model._dtypes["labels"]),
-        }
+        rows, vars_, coeffs = self.to_coo()
+        return {"const": self._store.const[rows], "coeffs": coeffs, "vars": vars_}
 
     def linear_terms(self) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -3345,6 +3422,10 @@ class LinearExpression(BaseExpression):
         """
         Create a linear expression from a constant value or series
 
+        The result is built on the model's store class
+        (:attr:`~linopy.model.Model.store_cls`): CSR-backed in a sparse
+        model (``Model(sparse=True)``), dense otherwise.
+
         Parameters
         ----------
         model : linopy.Model
@@ -3357,8 +3438,9 @@ class LinearExpression(BaseExpression):
         linopy.LinearExpression
             A linear expression representing the constant value.
         """
-        const_da = as_dataarray(constant)
-        return LinearExpression(const_da, model)
+        expr = LinearExpression(as_dataarray(constant), model)
+        store = expr._store.to_sparse() if model.sparse else expr._store
+        return expr if isinstance(store, str) else cls._from_store(store, model)
 
     @classmethod
     def from_coo(
@@ -3476,6 +3558,60 @@ class LinearExpression(BaseExpression):
         terms = Dataset({"vars": ("_coo", vars_), "coeffs": ("_coo", coeffs_)})
         store = CSRStore.from_labels(terms, model).aggregate(grid, rows_)
         return cls._from_store(store if model.sparse else store.to_dense(), model)
+
+    def to_coo(
+        self, active: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Return the live terms of the expression as COO triplets.
+
+        ``rows[k]`` is the flat C-order position of a cell on the grid of
+        :attr:`coord_dims`, ``vars[k]`` the variable label and ``coeffs[k]``
+        the coefficient of one of its terms. A term is live when its cell is
+        present and, if given, ``active``, its label is not ``-1`` and its
+        coefficient is nonzero. The terms come in cell order, their order
+        within a cell is unspecified and a variable may appear more than once
+        in a cell. A sparse (CSR) expression is read without a dense copy.
+        The constant is not part of the triplets.
+
+        :meth:`from_coo` rebuilds the terms from the triplets. A cell without
+        live terms comes back absent, as it has no triplet.
+
+        Parameters
+        ----------
+        active : numpy.ndarray, optional
+            One boolean per cell in the order of ``rows``; terms of inactive
+            cells are left out. For the left-hand side of a constraint, pass
+            ``con.labels.values.ravel() != -1`` to leave out masked rows.
+
+        Returns
+        -------
+        rows, vars, coeffs : numpy.ndarray
+
+        Examples
+        --------
+        >>> import pandas as pd
+        >>> from linopy import Model
+        >>> m = Model()
+        >>> x = m.add_variables(coords=[pd.RangeIndex(2, name="t")], name="x")
+        >>> rows, vars, coeffs = (2 * x).to_coo()
+        >>> rows.tolist(), vars.tolist(), coeffs.tolist()
+        ([0, 1], [0, 1], [2.0, 2.0])
+        """
+        n_cells = self._store.n_cells
+        if active is not None and active.shape != (n_cells,):
+            raise ValueError(
+                f"active must hold one boolean per cell, shape ({n_cells},), "
+                f"got shape {active.shape}."
+            )
+        counts, vars_, coeffs = self._store.terms(active=active)
+        rows = np.repeat(np.arange(n_cells), counts)
+        labels_dtype = self.model._dtypes["labels"]
+        return (
+            rows,
+            vars_.astype(labels_dtype, copy=False),
+            coeffs.astype(float, copy=False),
+        )
 
 
 class QuadraticExpression(BaseExpression):
@@ -3681,14 +3817,7 @@ class QuadraticExpression(BaseExpression):
         df : polars.DataFrame
         """
         if self.is_constant:
-            df = pl.DataFrame(
-                {"const": self.data["const"].values.reshape(-1)}
-            ).with_columns(
-                pl.lit(None).alias("coeffs"),
-                pl.lit(None).alias("vars1"),
-                pl.lit(None).alias("vars2"),
-            )
-            return df.select(["vars1", "vars2", "coeffs", "const"])
+            return _constant_polars(self.const, ["vars1", "vars2", "coeffs", "const"])
 
         vars = self.data.vars.assign_coords(
             {FACTOR_DIM: ["vars1", "vars2"]}
@@ -3769,10 +3898,10 @@ def result_store_cls(store: Store, model: Model) -> type[Store]:
     return CSRStore if isinstance(store, CSRStore) else model.store_cls
 
 
-def _dense_copies(exprs: Sequence[Any], reason: Reason) -> list[Any]:
+def _dense_copies(exprs: Sequence[Any], reason: Reason | None) -> list[Any]:
     """
     ``exprs`` with every CSR-backed LinearExpression replaced by a dense
-    copy, one notice naming ``reason`` for all.
+    copy, one notice naming ``reason`` for all, none without a ``reason``.
     """
     copies: dict[int, LinearExpression] = {}
     for e in exprs:
@@ -3783,7 +3912,7 @@ def _dense_copies(exprs: Sequence[Any], reason: Reason) -> list[Any]:
 
 def _reindex_reason(
     indexers: Mapping[Any, Any],
-    dims: tuple[str, ...],
+    indexes: Indexes,
     fill_value: Any,
     method: str | None,
     copy: bool,
@@ -3795,8 +3924,12 @@ def _reindex_reason(
         return "reindex(copy=False)"
     if fill_value is not FILL_VALUE:
         return "reindex(fill_value=...)"
-    if not set(indexers) <= set(dims):
+    if not set(indexers) <= set(indexes):
         return "reindex(indexers off the grid)"
+    for d, labels in indexers.items():
+        source, target = indexes[d], pd.Index(labels)
+        if not (source.equals(target) or (source.is_unique and target.is_unique)):
+            return "reindex(non-unique index)"
     return None
 
 
@@ -3922,9 +4055,7 @@ def merge(
             return LinearExpression._from_store(res, model)
         exprs = _dense_copies(exprs, res)
     elif any(map(_is_sparse, exprs)):
-        reason = "merge(operand not a LinearExpression)"
-        if not linear:
-            reason = "merge(into a QuadraticExpression)"
+        reason = "merge(operand not a LinearExpression)" if linear else None
         exprs = _dense_copies(exprs, reason)
 
     data = [e.data if isinstance(e, BaseExpression) else e for e in exprs]

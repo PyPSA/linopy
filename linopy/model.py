@@ -11,6 +11,7 @@ import os
 import re
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
@@ -93,8 +94,8 @@ from linopy.piecewise import (
 )
 from linopy.remote import RemoteHandler
 from linopy.restrict.matrix import DROPPED_ROW_TOL
-from linopy.scaling import validate_scaling
-from linopy.semantics import check_user_nan, enforce_no_multiindex
+from linopy.scaling import scalar_scaling, validate_scaling
+from linopy.semantics import check_user_nan, enforce_no_multiindex, warn_outside_linopy
 from linopy.solver_capabilities import solver_supports
 from linopy.solvers import (
     IO_APIS,
@@ -489,6 +490,9 @@ class Model:
         spec: SpecLike,
         sources: Mapping[str, Any] | Dataset,
         store: bool = False,
+        expressions: bool = True,
+        rename: Mapping[str, str] | Callable[[str], str] | None = None,
+        dim_order: Sequence[str] | None = None,
         **model_kwargs: Any,
     ) -> Model:
         """
@@ -513,7 +517,9 @@ class Model:
             with exactly one column per dimension and its values under its
             own name, a ``DataArray`` over its dimensions, or one number if
             it has none. A relation is a pandas or polars ``DataFrame`` with
-            exactly its declared columns. See :doc:`spec-data`.
+            exactly its declared columns. A table exporting the Arrow stream
+            interface, e.g. a pyarrow Table or a DuckDB relation, is read into
+            polars once. See :doc:`spec-data`.
         store : bool, default False
             Write the spec's parameters, unfilled with a missing row a NaN
             hole, and its relations into ``model.parameters`` under their
@@ -522,8 +528,32 @@ class Model:
             the model from them, edits included. An edit reaches the
             variables, constraints and objective only on that rebuild, while
             :func:`linopy.spec.evaluate` reads it at once.
+        expressions : bool, default True
+            Add the named expressions holding a variable term to
+            ``model.expressions``. A build is faster without them, and
+            :func:`linopy.spec.evaluate` reads them either way.
+        rename : mapping or function, optional
+            The model name of each variable and constraint, keyed by its
+            spec name, as :meth:`pandas.DataFrame.rename` takes it: a mapping
+            or a function. An entry a mapping leaves out keeps its spec
+            name, and the entries a ``piecewise:`` curve expands into are
+            named too. Expressions and duals in the spec keep reading spec
+            names. Pass the same *rename* to :func:`linopy.spec.evaluate`.
+        dim_order : sequence of str, optional
+            The axis order of each variable, constraint and named expression
+            the spec builds, and so the order its labels are allocated in.
+            The dims of an entry named here come first, in this order; the
+            rest keep the order ``None`` gives them: by name, except that a
+            dim only the data side of a constraint carries, such as a
+            piecewise breakpoint dim, comes last. A name an entry lacks is
+            ignored there. For instance, ``dim_order=["store"]`` builds a
+            variable over ``snapshot`` and ``store`` as
+            ``(store, snapshot)``, where ``None`` gives
+            ``(snapshot, store)``. Pass the same *dim_order* to
+            :func:`linopy.spec.evaluate`.
         **model_kwargs
-            Passed to :class:`Model`, such as ``sparse=True``.
+            Passed to :class:`Model`, such as ``solver_dir``. The model is
+            always sparse, ``Model(sparse=True)``.
 
         Returns
         -------
@@ -533,8 +563,18 @@ class Model:
         ------
         ValueError
             If *spec* is a one-line ``str`` ending in ``.yaml`` or ``.yml``.
+        ValueError
+            If *model_kwargs* holds ``sparse=False``.
         linopy.spec.SpecDataError
             If the data does not fit the spec.
+        KeyError
+            If a key of a mapping *rename* names no variable or constraint.
+        ValueError
+            If *rename* gives two variables, or two constraints, one name.
+        TypeError
+            If *dim_order* is a ``str``.
+        ValueError
+            If *dim_order* names a dim twice.
 
         Warns
         -----
@@ -544,8 +584,12 @@ class Model:
         """
         from linopy.spec.api import build_into
 
-        model = cls(**model_kwargs)
-        build_into(model, spec, sources, store)
+        if not model_kwargs.pop("sparse", True):
+            raise ValueError(
+                "Model.from_spec builds a sparse model only: drop sparse=False."
+            )
+        model = cls(sparse=True, **model_kwargs)
+        build_into(model, spec, sources, store, expressions, rename, dim_order)
         return model
 
     @property
@@ -1392,13 +1436,12 @@ class Model:
                 else (as_dataarray(mask).astype(bool) & rhs_mask)
             )
 
-        if isinstance(scaling, int | float | np.number):
-            scaling = DataArray(float(scaling))
-        else:
-            scaling = broadcast_to_coords(
+        row_scaling = scalar_scaling(scaling, "constraint scaling")
+        if row_scaling is None:
+            broadcast = broadcast_to_coords(
                 scaling, rhs.coords, label="constraint scaling"
             )
-        row_scaling = validate_scaling(scaling, "constraint scaling")
+            row_scaling = validate_scaling(broadcast, "constraint scaling")
 
         if mask is not None:
             on_grid = (
@@ -2058,7 +2101,6 @@ class Model:
         warmstart_fn: str | Path | None = None,
         keep_files: bool = False,
         env: Any = None,
-        sanitize_zeros: bool = True,
         sanitize_infinities: bool = True,
         slice_size: int = 2_000_000,
         remote: RemoteHandler | None = None,
@@ -2121,12 +2163,10 @@ class Model:
         env : gurobi.Env, optional
             Existing environment passed to the solver (e.g. `gurobipy.Env`).
             Currently only in use for Gurobi. The default is None.
-        sanitize_zeros : bool, optional
-            Whether to set terms with zero coefficient as missing.
-            This will remove unneeded overhead in the lp file writing.
-            The default is True.
         sanitize_infinities : bool, optional
-            Whether to filter out constraints that are subject to `<= inf` or `>= -inf`.
+            Whether to leave constraint rows subject to `<= inf` or `>= -inf`
+            out of this solve. Their labels are kept, so the model is
+            unchanged afterwards, and their dual is NaN.
         slice_size : int, optional
             Size of the slice to use for writing the lp file. The slice size
             is used to split large variables and constraints into smaller
@@ -2168,10 +2208,16 @@ class Model:
         call, but not by garbage collection: a model that merely goes out of
         scope leaves its solver open.
         """
-        if mock_solve:
-            return self._mock_solve(
-                sanitize_zeros=sanitize_zeros, sanitize_infinities=sanitize_infinities
+        if solver_options.pop("sanitize_zeros", None) is not None:
+            warn_outside_linopy(
+                "`sanitize_zeros` is no longer supported and has no effect. linopy "
+                "skips terms with a zero coefficient; the solver handles near-zero "
+                "ones.",
+                FutureWarning,
             )
+
+        if mock_solve:
+            return self._mock_solve(sanitize_infinities=sanitize_infinities)
 
         # check io_api
         if io_api is not None and io_api not in IO_APIS:
@@ -2199,7 +2245,6 @@ class Model:
                 basis_fn=basis_fn,
                 warmstart_fn=warmstart_fn,
                 keep_files=keep_files,
-                sanitize_zeros=sanitize_zeros,
                 reformulate_sos=reformulate_sos,
                 **solver_options,
             )
@@ -2250,12 +2295,12 @@ class Model:
             else:
                 solution_fn = self.get_solution_file()
 
-        with sos_reformulation_context(self, solver_name, reformulate_sos):
-            if sanitize_zeros:
-                self.constraints.sanitize_zeros()
-            if sanitize_infinities:
-                self.constraints.sanitize_infinities()
-
+        with (
+            sos_reformulation_context(self, solver_name, reformulate_sos),
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext(),
+        ):
             try:
                 self.solver = None  # closes any previous solver
                 if io_api == "direct":
@@ -2588,7 +2633,6 @@ class Model:
 
     def _mock_solve(
         self,
-        sanitize_zeros: bool = True,
         sanitize_infinities: bool = True,
     ) -> tuple[str, str]:
         solver_name = "mock"
@@ -2598,21 +2642,20 @@ class Model:
         # reset result
         self.reset_solution()
 
-        if sanitize_zeros:
-            self.constraints.sanitize_zeros()
+        with (
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext()
+        ):
+            self.objective._value = 0.0
+            self.status = "ok"
+            self.termination_condition = TerminationCondition.optimal.value
 
-        if sanitize_infinities:
-            self.constraints.sanitize_infinities()
+            for name, var in self.variables.items():
+                var.solution = xr.DataArray(0.0, var.coords)
 
-        self.objective._value = 0.0
-        self.status = "ok"
-        self.termination_condition = TerminationCondition.optimal.value
-
-        for name, var in self.variables.items():
-            var.solution = xr.DataArray(0.0, var.coords)
-
-        for name, con in self.constraints.items():
-            con.dual = xr.DataArray(0.0, con.labels.coords)
+            for name, con in self.constraints.items():
+                con.dual = xr.DataArray(0.0, con.labels.coords)
 
         return "ok", "none"
 

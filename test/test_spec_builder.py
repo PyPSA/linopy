@@ -7,11 +7,14 @@ expressions and the assumptions checked against the data.
 from __future__ import annotations
 
 import glob
+import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import polars as pl
 import pytest
 import xarray as xr
 
@@ -25,6 +28,7 @@ from spec_helpers import (  # noqa: E402
     CURVE_SPEC,
     DISPATCH_DATA,
     DISPATCH_P,
+    EXAMPLE_DISPATCH,
     EXAMPLES_DIR,
     FULL_X,
     FULL_Y,
@@ -34,6 +38,7 @@ from spec_helpers import (  # noqa: E402
     RAGGED_Y,
     UNITS,
     curve,
+    eager,
     needs_examples,
     solved,
     with_,
@@ -42,9 +47,16 @@ from spec_helpers import (  # noqa: E402
 
 import linopy  # noqa: E402
 from linopy import Model  # noqa: E402
+from linopy.constants import TERM_DIM  # noqa: E402
 from linopy.spec import SpecDataError, evaluate  # noqa: E402
 from linopy.spec.api import lower  # noqa: E402
-from linopy.testing import assert_conequal, synthetic_sources  # noqa: E402
+from linopy.testing import (  # noqa: E402
+    assert_conequal,
+    assert_linequal,
+    assert_model_equal,
+    assert_quadequal,
+    synthetic_sources,
+)
 
 REFUSED: dict[str, tuple[type[Exception], str]] = {
     "operators/shift_by_parameter.yaml": (
@@ -87,83 +99,6 @@ def test_every_mathspec_example_builds_and_solves(path: Path) -> None:
     m = solved(path, synthetic_sources(path), store=False)
     assert set(m.variables) == set(program.variables)
     assert m.termination_condition in ("optimal", "infeasible")
-
-
-PYPSA = Path(EXAMPLES_DIR or "", "pypsa.yaml")
-COMMITTED = ("Generator", "Link", "Process")
-PYPSA_SCHEDULES = (
-    "Generator_p_set Link_p_set Process_p_set Line_s_set Transformer_s_set "
-    "StorageUnit_p_set StorageUnit_p_dispatch_set StorageUnit_p_store_set "
-    "StorageUnit_state_of_charge_set Store_e_set Store_p_set"
-).split()
-PYPSA_DATA: dict[str, Any] = {
-    "snapshot_weightings_generators": 1.0,
-    "StorageUnit_opens_late": False,
-    "Store_opens_late": False,
-    **{
-        f"{c}_marginal_cost_quadratic": 0.0
-        for c in (*COMMITTED, "StorageUnit", "Store")
-    },
-    "CVaR_alpha": 0.5,
-    "Generator_marginal_cost_curve_p": np.nan,
-    "Generator_marginal_cost_curve_cost": np.nan,
-    **dict.fromkeys(PYPSA_SCHEDULES, 0.0),
-    "Line_loss_offset": 0.0,
-    "Transformer_loss_offset": 0.0,
-    "Transformer_phase_shift_min": 0.0,
-    "Transformer_phase_shift_weight": 0.0,
-    "StorageUnit_p_min_pu": 0.0,
-    "Store_e_min_pu": 0.0,
-    **{f"{c}_e_sum_min": -np.inf for c in ("Generator", "Link", "Process", "Store")},
-    "Carrier_max_growth": 1e3,
-    **{f"{c}_maintenance_start_blocked": False for c in COMMITTED},
-    **{f"{c}_maintenance_duration": 1 for c in COMMITTED},
-    **{f"{c}_{d}_time_brought_in": 0 for c in COMMITTED for d in ("up", "down")},
-    **{
-        f"{c}_nom_min": 0.0
-        for c in (
-            "Generator_p",
-            "Link_p",
-            "Process_p",
-            "StorageUnit_p",
-            "Store_e",
-            "Line_s",
-            "Transformer_s",
-        )
-    },
-    "Store_p_min_pu": -1.0,
-    "StorageUnit_state_of_charge_initial_per_period": False,
-    "Store_e_initial_per_period": False,
-    "period_weight_years": 1.0,
-}
-
-
-def pypsa_sources(**overrides: Any) -> dict[str, Any]:
-    """Two labels per dimension of synthetic data that pypsa.yaml's assumptions accept and that solves."""
-    sources = synthetic_sources(PYPSA, n=2)
-    for name, value in {**PYPSA_DATA, **overrides}.items():
-        held = sources[name]
-        sources[name] = (
-            xr.full_like(held, value) if isinstance(held, xr.DataArray) else value
-        )
-    return sources
-
-
-@needs_examples
-@pytest.mark.slow
-def test_the_pypsa_example_solves_on_data_its_assumptions_accept() -> None:
-    sources = pypsa_sources()
-    m = solved(PYPSA, sources, store=False)
-    assert m.termination_condition == "optimal"
-    assert int((m.constraints["CVaR_excess"].labels != -1).sum()) == 2
-    assert set(evaluate(PYPSA, m, sources=sources)) == set(lower(PYPSA).expressions)
-
-
-@needs_examples
-def test_the_pypsa_example_refuses_a_quadratic_cost_under_a_risk_preference() -> None:
-    sources = pypsa_sources(Generator_marginal_cost_quadratic=1.0)
-    with pytest.raises(SpecDataError, match="quadratic_without_risk_preference"):
-        Model.from_spec(PYPSA, sources, store=False)
 
 
 def test_the_dispatch_example_solves_and_its_expressions_fold() -> None:
@@ -414,7 +349,6 @@ def absent_row(expression: str) -> dict[str, Any]:
         pytest.param("x <= a", [1, 2], id="constant-side"),
         pytest.param("x <= shift(a, along=t, offset=1, edge=0)", [0, 2], id="shift"),
         pytest.param("x <= at(z, by=grp[s])", [2], id="at"),
-        pytest.param("sum_back(a * x, along=t, window=2) <= 4", [1, 2], id="sum-back"),
     ],
 )
 def test_an_absent_row_masks_the_row_it_reaches(
@@ -422,6 +356,19 @@ def test_an_absent_row_masks_the_row_it_reaches(
 ) -> None:
     row = Model.from_spec(absent_row(expression), ABSENT_DATA).constraints["row"]
     assert T[(row.labels != -1).to_numpy()].tolist() == kept
+
+
+def test_a_row_of_nothing_but_an_absent_window_is_refused_like_sum() -> None:
+    spec = absent_row("sum_back(a * x, along=t, window=2) >= 4")
+    with pytest.raises(SpecDataError, match="1 row.*do not hold.*at t=0.*0 >= 4"):
+        Model.from_spec(spec, ABSENT_DATA)
+
+
+def test_a_row_of_nothing_but_an_absent_window_is_kept_where_it_holds() -> None:
+    spec = absent_row("sum_back(a * x, along=t, window=2) <= 4")
+    row = Model.from_spec(spec, ABSENT_DATA).constraints["row"]
+    assert (row.labels != -1).values.tolist() == [True, True, True]
+    assert row.lhs.has_terms.values.tolist() == [False, True, True]
 
 
 def test_an_absent_summand_is_dropped() -> None:
@@ -628,12 +575,24 @@ def test_an_edge_value_stands_in_for_the_vacated_row() -> None:
     assert float(first.rhs) == 0.0
 
 
-def test_a_row_the_data_emptied_of_variables_is_refused() -> None:
-    """A zero absence leaves ``0 <= relmax`` standing, which linopy cannot carry and a solver would never see."""
+@pytest.mark.parametrize(
+    ("missing", "expression", "reads"),
+    [
+        (0, "size >= relmax", "0 >= 0.5"),
+        (0, "relmax <= size", "0 >= 0.5"),
+        (5, "size <= relmax", "5 <= 0.5"),
+        (0, "size == relmax", "0 == 0.5"),
+    ],
+)
+def test_a_row_the_data_empties_of_variables_is_refused_where_it_does_not_hold(
+    missing: float, expression: str, reads: str
+) -> None:
+    """A missing value leaves a constant row standing, which makes the model infeasible."""
     with pytest.raises(
-        SpecDataError, match=r"(?s)constraint 'sized'.*Supply the rows of the variables"
+        SpecDataError,
+        match=rf"(?s)constraint 'sized': 1 row.*at f='b', which reads {reads}",
     ):
-        Model.from_spec(sized(0, "size <= relmax"), ENVELOPE_DATA)
+        Model.from_spec(sized(missing, expression), ENVELOPE_DATA)
 
 
 def quotient(expression: str, where: str | None = None) -> dict[str, Any]:
@@ -699,6 +658,153 @@ def test_arithmetic_is_not_refused_on_a_row_masked_out() -> None:
     assert int(m.constraints["row"].labels.sel(t=0)) == -1
 
 
+def guarded(row: str, cases: dict[str, Any], otherwise: Any) -> dict[str, Any]:
+    """:func:`quotient` with a row reading the named expression ``used``, defined by *cases*."""
+    used = {"dims": ["t"], "cases": cases, "otherwise": otherwise}
+    return with_(quotient(row), expressions={"used": used})
+
+
+UNRATED = {"unrated": {"when": "a == inf", "expression": 1}}
+RATED = {"rated": {"when": "a < inf", "expression": "a * b"}}
+
+
+@pytest.mark.parametrize(
+    ("cases", "otherwise"),
+    [
+        pytest.param(UNRATED, "a * b", id="otherwise"),
+        pytest.param(RATED, 1, id="case"),
+    ],
+)
+def test_a_case_value_is_not_refused_where_another_case_applies(
+    cases: dict[str, Any], otherwise: Any
+) -> None:
+    """``a * b`` is inf * 0 on ``t=0``, which a case claims: a value is read only within its region (#1148)."""
+    spec = guarded("x <= used", cases, otherwise)
+    m = Model.from_spec(spec, INF_AT_0)
+    row = m.constraints["row"]
+    assert row.rhs.values.tolist() == [1.0, 4.0, 5.0]
+    assert row.coeffs.squeeze().values.tolist() == [1.0, 1.0, 1.0]
+    folded = evaluate(spec, m, "used", sources=INF_AT_0)["used"]
+    assert folded.values.tolist() == [1.0, 4.0, 5.0]
+
+
+def test_a_case_term_is_not_refused_where_another_case_applies() -> None:
+    spec = guarded(
+        "used <= 3", {"unrated": {"when": "a == inf", "expression": "x"}}, "a * b * x"
+    )
+    row = Model.from_spec(spec, INF_AT_0).constraints["row"]
+    assert row.coeffs.where(row.vars != -1).sum(TERM_DIM).values.tolist() == [1, 4, 5]
+    assert row.rhs.values.tolist() == [3.0, 3.0, 3.0]
+
+
+SHIFTED_PRODUCT = "shift(a * b, along=t, offset=1, edge=0)"
+
+
+@pytest.mark.parametrize(
+    ("cases", "otherwise"),
+    [
+        pytest.param({"high": {"when": "b > 4", "expression": 1}}, "a * b", id="own"),
+        pytest.param(
+            {"pos": {"when": "b > 0", "expression": SHIFTED_PRODUCT}}, 0, id="shift"
+        ),
+        pytest.param(UNRATED, SHIFTED_PRODUCT, id="otherwise-shift"),
+        pytest.param(
+            UNRATED, "sum_back(a * b, along=t, window=2)", id="otherwise-window"
+        ),
+    ],
+)
+def test_a_case_value_is_refused_where_it_is_read(
+    cases: dict[str, Any], otherwise: Any
+) -> None:
+    """``a * b`` is inf * 0 on ``t=0``, read there by the case that applies, or from ``t=1`` by a shift or window."""
+    spec = guarded("x <= used", cases, otherwise)
+    with pytest.raises(SpecDataError, match=r"constraint 'row'.*not finite at t=0"):
+        Model.from_spec(spec, INF_AT_0)
+
+
+@pytest.mark.parametrize(
+    ("row", "dims", "case", "rhs"),
+    [
+        pytest.param(
+            "x <= used",
+            ["t"],
+            "sum_back(b, along=t, window=5)",
+            [0.0, 4.0, 5.0],
+            id="unread",
+        ),
+        pytest.param(
+            "x <= sum(used, over=s)", ["t", "s"], "y", [0.0, 8.0, 10.0], id="zero"
+        ),
+    ],
+)
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_case_that_applies_nowhere_is_not_evaluated(
+    row: str, dims: list[str], case: str, rhs: list[float], build: Callable[..., Model]
+) -> None:
+    """No ``b`` is negative, so a window wider than ``t`` is never read, and the case is zero over its dimensions."""
+    spec = with_(
+        quotient(row),
+        dimensions={"s": {"dtype": "str"}},
+        variables={"y": {"dims": ["s"], "bounds": {"lower": 0, "upper": 1}}},
+        expressions={
+            "used": {
+                "dims": dims,
+                "cases": {"neg": {"when": "b < 0", "expression": case}},
+                "otherwise": "b",
+            }
+        },
+    )
+    built = build(spec, {**INF_AT_0, "s": GROUPS}).constraints["row"]
+    assert built.rhs.values.tolist() == rhs
+
+
+def test_a_case_value_over_an_empty_dimension_is_read_within_its_region() -> None:
+    """A sum over a dimension without a coordinate builds no term but reads its data, a case's value within its region."""
+    spec = with_(
+        quotient("x <= sum(used, over=s)"),
+        dimensions={"s": {"dtype": "int"}},
+        variables={"y": {"dims": ["s"], "bounds": {"lower": 0, "upper": 1}}},
+        expressions={
+            "used": {
+                "dims": ["t", "s"],
+                "cases": {"unrated": {"when": "a == inf", "expression": "y"}},
+                "otherwise": "a * b * y",
+            }
+        },
+    )
+    data = {**INF_AT_0, "s": pd.Index([], dtype=int, name="s")}
+    row = Model.from_spec(spec, data).constraints["row"]
+    assert row.rhs.values.tolist() == [0.0, 0.0, 0.0]
+
+
+GATED_ON = {
+    "variables": {
+        "on": {
+            "dims": ["t"],
+            "where": "a < 2",
+            "missing": 0,
+            "bounds": {"lower": 0, "upper": 1},
+        }
+    }
+}
+
+
+def test_an_infinity_times_a_term_absent_there_is_not_refused_on_a_row_masked_out() -> (
+    None
+):
+    """``a * on`` read 0 * inf at t=0, a NaN core linopy refused though no row built there."""
+    spec = with_(quotient("x <= a * on", where="a < 2"), **GATED_ON)
+    m = Model.from_spec(spec, INF_AT_0)
+    assert m.constraints["row"].labels.values.tolist()[0] == -1, (
+        "the row at t=0 is masked out"
+    )
+
+
+def test_an_infinity_times_a_term_absent_there_is_refused_on_a_built_row() -> None:
+    with pytest.raises(ValueError, match="produced NaN"):
+        Model.from_spec(with_(quotient("x <= a * on"), **GATED_ON), INF_AT_0)
+
+
 def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() -> None:
     masked = quotient("x + a / b >= 1", where="b > 0")
     spec = with_(
@@ -708,16 +814,167 @@ def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() 
         Model.from_spec(spec, ZERO_AT_0)
 
 
+SUCC = {"relations": {"succ": {"key": "t", "values": {"u": "t"}}}}
+SUCC_DATA = {**ZERO_AT_0, "succ": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
+
+
 @pytest.mark.parametrize(
-    ("missing", "expression"), [(0, "size >= 0"), (5, "size >= 5")]
+    "expression",
+    [
+        pytest.param("x <= shift(a / b, along=t, offset=1, edge=0)", id="shift"),
+        pytest.param("x <= sum_back(a / b, along=t, window=2)", id="window"),
+        pytest.param("x <= at(a / b, by=succ[u])", id="lookup"),
+        pytest.param("x <= sum(a / b, over=t)", id="sum"),
+        pytest.param("shift(a / b * x, along=t, offset=1, edge=0) <= 1", id="term"),
+    ],
 )
-def test_a_dead_row_of_missing_values_whose_sides_are_equal_is_only_warned_about(
+def test_a_where_does_not_guard_what_a_row_reads_at_another_coordinate(
+    expression: str,
+) -> None:
+    """``b > 0`` masks t=0 only, and row t=1 reads ``a / b`` at t=0."""
+    spec = with_(quotient(expression, where="b > 0"), **SUCC)
+    with pytest.raises(SpecDataError, match="divide of 'a', 'b' is not finite at t=0"):
+        Model.from_spec(spec, SUCC_DATA)
+
+
+@pytest.mark.parametrize(
+    ("expression", "rhs"),
+    [
+        pytest.param("x <= shift(a, along=t, offset=1, edge=0) / b", [0.0, 0.2]),
+        pytest.param("x <= a / b + shift(a, along=t, offset=1, edge=0)", [0.25, 1.2]),
+        pytest.param("x <= sum(a, over=t) / b", [0.5, 0.4]),
+    ],
+    ids=["shift-then-divide", "beside-a-shift", "sum-then-divide"],
+)
+def test_a_where_guards_what_a_row_reads_at_its_own_coordinate(
+    expression: str, rhs: list[float]
+) -> None:
+    m = Model.from_spec(quotient(expression, where="b > 0"), ZERO_AT_0)
+    built = m.constraints["row"]
+    assert built.labels.values.tolist()[0] == -1
+    assert built.rhs.values.tolist()[1:] == pytest.approx(rhs)
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        pytest.param("shift(a / b > 0.1, along=t, offset=1)", id="shift"),
+        pytest.param("at(a / b > 0.1, by=succ[u])", id="lookup"),
+        pytest.param("count(a / b > 0.1, over=t) >= 1", id="count"),
+    ],
+)
+def test_a_where_does_not_guard_what_a_condition_reads_at_another_coordinate(
+    when: str,
+) -> None:
+    region = {"on": {"when": when, "expression": "a"}}
+    spec = with_(
+        quotient("x <= r", where="b > 0"),
+        expressions={"r": {"dims": ["t"], "cases": region, "otherwise": 0}},
+        **SUCC,
+    )
+    with pytest.raises(SpecDataError, match="divide of 'a', 'b' is not finite at t=0"):
+        Model.from_spec(spec, SUCC_DATA)
+
+
+def test_a_where_drops_every_guard_along_the_axis_a_reader_moves() -> None:
+    """No kept row reads t=0, yet the shift along t is guarded nowhere on t."""
+    spec = quotient("x <= shift(a / b, along=t, offset=1, edge=0)", where="t > 1")
+    with pytest.raises(SpecDataError, match="divide of 'a', 'b' is not finite at t=0"):
+        Model.from_spec(spec, ZERO_AT_0)
+
+
+def test_a_where_does_not_guard_a_shift_summed_over_an_empty_dimension() -> None:
+    expression = "x + sum(shift(a / b * y, along=t, offset=1, edge=0), over=e) <= 1"
+    spec = with_(
+        quotient(expression, where="b > 0"),
+        dimensions={"e": {"dtype": "str"}},
+        variables={"y": {"dims": ["t", "e"], "bounds": {"lower": 0, "upper": 1}}},
+    )
+    data = {**ZERO_AT_0, "e": pd.Index([], name="e", dtype=str)}
+    with pytest.raises(SpecDataError, match="divide of 'a', 'b' is not finite at t=0"):
+        Model.from_spec(spec, data)
+
+
+@pytest.mark.parametrize(
+    ("expression", "rhs"),
+    [
+        pytest.param(
+            "x <= shift(a / b, along=t, offset=1, edge=0)", [0.0, 0.5, 0.5], id="shift"
+        ),
+        pytest.param("x <= at(a / b, by=lag[u])", [0.5, 0.5, 0.5], id="lookup"),
+    ],
+)
+def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
+    expression: str, rhs: list[float]
+) -> None:
+    """``b > 0`` masks s=p, where ``a / b`` is inf, and each reader moves along t only."""
+    row = {"dims": ["t", "s"], "where": "b > 0", "expression": expression}
+    spec = with_(
+        quotient(""),
+        dimensions={"s": {"dtype": "str"}},
+        relations={"lag": {"key": ["t", "s"], "values": {"u": "t"}}},
+        parameters={"a": {"dims": ["t", "s"]}, "b": {"dims": ["t", "s"]}},
+        variables={"x": {"dims": ["t", "s"], "bounds": {"lower": 0, "upper": 10}}},
+        constraints={"row": row},
+        objective={"sense": "minimize", "expression": "sum(x, over=[t, s])"},
+    )
+    lag = {"t": [0, 0, 1, 1, 2, 2], "s": ["p", "q"] * 3, "u": [0, 0, 0, 0, 1, 1]}
+    data = {
+        "t": T,
+        "s": GROUPS,
+        "lag": pd.DataFrame(lag),
+        "a": xr.DataArray(np.ones((3, 2)), coords=[T, GROUPS]),
+        "b": xr.DataArray([[0.0, 2.0]] * 3, coords=[T, GROUPS]),
+    }
+    built = Model.from_spec(spec, data).constraints["row"]
+    assert built.rhs.sel(s="q").values.tolist() == rhs
+
+
+@pytest.mark.parametrize(
+    ("missing", "expression"),
+    [(0, "size >= 0"), (5, "size >= 5"), (0, "size <= relmax")],
+)
+def test_a_row_the_data_empties_of_variables_is_kept_where_it_holds(
     missing: float, expression: str
 ) -> None:
-    with pytest.warns(UserWarning, match=r"constraint 'sized'.*trivially true"):
-        m = solved(sized(missing, expression), ENVELOPE_DATA)
+    m = solved(sized(missing, expression), ENVELOPE_DATA)
     assert m.termination_condition == "optimal"
-    assert (m.constraints["sized"].vars.sel(f="b") == -1).all()
+    sized_row = m.constraints["sized"]
+    assert (sized_row.labels != -1).values.tolist() == [True, True]
+    assert sized_row.lhs.has_terms.values.tolist() == [True, False]
+
+
+def rounded(at_b: float) -> dict[str, Any]:
+    """:data:`ENVELOPE_DATA` with ``relmax`` *at_b* at ``f='b'``, where :func:`sized` empties the row."""
+    return {**ENVELOPE_DATA, "relmax": xr.DataArray([0.5, at_b], coords=[F])}
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+@pytest.mark.parametrize(
+    "expression", ["size == relmax", "size >= relmax", "size <= -relmax"]
+)
+def test_a_row_the_data_empties_of_variables_holds_within_a_rounding_error(
+    expression: str, build: Callable[..., Model]
+) -> None:
+    sized_row = build(sized(0, expression), rounded(0.1 + 0.2 - 0.3))
+    assert (sized_row.constraints["sized"].labels != -1).values.tolist() == [True, True]
+
+
+def test_a_row_the_data_empties_of_variables_is_refused_beyond_a_rounding_error() -> (
+    None
+):
+    with pytest.raises(
+        SpecDataError, match=r"at f='b', which reads 0 == 1e-06.*cannot hold"
+    ):
+        Model.from_spec(sized(0, "size == relmax"), rounded(1e-6))
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_row_a_masked_variable_leaves_is_absent_and_not_refused(
+    build: Callable[..., Model],
+) -> None:
+    sized_row = build(sized("absent", "size >= 5"), ENVELOPE_DATA).constraints["sized"]
+    assert (sized_row.labels != -1).values.tolist() == [True, False]
 
 
 def test_a_coefficient_needs_no_row_where_its_variable_is_absent() -> None:
@@ -764,6 +1021,17 @@ def test_a_fully_masked_constraint_adds_no_group_and_reads_a_nan_dual() -> None:
     assert evaluate(spec, m, "price")["price"].isnull().all()
 
 
+@pytest.mark.parametrize("expression", ["x <= 4", "x <= 2 * x", "x + x <= x"])
+def test_a_constraint_of_masked_variables_alone_adds_no_group(expression: str) -> None:
+    spec = with_(
+        SCALAR_SWITCH,
+        constraints={"cap": {"dims": ["i"], "expression": expression}},
+    )
+    m = solved(spec, {"i": [1, 2], "on": False})
+    assert list(m.constraints) == []
+    assert m.objective.value == pytest.approx(4.0)
+
+
 @pytest.mark.parametrize("expression", ["y <= 5", "5 >= y"], ids=["left", "flipped"])
 def test_a_constraint_is_framed_in_the_name_order_of_its_dims(expression: str) -> None:
     spec = {
@@ -776,15 +1044,48 @@ def test_a_constraint_is_framed_in_the_name_order_of_its_dims(expression: str) -
     assert m.constraints["k"].lhs.coord_dims == ("g", "t")
 
 
-@pytest.mark.parametrize("row", ["sum(x, over=t) >= 5", "sum(x, over=t) <= 0"])
-def test_a_dimension_with_no_members_empties_a_summed_row(row: str) -> None:
+@pytest.mark.parametrize("expression", ["x * z", "z * x"])
+def test_a_quadratic_expression_is_framed_in_the_name_order_of_its_dims(
+    expression: str,
+) -> None:
+    spec = {
+        "dimensions": {"t": {"dtype": "int"}, "g": {"dtype": "str"}},
+        "variables": {"x": {"dims": ["t"]}, "z": {"dims": ["g"]}},
+        "expressions": {"k": {"dims": ["t", "g"], "expression": expression}},
+    }
+    k = Model.from_spec(spec, {"t": T, "g": ["a", "b"]}).expressions["k"]
+    assert isinstance(k, linopy.QuadraticExpression)
+    assert k.coord_dims == ("g", "t")
+    assert k.data["vars"].dims[:2] == ("g", "t")
+
+
+def without_members(row: str, build: Callable[..., Model] = Model.from_spec) -> Model:
+    """:data:`SPARSE_SPEC` with a scalar row *row*, built with *build* over a ``t`` without members."""
     spec = with_(SPARSE_SPEC, constraints={"budget": {"dims": [], "expression": row}})
     empty = pd.Index([], name="t", dtype=int)
     none = xr.DataArray(np.array([], dtype=float), coords=[empty])
+    return build(spec, {"t": empty, "w": none, "c": none})
+
+
+@pytest.mark.parametrize("row", ["sum(x, over=t) >= 5", "sum(x, over=t) == 1"])
+def test_a_summed_row_a_dimension_without_members_empties_is_refused_where_it_does_not_hold(
+    row: str,
+) -> None:
     with pytest.raises(
-        SpecDataError, match="constraint 'budget'.*hold no variable term"
+        SpecDataError, match="constraint 'budget'.*do not hold.*the only row"
     ):
-        Model.from_spec(spec, {"t": empty, "w": none, "c": none})
+        without_members(row)
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+@pytest.mark.parametrize("row", ["sum(x, over=t) <= 0", "sum(x, over=t) == 0"])
+def test_a_summed_row_a_dimension_without_members_empties_is_kept_where_it_holds(
+    row: str, build: Callable[..., Model]
+) -> None:
+    budget = without_members(row, build).constraints["budget"]
+    assert int(budget.labels) != -1
+    assert not np.signbit(budget.rhs.values)
+    assert not budget.lhs.has_terms
 
 
 @pytest.mark.parametrize(("missing", "kept"), [("absent", False), (0, True)])
@@ -807,6 +1108,23 @@ def test_a_missing_row_in_a_where_reads_the_way_missing_says(
         spec, {"f": ["a", "b"], "count": pd.DataFrame({"f": ["a"], "count": [0]})}
     )
     assert (m.variables["x"].labels != -1).values.tolist() == [True, kept]
+
+
+def test_a_where_reads_a_window_of_absent_rows_as_the_sum_of_the_rest() -> None:
+    spec = {
+        "dimensions": {"t": {"dtype": "int", "ordered": True}},
+        "parameters": {"p": {"dims": ["t"], "missing": "absent"}},
+        "variables": {
+            "x": {
+                "dims": ["t"],
+                "where": "sum_back(p, along=t, window=2) <= 1",
+                "bounds": {"lower": 0, "upper": 1},
+            }
+        },
+    }
+    p = pd.DataFrame({"t": [1, 2], "p": [1.0, 5.0]})
+    m = Model.from_spec(spec, {"t": T, "p": p})
+    assert (m.variables["x"].labels != -1).values.tolist() == [True, True, False]
 
 
 @pytest.mark.parametrize(
@@ -880,6 +1198,26 @@ def test_a_sos2_curve_is_built_as_a_special_ordered_set() -> None:
     )
     m = Model.from_spec(spec, {**CURVE_DATA, "bp_x": FULL_X, "bp_y": FULL_Y})
     assert m.variables["cost_curve_lam"].attrs["sos_type"] == 2
+
+
+def test_rename_names_the_entries_a_curve_expands_into() -> None:
+    spec = with_(
+        CURVE_SPEC,
+        piecewise={
+            "cost_curve": {
+                "along": "bp",
+                "dims": ["snapshot", "generator"],
+                "links": {"p": ["p", "bp_x"], "op_cost": ["op_cost", "bp_y"]},
+                "method": "sos2",
+            }
+        },
+    )
+    data = {**CURVE_DATA, "bp_x": FULL_X, "bp_y": FULL_Y}
+    plain = Model.from_spec(spec, data)
+    m = Model.from_spec(spec, data, rename=lambda name: f"pw-{name}")
+    assert list(m.variables) == [f"pw-{name}" for name in plain.variables]
+    assert list(m.constraints) == [f"pw-{name}" for name in plain.constraints]
+    assert m.variables["pw-cost_curve_lam"].attrs["sos_type"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1004,6 +1342,57 @@ def test_a_quadratic_objective_builds() -> None:
     )
     m = Model.from_spec(spec, {"t": T, "k": xr.zeros_like(FULL_C)})
     assert isinstance(m.objective.expression, linopy.QuadraticExpression)
+
+
+@pytest.mark.parametrize(
+    ("k", "quadratic"),
+    [
+        pytest.param([0.0, 0.0, 0.0], False, id="zeroed"),
+        pytest.param([0.0, 0.0, 2.0], True, id="kept"),
+    ],
+)
+def test_an_objective_is_quadratic_only_where_the_data_keeps_a_product(
+    k: list[float], quadratic: bool
+) -> None:
+    """A quadratic cost whose coefficients are all zero left a QuadraticExpression objective."""
+    spec = with_(
+        QUADRATIC_SPEC,
+        constraints={"cap": {"dims": ["t"], "expression": "x + y <= 5"}},
+        objective={"sense": "maximize", "expression": "sum(k * x * y + x, over=t)"},
+    )
+    m = Model.from_spec(spec, {"t": T, "k": xr.DataArray(k, coords=[T])})
+    assert isinstance(m.objective.expression, linopy.QuadraticExpression) is quadratic
+
+
+@pytest.mark.parametrize("product", ["k * x * y", "x * y * k", "k * (x * y)"])
+@pytest.mark.parametrize(
+    ("k", "quadratic"),
+    [
+        pytest.param([0.0, 0.0, 0.0], False, id="zeroed"),
+        pytest.param([0.0, 1.0, 2.0], True, id="kept"),
+    ],
+)
+def test_a_sparse_objective_builds_without_a_densify_notice(
+    product: str, k: list[float], quadratic: bool
+) -> None:
+    """A linear term met a quadratic one, which has no sparse backing, and warned of densifying."""
+    spec = with_(
+        QUADRATIC_SPEC,
+        constraints={"cap": {"dims": ["t"], "expression": "x + y <= 5"}},
+        objective={"sense": "maximize", "expression": f"sum({product} + x, over=t)"},
+    )
+    data = {"t": T, "k": xr.DataArray(k, coords=[T])}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", linopy.PerformanceWarning)
+        m = Model.from_spec(spec, data)
+    objective = m.objective.expression
+    want = eager(spec, data).objective.expression
+    assert isinstance(objective, linopy.QuadraticExpression) is quadratic
+    if quadratic:
+        assert_quadequal(objective, want)
+    else:
+        assert objective.is_sparse
+        assert_linequal(objective, want)
 
 
 def test_a_named_expression_reading_a_dual_is_not_built() -> None:
@@ -1194,3 +1583,221 @@ def test_a_declared_assumption_is_checked_against_the_data(
         return
     with pytest.raises(SpecDataError, match=match):
         Model.from_spec(spec, {**CURVE_DATA, **CURVES})
+
+
+# ---------------------------------------------------------------------------
+# what a build skips: declarations without a row, and what it is asked to leave out
+# ---------------------------------------------------------------------------
+
+
+class Recorded(dict):
+    """Sources that record the keys read from them."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.read: list[str] = []
+
+    def __getitem__(self, key: str) -> Any:
+        self.read.append(key)
+        return super().__getitem__(key)
+
+
+DEAD_ROWS: dict[str, Any] = {
+    "dimensions": {"g": {}, "h": {}},
+    "parameters": {
+        "on": {"dims": ["g"], "dtype": "bool"},
+        "cap": {"dims": ["g"]},
+        "floor": {"dims": ["g"]},
+        "bound": {"dims": ["h"]},
+        "limit": {"dims": ["h"]},
+    },
+    "variables": {
+        "x": {"dims": ["g"], "bounds": {"lower": 0, "upper": 1}},
+        "y": {"dims": ["h"], "bounds": {"lower": 0, "upper": "bound"}},
+    },
+    "constraints": {
+        "gated": {"dims": ["g"], "where": "on AND cap > 0", "expression": "x <= cap"},
+        "nowhere": {"dims": ["h"], "expression": "y <= limit"},
+    },
+    "assumptions": {"floored": {"where": "on", "holds": "floor > 0"}},
+    "objective": {"sense": "minimize", "expression": "sum(x)"},
+}
+G2 = pd.Index(["a", "b"], name="g")
+H0 = pd.Index([], name="h", dtype=str)
+
+
+def dead_rows_data(**overrides: Any) -> Recorded:
+    over_g = xr.DataArray([1.0, 2.0], coords=[G2])
+    over_h = xr.DataArray(np.array([], dtype=float), coords=[H0])
+    off = xr.DataArray([False, False], coords=[G2])
+    data = {"g": G2, "h": H0, "on": off, "cap": over_g, "floor": over_g}
+    return Recorded(data | {"bound": over_h, "limit": over_h} | overrides)
+
+
+def test_a_declaration_without_a_row_reads_no_parameter() -> None:
+    data = dead_rows_data()
+    m = Model.from_spec(DEAD_ROWS, data)
+    assert set(data.read) & set(DEAD_ROWS["parameters"]) == {"on"}
+    assert list(m.variables) == ["x", "y"]
+    assert m.variables["y"].size == 0
+    assert list(m.constraints) == []
+
+
+def test_a_variable_its_where_admits_nowhere_is_masked_with_its_bounds_unread() -> None:
+    gated = {"dims": ["g"], "where": "on", "bounds": {"lower": "floor", "upper": "cap"}}
+    spec = DEAD_ROWS | {"variables": DEAD_ROWS["variables"] | {"z": gated}}
+    data = dead_rows_data()
+    m = Model.from_spec(spec, data)
+    assert set(data.read) & set(DEAD_ROWS["parameters"]) == {"on"}
+    assert (m.variables["z"].labels == -1).all()
+    assert m._xCounter == 4
+
+
+SUMMED_TERM = {
+    "objective": {"sense": "minimize", "expression": "sum(x) + sum(y * limit)"}
+}
+SUMMED_DATA = {
+    "constraints": {
+        "capped": {"dims": ["g"], "expression": "x <= 1 + sum(limit, over=h)"}
+    }
+}
+OVER_NOTHING: dict[str, tuple[dict[str, Any], set[str]]] = {
+    "a summed term": (SUMMED_TERM, {"on", "limit"}),
+    "summed data": (SUMMED_DATA, {"on", "limit"}),
+    "an assumption": ({"assumptions": {"bounded": {"holds": "bound > 0"}}}, {"on"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("entries", "read"), OVER_NOTHING.values(), ids=list(OVER_NOTHING)
+)
+def test_what_is_over_a_dimension_without_a_coordinate_is_zero(
+    entries: dict[str, Any], read: set[str]
+) -> None:
+    data = dead_rows_data()
+    m = solved(with_(DEAD_ROWS, **entries), data, store=False)
+    assert set(data.read) & set(DEAD_ROWS["parameters"]) == read
+    assert list(m.constraints) == list(entries.get("constraints", {}))
+    assert m.objective.value == pytest.approx(0.0)
+
+
+BAD_LIMITS = {
+    "a label it lacks": xr.DataArray([1.0], coords=[pd.Index(["h1"], name="h")]),
+    "text": xr.DataArray(np.array([], dtype=object), coords=[H0]),
+}
+
+
+@pytest.mark.parametrize("limit", BAD_LIMITS.values(), ids=list(BAD_LIMITS))
+@pytest.mark.parametrize("entries", [SUMMED_TERM, SUMMED_DATA], ids=["term", "data"])
+def test_data_over_a_dimension_without_a_coordinate_is_checked(
+    entries: dict[str, Any], limit: xr.DataArray
+) -> None:
+    with pytest.raises(SpecDataError, match="parameter 'limit'"):
+        Model.from_spec(with_(DEAD_ROWS, **entries), dead_rows_data(limit=limit))
+
+
+@pytest.mark.parametrize("labels", [[], ["h1"]], ids=["empty", "one"])
+def test_a_sum_keeps_its_dtype_over_a_dimension_without_a_coordinate(
+    labels: list[str],
+) -> None:
+    spec = {
+        "dimensions": {"h": {}},
+        "parameters": {"count": {"dims": ["h"], "dtype": "int"}},
+        "expressions": {"n": {"expression": "sum(count)"}},
+    }
+    h = pd.Index(labels, name="h", dtype=str)
+    count = xr.DataArray(np.ones(len(h), dtype=int), coords=[h])
+    folded = evaluate(spec, Model(), "n", sources={"h": h, "count": count})
+    assert folded["n"].dtype.kind == "i"
+
+
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize(("name", "dim"), [("cap", "g"), ("limit", "h")])
+def test_the_data_of_an_unread_parameter_is_checked_only_when_stored(
+    store: bool, name: str, dim: str
+) -> None:
+    stray = xr.DataArray([1.0], coords=[pd.Index(["nowhere"], name=dim)])
+    data = dead_rows_data(**{name: stray})
+    if not store:
+        Model.from_spec(DEAD_ROWS, data)
+        return
+    with pytest.raises(SpecDataError, match=name):
+        Model.from_spec(DEAD_ROWS, data, store=True)
+
+
+def test_an_unread_parameter_still_needs_its_key() -> None:
+    data = dead_rows_data()
+    del data["cap"]
+    with pytest.raises(SpecDataError, match="no data provided for parameter 'cap'"):
+        Model.from_spec(DEAD_ROWS, data)
+
+
+@pytest.mark.parametrize(
+    ("expressions", "held"), [(True, ["spend", "usage"]), (False, [])]
+)
+def test_named_expressions_are_added_unless_asked_not_to(
+    expressions: bool, held: list[str]
+) -> None:
+    m = solved(yaml_dict(), DISPATCH_DATA, expressions=expressions)
+    assert list(m.expressions) == held
+    assert set(evaluate(yaml_dict(), m, sources=DISPATCH_DATA)) == {"spend", "usage"}
+
+
+def test_an_equal_spec_is_lowered_once() -> None:
+    assert lower(yaml_dict()) is lower(yaml_dict())
+
+
+def test_a_spec_built_again_from_its_kept_program_builds_the_same_model() -> None:
+    first = Model.from_spec(EXAMPLE_DISPATCH, DISPATCH_DATA)
+    second = Model.from_spec(EXAMPLE_DISPATCH, DISPATCH_DATA)
+    assert_model_equal(first, second)
+
+
+ZONED = pd.date_range("2030-01-01", periods=3, freq="h", tz="Europe/Berlin", name="b")
+ZONED_SPEC: dict[str, Any] = {
+    "dimensions": {"g": {}, "b": {"dtype": "datetime"}, "p": {}},
+    "relations": {
+        "gen_bus": {"key": "g", "values": "b", "missing": "absent"},
+        "period_of": {"key": "b", "values": "p"},
+    },
+    "parameters": {"price": {"dims": ["b"]}},
+    "variables": {
+        "x": {"dims": ["g"], "bounds": {"lower": 0}},
+        "y": {"dims": ["b"], "bounds": {"lower": 0}},
+    },
+    "constraints": {
+        "k": {"dims": ["g"], "expression": "x <= at(price, by=gen_bus[b])"},
+        "s": {"dims": ["b"], "expression": "sum(x, over=g, by=gen_bus[b]) <= 10"},
+        "q": {"dims": ["p"], "expression": "sum(y, over=b, by=period_of[p]) <= 1"},
+    },
+    "objective": {"sense": "maximize", "expression": "sum(x) + sum(y)"},
+}
+
+
+def zoned_sources(zone: str, convert: Any) -> dict[str, Any]:
+    labels = ZONED.tz_convert(zone)
+    gen_bus = pd.DataFrame({"g": ["w", "s", "v"], "b": labels[[2, 0, 1]]})
+    period_of = pd.DataFrame({"b": labels, "p": ["e", "e", "l"]})
+    return {
+        "g": ["w", "s", "v"],
+        "b": ZONED,
+        "p": ["e", "l"],
+        "price": pd.DataFrame({"b": ZONED, "price": [1.0, 2.0, 3.0]}),
+        "gen_bus": convert(gen_bus),
+        "period_of": convert(period_of),
+    }
+
+
+@pytest.mark.parametrize("zone", ["Europe/Berlin", "UTC"])
+@pytest.mark.parametrize("lib", ["pandas", "polars"])
+def test_tz_aware_relation_labels_build_the_model_of_their_instants(
+    lib: str, zone: str
+) -> None:
+    convert = pl.from_pandas if lib == "polars" else (lambda f: f)
+    m = Model.from_spec(ZONED_SPEC, zoned_sources(zone, convert), store=True)
+    assert m.constraints["k"].rhs.values.tolist() == [3.0, 1.0, 2.0]
+    assert m.constraints["s"].lhs.vars.values.tolist() == [[1], [2], [0]]
+    assert m.constraints["q"].lhs.vars.values.tolist() == [[3, 4], [5, -1]]
+    pandas = zoned_sources("Europe/Berlin", lambda f: f)
+    assert_model_equal(m, Model.from_spec(ZONED_SPEC, pandas, store=True))
+    assert_model_equal(Model.from_spec(ZONED_SPEC, m.parameters, store=True), m)

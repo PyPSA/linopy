@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import assert_never, cast
 
 import numpy as np
 import xarray as xr
 from mathspec import program as ms
 
-from linopy.spec import frames, operators
-from linopy.spec.attach import no_index
-from linopy.spec.context import Array, Context
+from linopy.spec import operators
+from linopy.spec.context import Array, Context, widened
 from linopy.spec.errors import SpecDataError
 
 _COMPARISONS: dict[str, Callable[..., xr.DataArray]] = {
@@ -30,6 +29,39 @@ def evaluate_where(mask: ms.Mask | None, ctx: Context) -> xr.DataArray:
     if mask is None:
         return xr.DataArray(True)
     return _node(mask.root, ctx)
+
+
+def admits_a_row(mask: ms.Mask | None, ctx: Context) -> bool:
+    """
+    Whether *mask* admits a row; no mask admits every row.
+
+    The conditions ``AND`` joins are read left to right and the reading
+    stops at the first that leaves no row, so a declaration a flag switches
+    off costs that flag alone: one that holds nowhere decides before it is
+    joined to the ones read so far.
+    """
+    if mask is None:
+        return True
+    kept: xr.DataArray | None = None
+    for node in _conjuncts(mask.root):
+        held = _node(node, ctx)
+        if not held.values.any():
+            return False
+        kept = held if kept is None else _and(kept, held)
+        if not kept.values.any():
+            return False
+    return True
+
+
+def _conjuncts(node: ms.Condition) -> Iterator[ms.Condition]:
+    """The conditions *node* joins by ``AND``, left to right, a named condition read as its body."""
+    if isinstance(node, ms.ConditionReference):
+        yield from _conjuncts(node.body)
+    elif isinstance(node, ms.And):
+        yield from _conjuncts(node.left)
+        yield from _conjuncts(node.right)
+    else:
+        yield node
 
 
 def admitted(name: str, ctx: Context) -> xr.DataArray:
@@ -69,20 +101,22 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
     if isinstance(node, ms.ParameterDefined):
         return _defined(node.name, ctx)
     if isinstance(node, ms.VariableDefined):
-        return ctx.model.variables[node.name].mask
+        return ctx.model.variables[ctx.rename(node.name)].mask
     if isinstance(node, ms.ParameterComparison):
         values = ctx.parameter(node.name).values
-        return _compared(values, node.op, node.value) & values.notnull()
+        return _and(_compared(values, node.op, node.value), values.notnull())
     if isinstance(node, ms.ExpressionComparison):
         return _both(node.op, _side(node.left, ctx), _side(node.right, ctx))
     if isinstance(node, ms.CountComparison):
-        count = _node(node.condition.root, ctx).sum(node.over)
+        count = _node(node.condition.root, widened(node, ctx)).sum(node.over)
         return _COMPARISONS[node.op](count, node.value)
     if isinstance(node, ms.TranslatedCondition):
-        shifted = _node(node.operand.root, ctx).shift({node.along: node.offset})
+        inner = widened(node, ctx)
+        shifted = _node(node.operand.root, inner).shift({node.along: node.offset})
         return _bool(shifted)
     if isinstance(node, ms.JoinedCondition):
-        pulled = looked_up(_node(node.operand.root, ctx), node.columns, ctx)
+        inner = widened(node, ctx)
+        pulled = looked_up(_node(node.operand.root, inner), node.columns, ctx)
         return _bool(cast(xr.DataArray, pulled))
     if isinstance(node, ms.DimensionComparison):
         labels = ctx.coords[node.name]
@@ -92,26 +126,20 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
         return _position(node, ctx)
     if isinstance(node, ms.RelationComparison):
         arr = ctx.relations[node.name].column(node.column)
-        return _compared(arr, node.op, node.value) & arr.notnull()
+        return _and(_compared(arr, node.op, node.value), arr.notnull())
     if isinstance(node, ms.RelationPairComparison):
         left = ctx.relations[node.name].column(node.column)
         return _both(node.op, left, ctx.relations[node.other].column(node.other_column))
     if isinstance(node, ms.RelationDefined):
         return ctx.relations[node.name].defined
-    if isinstance(node, ms.DimensionDefined):
-        if node.name not in ctx.coords:
-            raise no_index(node.name)
-        index = ctx.coords[node.name]
-        return xr.DataArray(np.ones(len(index), dtype=bool), coords=[index])
-    if isinstance(node, ms.ReframedCondition):
-        leaf = _node(node.operand, ctx)
-        return _bool(cast(xr.DataArray, frames.reframed(leaf, node.dims, ctx)))
     if isinstance(node, ms.Not):
         return ~_node(node.operand, ctx)
     if isinstance(node, ms.And):
-        return _node(node.left, ctx) & _node(node.right, ctx)
+        return _and(_node(node.left, ctx), _node(node.right, ctx))
     if isinstance(node, ms.Or):
-        return _node(node.left, ctx) | _node(node.right, ctx)
+        return operators.binary(
+            operator.or_, _node(node.left, ctx), _node(node.right, ctx)
+        )
     assert_never(node)
 
 
@@ -123,6 +151,10 @@ def looked_up(arr: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
     value column holds, and along a key column it carries at the key's own label.
     """
     table = ctx.relations[columns.name]
+    if not len(table):
+        along = tuple(columns.dim(role) for role in columns.joined)
+        onto = {d: ctx.coords[d] for d in table.key_dims}
+        return operators.nothing_read(arr, along, onto)
     present = table.defined
     positions = {}
     for role in columns.joined:
@@ -151,13 +183,19 @@ def _defined(name: str, ctx: Context) -> xr.DataArray:
     if dtype == "bool":
         return _bool(filled)
     if dtype == "float":
-        return present & np.isfinite(filled)
+        return _and(present, cast(xr.DataArray, np.isfinite(filled)))
     return present
 
 
 def _bool(arr: xr.DataArray) -> xr.DataArray:
-    """*arr* as a boolean mask, a hole reading as exclusion."""
+    """*arr* as a boolean mask, a hole reading as exclusion; a boolean array has no hole and is the mask."""
+    if arr.dtype == bool:
+        return arr
     return arr.fillna(False).astype(bool)
+
+
+def _and(left: xr.DataArray, right: xr.DataArray) -> xr.DataArray:
+    return operators.binary(operator.and_, left, right)
 
 
 def _both(op: str, left: xr.DataArray, right: xr.DataArray) -> xr.DataArray:

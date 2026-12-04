@@ -39,9 +39,9 @@ jobs:
           git checkout $latest_tag
 
       - name: Setup Pixi
-        uses: prefix-dev/setup-pixi@v0.11.2
+        uses: prefix-dev/setup-pixi@v0.11.3
         with:
-          pixi-version: v0.68.1
+          pixi-version: latest
           cache: true
 
       - name: Setup cache keys

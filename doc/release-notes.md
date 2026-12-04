@@ -15,23 +15,25 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 **Long-form inputs**
 
-- `linopy.from_long(frame, coords, default=None)` turns a long-form pandas or polars frame (key columns plus one value column) into a `DataArray` to pass wherever linopy takes a constant: bounds, coefficients, right-hand sides, penalties. Missing key combinations raise unless `default` fills them, and so does malformed input. ([\#1049](https://github.com/PyPSA/linopy/issues/1049))
+- `linopy.from_long(frame, coords, missing="refused")` turns a long-form pandas or polars frame (key columns plus one value column) into a `DataArray` to pass wherever linopy takes a constant: bounds, coefficients, right-hand sides, penalties. `missing` says what a missing key combination means, as a mathspec parameter's `missing:` does: `"refused"` raises, `"absent"` leaves NaN, a number fills it. Malformed input raises. ([\#1049](https://github.com/PyPSA/linopy/issues/1049))
 - `expr.groupby(linopy.Relation(frame, member, group)).sum()` sums over a many-to-many relation without an incidence matrix, e.g. `Relation(ports, ["link", "port"], "bus")` adds each link port to its bus. `Relation.group_of(coords)` maps member cells to their group, e.g. to read nodal prices per generator. The sum stays sparse on a sparse expression. ([\#1049](https://github.com/PyPSA/linopy/issues/1049))
-- Both emit [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session, as their signature may change in minor releases. See [Long-form inputs](user-guide/long-form-inputs.ipynb).
+- Both also take any table exporting the Arrow stream interface, e.g. a pyarrow Table or a DuckDB relation, and read it into polars. Both emit [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session, as their signature may change in minor releases. See [Long-form inputs](user-guide/long-form-inputs.ipynb).
 
 **Models from mathspec programs**
 
-- `Model.from_spec(spec, sources)` builds a model from a [mathspec](https://github.com/energy-models/mathspec) program and its data. The spec is a `pathlib.Path`, YAML text, a mapping or a `mathspec.Spec`; the sources are a mapping keyed by declared name or an `xarray.Dataset`. Requires mathspec from its `main` branch, pinned to a commit after 0.4, and Python \>=3.12 (`pip install "linopy[spec]"`). Emits [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session. See [Building models from mathspec programs](user-guide/building-models-from-specs.ipynb). ([\#1063](https://github.com/PyPSA/linopy/issues/1063), [\#1071](https://github.com/PyPSA/linopy/issues/1071))
-- A spec dimension may list combinations of others, `connection: {over: [unit, bus]}`: its source is a table with one column per member, and its labels are tuples of member labels. See [Spec data and results](user-guide/spec-data.md). ([\#1142](https://github.com/PyPSA/linopy/pull/1142))
-- Each kind of spec data takes exactly one shape: a dimension is a flat sequence of unique labels, a parameter a frame with one column per dimension plus a value column (or a `DataArray`), a relation a frame with exactly its declared columns. Anything else raises a `SpecDataError` that names the shape to pass. A missing row raises only where a declaration reads it. See [Spec data and results](user-guide/spec-data.md).
-- `from_spec(..., store=True)` keeps the spec's parameters and relations in `model.parameters`, so the model rebuilds from a netcdf file. `linopy.spec.evaluate(spec, model, *names)` evaluates named expressions over the solution. `linopy.testing.synthetic_sources` makes test data for a spec.
-- A missing row takes the value that `missing:` sets, e.g. `missing: 0`, in bounds, expressions and conditions alike. A parameter's `where:` limits its coordinates, and a dimension's `one_of:` its labels. Built objects follow the name order of their dimensions, as mathspec sorts every `dims:` list. ([\#1137](https://github.com/PyPSA/linopy/pull/1137))
-- Limits: a constraint row that absence leaves without terms raises, where mathspec skips it ([\#993](https://github.com/PyPSA/linopy/issues/993)). `store=True` stores only relations with one key and one value column. A product of two variables in a constraint is accepted only where the data leaves it no live row.
+- `Model.from_spec(spec, sources)` builds a model from a [mathspec](https://github.com/energy-models/mathspec) program and its data. The spec is a `pathlib.Path`, YAML text, a mapping or a `mathspec.Spec`; the sources are a mapping keyed by declared name or an `xarray.Dataset`. The model is always sparse (`Model(sparse=True)`). Requires mathspec from its `main` branch, pinned to a commit after 0.4, and Python \>=3.12 (`pip install "linopy[spec]"`). Emits [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session. See [Building models from mathspec programs](user-guide/building-models-from-specs.ipynb). ([\#1063](https://github.com/PyPSA/linopy/issues/1063), [\#1071](https://github.com/PyPSA/linopy/issues/1071))
+- Each kind of spec data takes exactly one shape: a dimension is a flat sequence of unique labels, a parameter a frame with one column per dimension plus a value column (or a `DataArray`), a relation a frame with exactly its declared columns. Labels match their dimension by the rules of `from_long`, and a table exporting the Arrow stream interface is read into polars. Any other shape raises a `SpecDataError` that names the shape to pass. See [Spec data and results](user-guide/spec-data.md).
+- A parameter's `missing:` sets what a missing row means: `refused` (the default) raises where a declaration reads the row, `absent` propagates the absence, and a value such as `0` fills the row in bounds, expressions and conditions alike. A parameter's `where:` limits its coordinates, and a dimension's `one_of:` its labels.
+- A declaration the data leaves without a row builds no row and reads no data. A constraint row without a variable term stays where it holds, e.g. `0 <= 5`, and raises a `SpecDataError` naming the row where it does not, e.g. `0 >= 5`; mathspec skips such a row ([\#993](https://github.com/PyPSA/linopy/issues/993)). Built objects follow the name order of their dimensions, as mathspec sorts every `dims:` list.
+- Options: `store=True` keeps the parameters and relations in `model.parameters`, so the model rebuilds from a netcdf file. `rename=` builds each variable and constraint under the name a mapping or function gives, e.g. `Generator-p` for `Generator_p`. `dim_order=` puts the named dimensions first on every built object. `expressions=False` leaves the named expressions out of `model.expressions`. ([\#1160](https://github.com/PyPSA/linopy/pull/1160), [\#1179](https://github.com/PyPSA/linopy/pull/1179))
+- `linopy.spec.evaluate(spec, model, *names)` evaluates named expressions over the solution; pass it the same `rename` and `dim_order`. `linopy.testing.synthetic_sources` makes test data for a spec.
+- Limits: `store=True` stores only relations with one key and one value column. A product of two variables in a constraint is accepted only where the data leaves it no live row.
 
 **Other features**
 
 - `Solver.from_file(name, problem_fn, options=...)` solves an existing LP/MPS file without a linopy model and leaves the file untouched. ([\#996](https://github.com/PyPSA/linopy/pull/996))
 - `LinearExpression.from_coo(model, coords, rows, vars, coeffs)` builds an expression from COO triplets (cell position, variable label, coefficient) on a coordinate grid.
+- `LinearExpression.to_coo()` returns the live terms of an expression as COO triplets, the counterpart of `from_coo`. A sparse expression is read without a dense copy. ([\#1156](https://github.com/PyPSA/linopy/pull/1156))
 - `@`/`dot` contract a `DataArray` backed by a [pydata/sparse](https://sparse.pydata.org) array without densifying. Where no sparse path exists, e.g. for a `QuadraticExpression`, it densifies with a `PerformanceWarning`; `warn_on_densify=False` silences it.
 - `linopy.options["warn_on_absorbed_terms"] = True` emits an `AbsorbedTermsWarning` wherever an absent operand drops the present terms of another, e.g. in `p - r.reindex(unit=units)`. ([\#1135](https://github.com/PyPSA/linopy/issues/1135))
 - `linopy.testing.assert_equivalent` compares two linear expressions independently of their backing (dense or sparse) and term layout. ([\#1044](https://github.com/PyPSA/linopy/issues/1044))
@@ -42,9 +44,9 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 *Arithmetic convention*
 
 - The legacy arithmetic semantics are removed. The [v1 convention](user-guide/design/convention.md), opt-in since 0.10, is the only behaviour: shared dimensions align exactly by label, absence propagates instead of counting as zero, and ambiguous unlabeled operands and conflicting auxiliary coordinates raise. Code that relied on legacy behaviour now raises or gives different results.
-- `linopy.options["semantics"]` is deprecated: `"v1"` is a no-op with a `FutureWarning`, `"legacy"` raises. `LinopySemanticsWarning` is no longer emitted but stays importable for warning filters. Both are removed in 1.1.
+- Setting `linopy.options["semantics"]` is deprecated: `"v1"` is a no-op with a `FutureWarning`, `"legacy"` raises, and setting it is removed in 1.1. Reading it returns `"v1"` without a warning and stays supported, so libraries that check it keep working. `LinopySemanticsWarning` is no longer emitted but stays importable for warning filters until 1.1.
 - NaN is never read as data. `Model(auto_mask=...)` and `Model.auto_mask` are removed; NaN in coefficients, right-hand sides or variable bounds (`add_variables`, `Variable.update`, `fix`) raises. Pass `mask=` to exclude positions.
-- A constant operation that yields NaN in a live cell, e.g. `0 * inf` or `0 / 0`, raises a `ValueError`. A cell whose constant becomes NaN, e.g. by `where`, `reindex` or a join with `fill_value=linopy.ABSENT`, drops its terms, so its variables no longer reach `sum()`, a constraint or the objective. Assigning a `const` with NaN or partial coverage raises. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045))
+- A constant operation that yields NaN in a live cell, e.g. `0 * inf` or `0 / 0`, raises a `ValueError`. A cell whose constant becomes NaN, e.g. by `where`, `reindex` or a join with `fill_value=linopy.ABSENT`, drops its terms, so its variables no longer reach `sum()`, a constraint or the objective. Assigning a `const` with NaN or partial coverage at a present cell raises; NaN at an absent cell keeps it absent. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045))
 - `MultiIndex` coordinates are rejected everywhere, also in `Model.parameters`, constant operands and `assign_coords`, with a `reset_index` hint. `broadcast_to_coords` no longer projects inputs onto `MultiIndex` levels and drops `warn_reorder`.
 - `expand_dims` puts the new dimension first. ([\#1078](https://github.com/PyPSA/linopy/pull/1078))
 
@@ -60,8 +62,9 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - The constructor takes these fields instead of a dataset: `Constraint(lhs, sign, rhs, model, ...)`. Build from a dataset with `Constraint.from_dataset(ds, model, name)`; `skip_broadcast` is removed. A field whose dimensions or coordinates differ from the lhs raises instead of broadcasting, and `assign` and the other wrapped xarray methods reject foreign data variables. ([\#1046](https://github.com/PyPSA/linopy/issues/1046))
 - `CSRConstraint`, `ConstraintBase` and the freeze API (`add_constraints(freeze=...)`, `Constraint.freeze()`, `CSRConstraint.mutable()`, ...) are removed. A constraint in a sparse model is a `Constraint` on a `CSRStore` with the full API; replace `isinstance(c, CSRConstraint)` with `c.lhs.is_sparse`. `Constraint.to_sparse()` and `to_dense()` convert in place. ([\#1033](https://github.com/PyPSA/linopy/issues/1033), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
 - A sparse constraint keeps `rhs`, `sign`, `scaling` and `dual` on its full grid like a dense one; masked rows have label `-1`. ([\#1047](https://github.com/PyPSA/linopy/issues/1047))
-- `Constraint.update` raises when a new `lhs` or `rhs` adds dimensions, and `update(variables=...)` accepts only a `Variable`. After `update(coeffs=...)` or `update(variables=...)`, `coeffs` and `vars` keep the `_term` dimension. `sanitize_zeros` removes near-zero terms, so `_term` can shrink. `set_blocks` stores the `blocks` field. ([\#1046](https://github.com/PyPSA/linopy/issues/1046), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
+- `Constraint.update` raises when a new `lhs` or `rhs` adds dimensions, and `update(variables=...)` accepts only a `Variable`. After `update(coeffs=...)` or `update(variables=...)`, `coeffs` and `vars` keep the `_term` dimension. `set_blocks` stores the `blocks` field. ([\#1046](https://github.com/PyPSA/linopy/issues/1046), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
 - `Constraint.active_labels`, `to_matrix` and `to_polars` raise on a constraint without labels.
+- A constraint row without a nonzero term stays in the model and reaches the solver, e.g. a sum whose terms are all absent: `x.where(mask).sum("j") >= 5` is `0 >= 5` where the mask is all `False`, so the model is infeasible where 0.x dropped the row. `ncons`, the matrices and the duals count such rows. Mask them, e.g. `add_constraints(lhs >= 5, mask=lhs.has_terms)`, or fix the data. ([\#1170](https://github.com/PyPSA/linopy/issues/1170), [\#1183](https://github.com/PyPSA/linopy/pull/1183))
 
 *Saved models*
 
@@ -82,6 +85,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
     - `print_labels`, `Model.print_infeasibilities` and `Model.compute_set_of_infeasible_constraints`: use `format_labels`, `Model.compute_infeasibilities` and `Model.format_infeasibilities`.
     - `assign_multiindex_safe` on variables, expressions and constraints: use `assign`.
     - `LinearExpressionGroupby.map(shortcut=...)`, `Variables.dataset_names`, `Constraints.dataset_names`, `LinearExpression.sanitize` and `SolverReport.barrier_iterations`.
+- `Constraint.sanitize_zeros`, `Constraints.sanitize_zeros` and `Model.solve(sanitize_zeros=...)`. linopy skips terms with a zero coefficient, and the solver handles near-zero ones. Passing the keyword warns and has no effect. To compact the terms of an expression, use `densify_terms()`. ([\#1183](https://github.com/PyPSA/linopy/pull/1183))
 
 *Dependencies*
 
@@ -101,6 +105,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 **Sparse models**
 
 - More operations keep an expression sparse: arithmetic on variables (`2 * x`, `x + y`), merges of operands over a subset or superset of dimensions, `assign_coords` and `groupby` on auxiliary coordinates of the grid, vectorised `sel`, `isel`, `[]` and `where` over a new labelled dimension, `densify_terms`, `Constraint.update(rhs=...)`, `Model.assign_coords`, `add_expressions`, `Model.copy` and netcdf writing. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1049](https://github.com/PyPSA/linopy/issues/1049))
+- Arithmetic and comparisons with a constant over new dimensions stay sparse. ([\#1145](https://github.com/PyPSA/linopy/pull/1145))
 - Variable operations without a sparse path, e.g. quadratic products, `rolling` and `cumsum`, build the dense expression directly, without a `PerformanceWarning`.
 - Sparse merges and sums are faster: rows are sorted and deduplicated once, when a constraint is added. Like a dense expression, a sparse one may now hold the same variable more than once, and `nterm` counts the stored terms.
 - A conformance suite checks that every operation on a sparse expression stays sparse or names its densify fallback, and that both backends agree. ([\#1044](https://github.com/PyPSA/linopy/issues/1044))
@@ -119,29 +124,51 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 *Model building*
 
 - `add_constraints` no longer raises on invalid infinite right-hand sides at positions excluded by `mask`. ([\#1116](https://github.com/PyPSA/linopy/issues/1116))
+- `add_variables` keeps auxiliary coordinates of `coords`, both as `xarray.Coordinates` and as a dict entry `{"aux": ("snapshot", values)}`; the dict entry built an extra dimension. ([\#1084](https://github.com/PyPSA/linopy/issues/1084))
 - `add_constraints` rejects dimensions named after reserved fields (`sign`, `rhs`, ...), like `add_variables`.
 - Multiplying a constant or one-term expression by a multi-term expression no longer raises a `TypeError`. ([\#1055](https://github.com/PyPSA/linopy/issues/1055))
-- `QuadraticExpression.groupby(...).map` returns a `QuadraticExpression`. ([\#1064](https://github.com/PyPSA/linopy/issues/1064))
+- `QuadraticExpression.groupby(...).sum()` and `.map` return a `QuadraticExpression`. ([\#1064](https://github.com/PyPSA/linopy/issues/1064))
+- On a sparse model, building a quadratic expression from a sparse one, e.g. `x.groupby(g).sum() * y`, no longer emits a `PerformanceWarning`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))
+- `LinearExpression.add` and `.sub` with `join=` accept a quadratic expression, where they raised a `ValueError`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))
+- `Variable.update` checks bounds against the variable's coordinates like `add_variables`: wrong or missing coordinates raise the same error, where they raised a misleading NaN error or, on masked cells, passed silently. ([\#731](https://github.com/PyPSA/linopy/issues/731))
 - `Variable.fix` accepts NaN or non-binary fix values at masked positions of a binary variable. `Variables.fix` validates all variables before fixing any.
+- `LinearExpression.is_constant` is `True` for every expression without variables, e.g. the sum of a fully masked variable. ([\#1152](https://github.com/PyPSA/linopy/pull/1152))
+- On a sparse model, a constraint keeps the auxiliary coordinates of its right-hand side, as on a dense one. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- On a sparse model, `groupby` over a one-column `DataFrame` keeps the key coordinate. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- Cancelling terms, as in `x - x`, no longer leave a zero coefficient in the solver matrix, so they need no persistent-solver rebuild. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- `to_polars` of a constant expression returns one row per present cell; a masked one returned rows with a NaN constant. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- On a sparse model, `reindex` onto a non-unique index no longer raises, as on a dense one. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- A zero right-hand side moved off the left-hand side is `0.0`, not `-0.0`. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
+- On a sparse model, `isel` of one position keeps the label as on a dense model: tuple labels, e.g. `(period, timestep)` snapshots, no longer raise a `ValueError`, and time-zone-aware labels keep their dense dtype. ([\#1205](https://github.com/PyPSA/linopy/pull/1205))
 - `add_piecewise_formulation` no longer raises on a dimension labelled by tuples, e.g. `(period, timestep)` snapshots. ([\#1140](https://github.com/PyPSA/linopy/pull/1140))
 - The repr of a long expression shows the last terms of a `QuadraticExpression` after the `...` and prints the constant once. ([\#1023](https://github.com/PyPSA/linopy/pull/1023))
+- Expression methods that wrap xarray, e.g. `rename`, `assign_coords`, `sel` and `where`, keep the expression's name, like `Variable` methods. ([\#1213](https://github.com/PyPSA/linopy/pull/1213))
 
 *I/O*
 
+- GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - `to_netcdf` handles timezone-aware datetimes in indexes, coordinates and `Model.parameters`. ([\#1021](https://github.com/PyPSA/linopy/pull/1021))
 - Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write.
+- MPS export raises for indicator constraints instead of silently dropping them. ([\#1186](https://github.com/PyPSA/linopy/issues/1186))
+- MPS export keeps constraint and quadratic objective coefficients with an absolute value in (1e-12, 1e-9], which HiGHS dropped on write, so `io_api="mps"` and `io_api="direct"` give the same model. It warns for a nonzero coefficient at or below 1e-12, which HiGHS cannot write, and omits it. ([\#1182](https://github.com/PyPSA/linopy/issues/1182))
 
 *Solvers*
 
+- A constraint row without a nonzero term, e.g. `0 * x >= 5`, reaches the solver instead of being dropped. ([\#1170](https://github.com/PyPSA/linopy/issues/1170), [\#1183](https://github.com/PyPSA/linopy/pull/1183))
+- `solve()` leaves rows with `<= inf` or `>= -inf` out of the solve without changing the model: their labels are kept, so a finite right-hand side set later reaches the next solve, and a persistent solver on the same model updates in place. Before, the rows stayed masked after the solve, and reading `m.matrices` before `solve()` made a direct-API solve raise an `IndexError`. ([\#1178](https://github.com/PyPSA/linopy/issues/1178))
+- `Constraint.update` raises a `ValueError` for a NaN right-hand side on a row with a label, e.g. `c.update(rhs=np.nan)` or an update with an expression that is absent there, as `add_constraints` does for a NaN constant. It left a row that HiGHS and SCIP ignored and that failed in Gurobi. ([\#1181](https://github.com/PyPSA/linopy/issues/1181))
 - With `add_objective(..., scaling=...)`, the solve log reports objective and dual bound in model units. ([\#1077](https://github.com/PyPSA/linopy/issues/1077))
+- GLPK: an infeasible MIP, or an infeasible LP solved without presolve, is reported as `infeasible` instead of `ok`. ([\#1183](https://github.com/PyPSA/linopy/pull/1183))
 - CPLEX: "optimal with unscaled infeasibilities" is reported as `imprecise` and its solution is imported. ([\#368](https://github.com/PyPSA/linopy/issues/368))
 - HiGHS: a solve that stops at a limit without a solution no longer returns all-zero values, and a MIP no longer returns all-zero duals. `log_fn` and solver options also apply to a re-solve of a direct-API model. ([\#1130](https://github.com/PyPSA/linopy/issues/1130))
+- The `solvers` extra excludes highspy 1.16.0. Its MPS writer drops columns that appear only in the quadratic objective, so Gurobi and COPT reject the file. ([\#1149](https://github.com/PyPSA/linopy/pull/1149))
 - Mosek: `log_fn` no longer disables the console log. ([\#948](https://github.com/PyPSA/linopy/issues/948))
 - SCIP no longer queries duals for MILPs, works again with PySCIPOpt \<5 and applies solver options before reading the problem file. ([\#1004](https://github.com/PyPSA/linopy/pull/1004))
 
 **Documentation**
 
 - The documentation moved from Sphinx to [MkDocs](https://www.mkdocs.org/) with the Material theme and the layout of the [PyPSA documentation](https://docs.pypsa.org). The example notebooks moved from `examples/` into `doc/`, and redirects keep the old links working.
+- [Upgrading to linopy 1.0](user-guide/migrating-to-v1.md#listing-affected-lines-on-linopy-010) has a snippet that lists every line a 0.10 model must change, in one pass before the upgrade ([#1188](https://github.com/PyPSA/linopy/pull/1188)).
 
 **Internal**
 

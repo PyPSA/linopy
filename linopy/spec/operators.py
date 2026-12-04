@@ -10,10 +10,11 @@ evaluates the operands and the keywords and calls in.
 from __future__ import annotations
 
 import operator
-from collections.abc import Hashable, Mapping
+import warnings
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from functools import reduce
-from typing import cast
+from typing import Any, TypeAlias, cast
 
 import numpy as np
 import pandas as pd
@@ -21,11 +22,50 @@ import xarray as xr
 
 from linopy.constants import TERM_DIM
 from linopy.expressions import LinearExpression, merge
+from linopy.model import Model
 from linopy.spec.context import Array, as_expression
 from linopy.spec.errors import SpecDataError
 
 Amount = int | xr.DataArray
+Labels: TypeAlias = np.ndarray | pd.Index
 _ROW = "_row"
+
+
+def binary(
+    op: Callable[[Any, Any], Any],
+    left: xr.DataArray,
+    right: xr.DataArray,
+) -> xr.DataArray:
+    """
+    *op* of two arrays as xarray gives it, computed in numpy where both lie on
+    the same indexes and hold no other coordinate or attribute: aligning costs
+    more than the operation on the arrays a build combines.
+    """
+    if not (_bare(left) and _bare(right)) or any(
+        not left.indexes[d].equals(right.indexes[d])
+        for d in left.dims
+        if d in right.dims
+    ):
+        return op(left, right)
+    dims = (*left.dims, *(d for d in right.dims if d not in left.dims))
+    order = [right.dims.index(d) for d in dims if d in right.dims]
+    shape = [right.sizes.get(d, 1) for d in dims]
+    a = left.values.reshape(left.shape + (1,) * (len(dims) - left.ndim))
+    with np.errstate(all="ignore"):
+        values = op(a, right.values.transpose(order).reshape(shape))
+    name = left.name if left.name == right.name else None
+    like = (
+        left if len(dims) == left.ndim else right if len(dims) == right.ndim else None
+    )
+    if like is None:
+        indexes = {**right.indexes, **left.indexes}
+        coords = {d: indexes[d] for d in dims}
+        return xr.DataArray(values, coords=coords, dims=dims, name=name)
+    return like._replace(variable=xr.Variable(dims, values), name=name)
+
+
+def _bare(arr: xr.DataArray) -> bool:
+    return not arr.attrs and set(arr.coords) == set(arr.dims) == set(arr.indexes)
 
 
 def _filled(expression: Array, fill: float) -> Array:
@@ -61,14 +101,14 @@ def sum_over(array: Array, over: str) -> Array:
             array = array.fillna(0)
         return array.sum(over, skipna=False)
     if any(not array.sizes[dim] for dim in array.coord_dims if dim != over):
-        return zeros(array, (over,))
+        return _zeros(array, (over,))
     return array.sum(over)
 
 
 def grouped_sum(
     array: Array,
-    joined: Mapping[str, np.ndarray],
-    grouped: Mapping[str, np.ndarray],
+    joined: Mapping[str, Labels],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> Array:
     """
@@ -83,7 +123,7 @@ def grouped_sum(
     """
     rows = pd.RangeIndex(len(next(iter(joined.values()))), name=_ROW)
     if not len(rows):
-        return zeros(array, tuple(joined), onto)
+        return _zeros(array, tuple(joined), onto)
     expression = as_expression(array)
     positions = {
         d: xr.DataArray(expression.indexes[d].get_indexer(labels), coords=[rows])
@@ -95,12 +135,15 @@ def grouped_sum(
     if isinstance(picked, LinearExpression) and not picked.is_sparse:
         return _gathered(picked, grouped, onto)
     keyed = picked.assign_coords({d: (_ROW, labels) for d, labels in grouped.items()})
-    return keyed.groupby(list(grouped)).sum().reindex(onto).fillna(0)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Grouping a LinearExpression", UserWarning)
+        summed = keyed.groupby(list(grouped)).sum()
+    return summed.reindex(onto).fillna(0)
 
 
 def _gathered(
     picked: LinearExpression,
-    grouped: Mapping[str, np.ndarray],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> LinearExpression:
     """The rows of *picked* gathered into their groups, each row's terms in row order behind the term slot it fills."""
@@ -137,7 +180,7 @@ def _gathered(
 
 def _scattered(
     picked: xr.DataArray,
-    grouped: Mapping[str, np.ndarray],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> xr.DataArray:
     """The rows of *picked* added into their groups, a hole adding nothing."""
@@ -153,23 +196,41 @@ def _scattered(
     )
 
 
-def zeros(
+def _zeros(
     array: Array, without: tuple[str, ...], extra: Mapping[str, pd.Index] | None = None
 ) -> Array:
     """The constant zero over the operand's dimensions but *without*, and *extra*: data, or a term of its model."""
-    kept = [d for d in coord_dims(array) if d not in without]
+    kept = [d for d in _coord_dims(array) if d not in without]
     coords = {**{d: array.indexes[d] for d in kept}, **(extra or {})}
-    out = xr.DataArray(
+    zeros = xr.DataArray(
         np.zeros([len(index) for index in coords.values()]),
         coords=coords,
         dims=list(coords),
     )
     if isinstance(array, xr.DataArray):
-        return out
-    return LinearExpression.from_constant(array.model, out)
+        return zeros
+    return constant_term(array.model, zeros)
 
 
-def coord_dims(array: Array) -> list[str]:
+def constant_term(model: Model, constant: xr.DataArray) -> LinearExpression:
+    """
+    *constant* as a term of the sparse *model* without a variable, on the model's store.
+
+    It is laid out the way a term is, so nothing is aligned, which makes it
+    cheaper than :meth:`~linopy.expressions.LinearExpression.from_constant`.
+    """
+    dims = (*constant.dims, TERM_DIM)
+    slots = np.empty((*constant.shape, 0))
+    labels = slots.astype(model.dtypes["labels"])
+    data = constant.to_dataset(name="const").assign(
+        coeffs=(dims, slots), vars=(dims, labels)
+    )
+    term = LinearExpression(data, model)
+    store = term._store.to_sparse()
+    return term if isinstance(store, str) else term._from_store(store, model)
+
+
+def _coord_dims(array: Array) -> list[str]:
     """The dimensions the operand is labelled over, without a term's own ``_term``."""
     dims = array.dims if isinstance(array, xr.DataArray) else array.coord_dims
     return [str(d) for d in dims]
@@ -185,12 +246,72 @@ def at(
     to read over the relation's key. A key tuple *present* leaves out reads
     nothing, and its row keeps the operand's own absence rather than a zero.
     """
-    picked = as_expression(array).isel(positions)
-    joined = [d for d in positions if d not in picked.dims]
+    expression = as_expression(array)
+    if any(not len(expression.indexes[d]) for d in positions):
+        onto = {str(d): present.indexes[d] for d in present.dims}
+        return _zeros(expression, tuple(positions), onto).where(present)
+    if isinstance(expression, LinearExpression) and expression.is_sparse:
+        if set(positions) & set(present.dims):
+            return _at_by_rows(expression, positions, present)
+    if isinstance(expression, xr.DataArray):
+        expression = expression.drop_vars(
+            [d for d in positions if d in expression.coords]
+        )
+    picked = expression.isel(_keyed(positions, present))
+    joined = [d for d in positions if d not in picked.dims and d in picked.coords]
     picked = picked.drop_vars(joined).assign_coords(present.coords)
     if bool(present.all()):
         return picked
     return picked.where(present)
+
+
+def nothing_read(
+    array: Array, along: tuple[str, ...], onto: Mapping[str, pd.Index]
+) -> Array:
+    """:func:`at` of *array* read *along* dimensions through a relation keyed *onto* that has no row: absent throughout."""
+    return _zeros(as_expression(array), along, onto).where(xr.DataArray(False))
+
+
+def _at_by_rows(
+    expression: LinearExpression,
+    positions: Mapping[str, xr.DataArray],
+    present: xr.DataArray,
+) -> LinearExpression:
+    """
+    :func:`at` of a sparse term read along a dimension of its own key, as a sum of one row per key tuple.
+
+    Read in place, the dimension keeps the labels it is read at as a
+    coordinate over the whole key, which a sparse (CSR) term cannot hold.
+    """
+    keys = [str(d) for d in present.dims]
+    held = np.nonzero(present.transpose(*keys).to_numpy())
+    grouped = {k: present.indexes[k][at_k].to_numpy() for k, at_k in zip(keys, held)}
+    joined = {k: grouped[k] for k in keys if k in expression.indexes}
+    for d, p in positions.items():
+        read = p.broadcast_like(present).transpose(*keys).to_numpy()[held]
+        joined[d] = expression.indexes[d][read].to_numpy()
+    onto = {k: present.indexes[k] for k in keys}
+    summed = cast(LinearExpression, grouped_sum(expression, joined, grouped, onto))
+    live = cast(xr.DataArray, at(~expression.isnull(), positions, present)) == 1
+    return summed.where(present & live)
+
+
+def _keyed(
+    positions: Mapping[str, xr.DataArray], present: xr.DataArray
+) -> dict[str, xr.DataArray]:
+    """
+    *positions* labelled by the key dimensions they do not read along.
+
+    A read left unlabelled makes dimensions without coordinates, which a
+    sparse (CSR) term cannot hold; one read along its own key dimension
+    stays unlabelled, as a coordinate there would conflict with the operand's.
+    """
+    return {
+        d: p.assign_coords(
+            {k: present.indexes[k] for k in p.dims if k not in positions}
+        )
+        for d, p in positions.items()
+    }
 
 
 def positions_of(labels: xr.DataArray, index: pd.Index) -> xr.DataArray:
@@ -286,8 +407,11 @@ def sum_back(
     """
     Sum *array* over a trailing window along *over*: positions ``t - within + 1`` through ``t``.
 
-    A position the window cannot reach contributes a zero; a window that
-    reaches nothing keeps no row. *by* stops the window at each group's edge.
+    A position the window cannot reach contributes a zero, as an absent term
+    does, so a window of nothing but such positions is 0, as :func:`sum_over`
+    is. A window that is not defined there, at a member *by* places in no
+    group or where the width is absent, keeps no row. *by* stops the window
+    at each group's edge.
 
     With *wrap* the window continues from the other end of *over*, so a width
     above the axis size still reads every position and is taken as the whole
@@ -305,15 +429,16 @@ def sum_back(
         )
     widest = max(1, min(asked, size))
     lagged_terms: list[Array] = []
-    reached: list[xr.DataArray] = []
     for lag in range(widest):
-        lagged = _gather(array, over, lag, partition, wrap, None)
-        live, term = ~lagged.isnull(), _filled(lagged, 0.0)
+        term = _filled(_gather(array, over, lag, partition, wrap, None), 0.0)
         if isinstance(within, xr.DataArray):
-            live, term = live & (within > lag), term * (within > lag).astype(float)
+            term = term * (within > lag).astype(float)
         lagged_terms.append(term)
-        reached.append(live)
-    return _merged(lagged_terms).where(reduce(operator.or_, reached))
+    defined: list[xr.DataArray] = [] if partition is None else [partition.grouped]
+    if isinstance(within, xr.DataArray):
+        defined.append(within.notnull())
+    summed = _merged(lagged_terms)
+    return summed.where(reduce(operator.and_, defined)) if defined else summed
 
 
 def _widest(within: Amount) -> int:
@@ -349,9 +474,37 @@ def _gather(
     fill: float | None,
 ) -> Array:
     """*array* translated by *offset* along *over*, or inside each group of *partition*."""
+    sparse = isinstance(array, LinearExpression) and array.is_sparse
+    if sparse and isinstance(offset, xr.DataArray) and set(offset.dims) - {over}:
+        return _per_offset(array, over, offset, partition, wrap, fill)
     if partition is None:
         return _gather_by_offset(array, over, offset, wrap, fill)
     return _gather_in_groups(array, over, offset, partition, wrap, fill)
+
+
+def _per_offset(
+    array: Array,
+    over: str,
+    offset: xr.DataArray,
+    partition: Groups | None,
+    wrap: bool,
+    fill: float | None,
+) -> Array:
+    """
+    *array* gathered once per distinct *offset*, each gather kept where the offset is that amount.
+
+    An offset over other dimensions than *over* gathers along two dimensions
+    at once, which a sparse (CSR) term cannot select without densifying.
+    """
+    amounts = offset.to_series().dropna().unique().tolist() or [0]
+    terms: list[Array] = []
+    reached: list[xr.DataArray] = []
+    for amount in amounts:
+        moved = _gather(array, over, int(amount), partition, wrap, fill)
+        kept = moved.where(offset == amount)
+        terms.append(_filled(kept, 0.0))
+        reached.append(~kept.isnull())
+    return _merged(terms).where(reduce(operator.or_, reached))
 
 
 def _gather_by_offset(
@@ -360,26 +513,28 @@ def _gather_by_offset(
     """
     Translate *array* along *over* by an offset that may differ per entity.
 
-    Selection is by label, so a non-integer axis works. Out-of-range
+    Selection is by position, so no label is looked up. Out-of-range
     positions are clipped onto the axis and emptied again, so an edge means
-    what it does for a scalar shift.
+    what it does for a scalar shift. Where the offset is absent the shift is
+    not defined, so no edge speaks for it and it reaches nothing.
     """
     card = int(array.sizes[over])
     labels = np.asarray(array.indexes[over])
     ordinal = xr.DataArray(np.arange(card), coords={over: labels}, dims=[over])
-    source = (ordinal - offset).astype(int)
+    reached = (ordinal - offset).assign_coords({over: labels})
+    defined = reached.notnull()
+    source = reached.fillna(0).astype(int)
 
     def gathered(ordinals: xr.DataArray) -> Array:
-        picked = array.sel({over: _labelled(labels, ordinals)})
-        return picked.assign_coords({over: labels})
+        return _read_at(array, over, labels, ordinals)
 
     if wrap:
-        return gathered(source % card)
-    inside = ((source >= 0) & (source < card)).assign_coords({over: labels})
+        return gathered(source % card).where(defined)
+    inside = defined & (source >= 0) & (source < card)
     moved = gathered(source.clip(0, card - 1)).where(inside)
     if fill is None:
         return moved
-    return _vacated(moved, array, over, ~inside, fill)
+    return _vacated(moved, array, over, defined & ~inside, fill)
 
 
 def per_group(offset: Amount, groups: xr.DataArray) -> Amount:
@@ -402,29 +557,37 @@ def _gather_in_groups(
     """
     Translate *array* inside each group rather than along the axis.
 
-    A coordinate in no group reaches nothing, which is not the same as
-    reaching off a group's edge: only the second is what a fill speaks for.
+    A coordinate in no group, or where the offset is absent, reaches
+    nothing, which is not the same as reaching off a group's edge: only the
+    second is what a fill speaks for.
     """
     reached = groups.within - offset
     if wrap:
         reached = reached % groups.size
-    inside = groups.grouped & (reached >= 0) & (reached < groups.size)
+    defined = groups.grouped & reached.notnull()
+    inside = defined & (reached >= 0) & (reached < groups.size)
 
     def peer(group: np.ndarray, position: np.ndarray) -> np.ndarray:
         return groups.roster[group, position]
 
     source = xr.apply_ufunc(peer, groups.belongs, reached.where(inside, 0).astype(int))
     labels = groups.labels
-    gathered = (
-        array.sel({over: _labelled(labels, source)})
-        .assign_coords({over: labels})
-        .where(inside)
-    )
+    gathered = _read_at(array, over, labels, source).where(inside)
     if fill is None:
         return gathered
-    return _vacated(gathered, array, over, groups.grouped & ~inside, fill)
+    return _vacated(gathered, array, over, defined & ~inside, fill)
 
 
-def _labelled(labels: np.ndarray, ordinals: xr.DataArray) -> xr.DataArray:
-    """*ordinals* as the labels they stand for, carrying no coordinates of their own."""
-    return xr.DataArray(labels[ordinals.values], dims=ordinals.dims)
+def _read_at(
+    array: Array, over: str, labels: np.ndarray, ordinals: xr.DataArray
+) -> Array:
+    """
+    *array* read along *over* at the positions *ordinals*, labelled *labels* where they land.
+
+    The axis is numbered while it is read: a gather over several dimensions
+    copies the labels it reads into a coordinate over all of them, and dates
+    copied that way cost more than the gather.
+    """
+    numbered = array.assign_coords({over: np.arange(len(labels))})
+    positions = xr.DataArray(ordinals.values, dims=ordinals.dims)
+    return numbered.isel({over: positions}).assign_coords({over: labels})
