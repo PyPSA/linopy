@@ -173,6 +173,9 @@ DIMENSION_SHAPES = {
     "ndarray": F.to_numpy(),
     "series": pd.Series(F),
     "polars-series": pl.Series("f", list(F)),
+    "pandas-table": pd.DataFrame({"f": F}),
+    "polars-table": pl.DataFrame({"f": list(F)}),
+    "arrow-table": ArrowStream(pl.DataFrame({"f": list(F)})),
 }
 
 
@@ -723,6 +726,11 @@ REFUSALS = [
     ),
     pytest.param(
         {"grp": None}, r"no data provided for relation 'grp'", id="missing-relation"
+    ),
+    pytest.param(
+        {"f": pd.DataFrame({"f": F, "g": F})},
+        r"dimension 'f' arrived as a DataFrame with the columns \['f', 'g'\]",
+        id="dimension-two-columns",
     ),
     pytest.param(
         {"f": ArrowStream(pl.Series("f", list(F)))},

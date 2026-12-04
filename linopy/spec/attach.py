@@ -80,7 +80,10 @@ _EMPTY_DTYPES: dict[str, Any] = {
     "str": object,
 }
 _SCALARS = (bool, int, float, str, np.number, np.bool_)
-_DIMENSION_SHAPES = "a pandas Index, a list, a tuple, a 1-D numpy or pandas array, or a pandas or polars Series"
+_DIMENSION_SHAPES = (
+    "a pandas Index, a list, a tuple, a 1-D numpy or pandas array, a pandas or polars "
+    "Series, or a table with one column named for the dimension"
+)
 _UNIQUE_HINT = (
     "To take a dimension's labels from a table column, pass its unique values in order of "
     "first appearance: table['{dim}'].unique() for pandas, "
@@ -433,6 +436,9 @@ def _tuples(
 
 
 def _index(dim: str, obj: Any, declared: ms.Dimension) -> pd.Index:
+    if isinstance(obj, (pd.DataFrame, pl.DataFrame)):
+        _check_table(f"dimension '{dim}'", obj, [dim])
+        obj = obj[dim]
     obj = _pandas(obj)
     if isinstance(obj, (set, frozenset)):
         raise SpecDataError(
