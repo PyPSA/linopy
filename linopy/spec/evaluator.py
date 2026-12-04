@@ -151,9 +151,9 @@ def _sum(
     the operand through the relation, the plain ones by summing them away.
     *of* evaluates an operand, :func:`evaluate` when not given.
     """
+    node, inner = through_spread(node, ctx)
     operand = node.operand
     join = operand if isinstance(operand, ms.Join) and operand.columns.axes else None
-    inner = widened(node, ctx)
     if join is not None:
         inner = widened(join, inner)
     value = functools.partial(_operand, ctx=inner) if of is None else of
@@ -165,6 +165,34 @@ def _sum(
     for dimension in plain:
         summed = operators.sum_over(summed, dimension)
     return summed
+
+
+def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
+    """
+    *node* and *ctx* for its operand, a sum over members of an operand spread
+    onto them read as the sum through the relation of the dimension that it
+    equals: each tuple adds to the group of the members the sum keeps, so no
+    grid over every combination of the members is built.
+    """
+    inner = widened(node, ctx)
+    spread = node.operand
+    if not (isinstance(spread, ms.Join) and spread.columns.spreads):
+        return node, inner
+    columns = spread.columns
+    plain = {axis.dimension for axis in node.over if axis.column is None}
+    summed = set(columns.grouped_dims) & plain
+    if not summed:
+        return node, inner
+    inner = widened(spread, inner)
+    (dim,) = columns.joined_dims
+    over = tuple(axis for axis in node.over if axis.dimension not in summed)
+    kept = tuple(r for r in columns.grouped if columns.dim(r) not in summed)
+    if not kept:
+        return replace(node, operand=spread.operand, over=(ms.Axis(dim), *over)), inner
+    grouped = replace(columns, grouped=kept, spreads=False)
+    dims = tuple(sorted(set(spread.dims) - summed))
+    join = replace(spread, columns=grouped, dims=dims)
+    return replace(node, operand=join, over=(*grouped.axes, *over)), inner
 
 
 def _through(array: Array, columns: ms.JoinColumns, ctx: Context) -> Array:

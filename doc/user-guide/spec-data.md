@@ -129,6 +129,53 @@ with mathspec's semantics: an unnamed key column is joined on and kept, and
 `by=` may name a list of columns. `within=` partitions by one value column
 of a relation keyed by the stepped dimension alone.
 
+**Multi-dimensions.** A dimension declared `over: [unit, bus]` lists the
+tuples of member labels that exist. Its source is a table with exactly one
+column per member and one row per tuple, or a `pandas.MultiIndex` whose level
+names are the members. Every label must be a label of its member, and each
+tuple appears once; under `missing: refused` every combination of member labels
+needs a row. linopy labels the dimension with tuples of member labels, in the
+order of the members sorted by name, so `connection` below has labels such as
+`("b1", "u1")`:
+
+```python
+# connection: {over: [unit, bus]}
+sources["connection"] = pd.DataFrame({"unit": ["u1", "u1"], "bus": ["b1", "b2"]})
+# efficiency: {dims: [connection, snapshot]}
+sources["efficiency"] = pd.DataFrame(
+    {"unit": ["u1"], "bus": ["b2"], "snapshot": [0], "efficiency": [0.9]}
+)
+# zone_of: {key: connection, values: zone}
+sources["zone_of"] = pd.DataFrame({"unit": ["u1"], "bus": ["b2"], "zone": ["z1"]})
+```
+
+A parameter or relation table over a multi-dimension carries the member
+columns in its place, and a row at a tuple the dimension does not list is
+refused. A relation column over a multi-dimension has the name of the
+dimension, and no other column of the relation has the name of a member. A
+grid is a `DataArray` over the tuple labels, or one stacked over the members
+with `DataArray.stack(connection=["unit", "bus"])`.
+
+The dimension is also a relation of its own name, keyed by itself with one
+value column per member, which takes its rows from the labels and reads no
+table. A spec reads a member through it, as the language reference of
+[mathspec](https://mathspec.readthedocs.io) describes:
+
+| Written                                          | Result                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------- |
+| `at(capacity, by=connection[unit])`              | the capacity of the unit of each connection                |
+| `sum(flow, over=connection, by=connection[bus])` | the flows of each bus, added over its connections          |
+| `at(flow, by=connection[unit, bus])`             | `flow` spread onto `unit` and `bus`, absent off the tuples |
+
+A spread builds a grid over every combination of the members. A sum of a
+spread over a member, `sum(at(flow, by=connection[unit, bus]), over=unit)`, is
+built as the sum through the relation that it equals and takes no such grid.
+
+**Aliases.** A dimension declared `from_region: {alias: region}` has the
+labels of `region` and takes no source; labels given under its key must equal
+those of `region`. It is also the relation `{key: from_region, values: region}`
+that sends each label to itself, and reads no table.
+
 !!! note
 
     A parameter, unlike a relation, is laid out on the full grid of its dimensions once a declaration reads it, so its memory follows the grid, not the rows of its table; `store=True` stores that grid. Reduce sparse data on a large grid before attaching it, e.g. pass `sum(c, over=t)` as its own parameter, summed with pandas.
@@ -371,7 +418,10 @@ before a solve raises `AttributeError`, one that reads a `refused` hole
 carry the data a model was built with `store=True` like any other
 parameter. Object parameters, such as a `str`
 parameter with a hole, keep their `NaN` holes on both the `netcdf4` and the
-`scipy` engine; an object parameter mixing types is refused on write.
+`scipy` engine; an object parameter mixing types is refused on write. A
+netCDF file cannot hold the tuple labels of a
+[multi-dimension](#the-source-contract), so a model over one cannot be written:
+keep its sources to rebuild it.
 
 The restored model is a plain linopy model with its solution and parameters,
 so `evaluate(spec, restored)` works on it directly if it was built with

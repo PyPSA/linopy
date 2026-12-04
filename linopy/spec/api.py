@@ -205,6 +205,8 @@ def _storable(attached: Attached) -> dict[str, xr.DataArray]:
     stored = {}
     for name, table in attached.relations.items():
         rel = table.declared
+        if name in attached.program.dimensions:
+            continue
         if not _is_storable(rel):
             raise SpecDataError(
                 f"relation '{name}' has the key column(s) {list(rel.key)} and the value "
@@ -293,7 +295,7 @@ def _stored(program: ms.Program, model: Model) -> xr.Dataset:
     lacking = [
         name
         for name in (*program.parameters, *program.relations)
-        if name not in model.parameters
+        if name not in model.parameters and name not in program.dimensions
     ] + sorted(reached_dimensions(program) - set(model.parameters.indexes))
     unstorable = [
         n

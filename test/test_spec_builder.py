@@ -1094,18 +1094,18 @@ def test_a_missing_row_in_a_where_reads_the_way_missing_says(
 ) -> None:
     spec = {
         "dimensions": {"f": {"dtype": "str"}},
-        "parameters": {"count": {"dims": ["f"], "dtype": "int", "missing": missing}},
+        "parameters": {"amount": {"dims": ["f"], "dtype": "int", "missing": missing}},
         "variables": {
             "x": {
                 "dims": ["f"],
-                "where": "count == 0",
+                "where": "amount == 0",
                 "bounds": {"lower": 0, "upper": 1},
             }
         },
         "objective": {"sense": "maximize", "expression": "sum(x)"},
     }
     m = Model.from_spec(
-        spec, {"f": ["a", "b"], "count": pd.DataFrame({"f": ["a"], "count": [0]})}
+        spec, {"f": ["a", "b"], "amount": pd.DataFrame({"f": ["a"], "amount": [0]})}
     )
     assert (m.variables["x"].labels != -1).values.tolist() == [True, kept]
 
@@ -1702,12 +1702,12 @@ def test_a_sum_keeps_its_dtype_over_a_dimension_without_a_coordinate(
 ) -> None:
     spec = {
         "dimensions": {"h": {}},
-        "parameters": {"count": {"dims": ["h"], "dtype": "int"}},
-        "expressions": {"n": {"expression": "sum(count)"}},
+        "parameters": {"amount": {"dims": ["h"], "dtype": "int"}},
+        "expressions": {"n": {"expression": "sum(amount)"}},
     }
     h = pd.Index(labels, name="h", dtype=str)
-    count = xr.DataArray(np.ones(len(h), dtype=int), coords=[h])
-    folded = evaluate(spec, Model(), "n", sources={"h": h, "count": count})
+    amount = xr.DataArray(np.ones(len(h), dtype=int), coords=[h])
+    folded = evaluate(spec, Model(), "n", sources={"h": h, "amount": amount})
     assert folded["n"].dtype.kind == "i"
 
 

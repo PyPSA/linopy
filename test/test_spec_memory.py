@@ -97,6 +97,20 @@ def test_a_build_frees_the_grids_it_read_when_it_returns(
     assert held < 0.25 * GRID
 
 
+SPREAD = """
+dimensions: {t: {dtype: int}, g: {}, run: {over: [t, g]}}
+variables: {x: {dims: [run], bounds: {lower: 0, upper: 1}}}
+constraints: {k: {dims: [g], expression: "sum(at(x, by=run[t, g]), over=t) <= 1"}}
+objective: {sense: minimize, expression: "sum(x)"}
+"""
+
+
+def test_a_sum_over_a_member_of_a_spread_takes_no_grid(sparse: pd.DataFrame) -> None:
+    sources = {"t": T, "g": G, "run": sparse[["t", "g"]]}
+    used = peak(lambda: Model.from_spec(SPREAD, sources))
+    assert used < 0.25 * GRID
+
+
 BUSES = pd.Index([f"b{i}" for i in range(400)], name="b")
 JOINED = """
 dimensions: {t: {dtype: int}, g: {}, b: {}}
