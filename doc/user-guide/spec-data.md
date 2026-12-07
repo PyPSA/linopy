@@ -134,9 +134,11 @@ tuples of member labels that exist. Its source is a table with exactly one
 column per member and one row per tuple, or a `pandas.MultiIndex` whose level
 names are the members. Every label must be a label of its member, and each
 tuple appears once; under `missing: refused` every combination of member labels
-needs a row. linopy labels the dimension with tuples of member labels, in the
-order of the members sorted by name, so `connection` below has labels such as
-`("b1", "u1")`:
+needs a row. linopy labels the dimension with the positions `0..n-1` of the
+tuples, in the order of the table's rows, and carries each member's labels
+beside them as an auxiliary coordinate named `<dimension>_<member>`. No other
+name of the spec may equal such a name. So `connection` below has the labels
+`0, 1` and the coordinates `connection_unit` and `connection_bus` along it:
 
 ```python
 # connection: {over: [unit, bus]}
@@ -153,8 +155,21 @@ A parameter or relation table over a multi-dimension carries the member
 columns in its place, and a row at a tuple the dimension does not list is
 refused. A relation column over a multi-dimension has the name of the
 dimension, and no other column of the relation has the name of a member. A
-grid is a `DataArray` over the tuple labels, or one stacked over the members
-with `DataArray.stack(connection=["unit", "bus"])`.
+grid is a `DataArray` stacked over the members with
+`DataArray.stack(connection=["unit", "bus"])`, or one over `connection` that
+carries the coordinates `connection_unit` and `connection_bus`, as every
+result of a built model does. linopy reads such a grid by its member labels,
+in any row order. It refuses a grid over `connection` without them: a
+position alone may stand for another tuple.
+
+Select or group a result by a member through its coordinate:
+
+```python
+flow = m.solution["flow"]
+flow.where(flow.coords["connection_unit"] == "u1", drop=True)
+flow.set_xindex("connection_unit").sel(connection_unit="u1")
+flow.groupby("connection_unit").sum()
+```
 
 The dimension is also a relation of its own name, keyed by itself with one
 value column per member, which takes its rows from the labels and reads no
@@ -418,10 +433,7 @@ before a solve raises `AttributeError`, one that reads a `refused` hole
 carry the data a model was built with `store=True` like any other
 parameter. Object parameters, such as a `str`
 parameter with a hole, keep their `NaN` holes on both the `netcdf4` and the
-`scipy` engine; an object parameter mixing types is refused on write. A
-netCDF file cannot hold the tuple labels of a
-[multi-dimension](#the-source-contract), so a model over one cannot be written:
-keep its sources to rebuild it.
+`scipy` engine; an object parameter mixing types is refused on write.
 
 The restored model is a plain linopy model with its solution and parameters,
 so `evaluate(spec, restored)` works on it directly if it was built with
