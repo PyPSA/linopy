@@ -122,8 +122,7 @@ def _build(
     if store:
         unfilled = {name: raw(name).values for name in program.parameters}
         tuples = member_tables(program, attached.relations)
-        aux = member_coords(tuples, attached.coords)
-        coords = {**attached.coords, **aux}
+        coords = {**attached.coords, **member_coords(tuples, attached.coords)}
         model.parameters = xr.Dataset(unfilled | relations, coords=coords)
     ctx = _context(
         attached, uses, model, raw, solved=False, rename=named, dim_order=dim_order

@@ -212,7 +212,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
-    from linopy.spec.attach import aux_name, member_columns
+    from linopy.spec.attach import attach, member_columns, member_coords, member_tables
 
     program = normalize_spec(spec)
 
@@ -230,13 +230,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         if decl.over:
             sources[dim] = _tuples(decl, labels)
             labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
-    over = {dim: decl.over for dim, decl in declared.items() if decl.over}
-    tables = {dim: sources[dim] for dim in over}
-    members = {
-        aux_name(dim, m): (dim, sources[dim][m].to_numpy())
-        for dim in over
-        for m in over[dim]
-    }
+    tables = {dim: sources[dim] for dim, decl in declared.items() if decl.over}
     for name, relation in program.relations.items():
         if name in declared:
             continue
@@ -250,8 +244,10 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             turn = sum((1 + j * k) * np.asarray(c) for k, c in enumerate(grid.codes))
             rows[role] = into[turn % len(into)]
         sources[name] = member_columns(rows, tables)
+    tuples = member_tables(program, attach(program, sources).relations)
     for name, parameter in program.parameters.items():
-        sources[name] = _parameter(name, parameter, labels, members)
+        aux = member_coords(tuples, parameter.dims)
+        sources[name] = _parameter(name, parameter, labels, aux)
     return sources
 
 
@@ -281,7 +277,7 @@ def _parameter(
     name: str,
     declared: ms.Parameter,
     labels: dict[str, pd.Index],
-    members: dict[str, tuple[str, np.ndarray]],
+    aux: dict[str, tuple[str, np.ndarray]],
 ) -> Any:
     dims = declared.dims
     shape = [len(labels[d]) for d in dims]
@@ -298,5 +294,4 @@ def _parameter(
     if not dims:
         return values.item()
     coords = {d: labels[d] for d in dims}
-    aux = {k: coord for k, coord in members.items() if coord[0] in dims}
     return xr.DataArray(values, coords=coords | aux, dims=list(dims))

@@ -23,7 +23,7 @@ dimensions. A dimension is a flat sequence of unique labels. A dimension with
 members is a table of the tuples it lists, one column per member, and its
 labels are the positions 0..n-1 of the tuples in the table's order, each
 member's labels carried beside them as the auxiliary coordinate
-:func:`aux_name` names; a table over it carries the member columns in its
+:func:`aux_names` gives it; a table over it carries the member columns in its
 place. An alias has the labels of its dimension and reads none. Each of the
 two implies a relation of its name, whose rows are its labels.
 """
@@ -298,7 +298,7 @@ def _from_dataset(program: ms.Program, data: xr.Dataset) -> dict[str, Any]:
 
 def _member_table(data: xr.Dataset, dim: str, over: Sequence[str]) -> pd.DataFrame:
     """The member labels of each label of *dim*, one column per member, read off the auxiliary coordinates of *data* along it and indexed by the label."""
-    named = {member: aux_name(dim, member) for member in over}
+    named = aux_names(dim, over)
     lacking = [n for n in named.values() if n not in data.coords]
     if lacking:
         raise SpecDataError(
@@ -322,9 +322,9 @@ def member_columns(
     return rows
 
 
-def aux_name(dim: str, member: str) -> str:
-    """The name of the auxiliary coordinate carrying the labels of *member* along the dimension *dim* that lists it."""
-    return f"{dim}_{member}"
+def aux_names(dim: str, over: Iterable[str]) -> dict[str, str]:
+    """The name of the auxiliary coordinate carrying the labels of each member in *over* along the dimension *dim* that lists them, by member."""
+    return {member: f"{dim}_{member}" for member in over}
 
 
 def member_tables(
@@ -352,7 +352,9 @@ def refuse_taken_aux_names(program: ms.Program, named: Callable[[str], str]) -> 
     sections = (program.dimensions, program.parameters, program.relations)
     declared = {*built, *program.expressions, *(n for s in sections for n in s)}
     taken = [
-        (d, m, aux_name(d, m)) for d, over in members(program).items() for m in over
+        (dim, member, name)
+        for dim, over in members(program).items()
+        for member, name in aux_names(dim, over).items()
     ]
     names = Counter(name for *_, name in taken)
     for dim, member, name in taken:
@@ -362,16 +364,6 @@ def refuse_taken_aux_names(program: ms.Program, named: Callable[[str], str]) -> 
                 f"carries along '{dim}' as the coordinate '{name}', and the model names "
                 f"'{name}' otherwise as well. Rename the one or the other."
             )
-
-
-def _fixed_width(values: np.ndarray) -> np.ndarray:
-    """*values*, strings held as Python objects, as a fixed-width string array, which xarray compares and copies without touching an object; other labels as they are."""
-    if (
-        values.dtype == object
-        and pd.api.types.infer_dtype(values, skipna=False) == "string"
-    ):
-        return values.astype(str)
-    return values
 
 
 def _warn_near_misses(keys: frozenset[str], program: ms.Program) -> None:
@@ -666,11 +658,11 @@ class Table:
 
     @functools.cached_property
     def member_coords(self) -> dict[str, tuple[str, np.ndarray]]:
-        """The labels of each value column as an auxiliary coordinate along the key, named by :func:`aux_name`: for the relation a dimension with members implies, its member coordinates."""
+        """The labels of each value column as an auxiliary coordinate along the key, named by :func:`aux_names`: for the relation a dimension with members implies, its member coordinates."""
         (dim,) = self.key_dims
+        named = aux_names(dim, self.declared.values)
         return {
-            aux_name(dim, role): (dim, _fixed_width(self.labels(role).to_numpy()))
-            for role in self.declared.values
+            name: (dim, self.labels(role).to_numpy()) for role, name in named.items()
         }
 
     @functools.cached_property
@@ -872,7 +864,7 @@ def _check_relation(
             nulls = _rows_at(rows, keyed, holes)[:5]
             raise SpecDataError(
                 f"relation '{name}' carries {int(holes.sum())} row(s) with a null in "
-                f"'{column}': {coordinates_shown(keyed, nulls)}. A relation is partial by "
+                f"'{column}': {coordinates_shown(keyed, nulls, tuples)}. A relation is partial by "
                 f"leaving a row out, not by a null in it: drop the row and the key is "
                 f"unmapped, which is what every operator reading the relation already "
                 f"means by it."
@@ -1038,7 +1030,7 @@ def _positioned(name: str, arr: xr.DataArray, tuples: Tuples) -> xr.DataArray:
     positions of its tuples, read off the member labels it carries.
 
     It carries them as a MultiIndex stacked over the members, or as the
-    auxiliary coordinates :func:`aux_name` names, as a built model does. The
+    auxiliary coordinates :func:`aux_names` names, as a built model does. The
     member labels decide, and the labels *arr* gives the dimension are not
     read: a position stands for a tuple only in the table it was taken
     from. A tuple the dimension does not list is refused, and so is an
@@ -1046,7 +1038,7 @@ def _positioned(name: str, arr: xr.DataArray, tuples: Tuples) -> xr.DataArray:
     """
     for dim in tuples.keys() & set(arr.dims):
         over = list(tuples[dim].declared.values)
-        named = [aux_name(dim, member) for member in over]
+        named = list(aux_names(dim, over).values())
         index = arr.indexes.get(dim)
         if isinstance(index, pd.MultiIndex) and set(index.names) == set(over):
             frame, stale = index.to_frame(index=False), [dim, *over]
@@ -1113,14 +1105,14 @@ def _from_table(
         if unlabelled.any():
             raise SpecDataError(
                 f"parameter '{name}' carries {int(unlabelled.sum())} row(s) with a null label "
-                f"in '{d}': {coordinates_shown(labelled, _rows_at(df, labelled, unlabelled)[:3])}. A row "
+                f"in '{d}': {coordinates_shown(labelled, _rows_at(df, labelled, unlabelled)[:3], tuples)}. A row "
                 f"without a label belongs to no coordinate: drop it, or supply the label."
             )
     holes = _holes(df[name])
     if holes.any():
         raise SpecDataError(
             f"parameter '{name}' carries {int(holes.sum())} row(s) with no value, null or NaN: "
-            f"{coordinates_shown(labelled, _rows_at(df, labelled, holes)[:3])}. In a table the absence "
+            f"{coordinates_shown(labelled, _rows_at(df, labelled, holes)[:3], tuples)}. In a table the absence "
             f"of a value is the absence of the row, and such a row says the coordinate exists and "
             f"denies it in the same breath. Drop those rows, or supply the values."
         )
@@ -1159,7 +1151,7 @@ def _tuple_positions(what: str, dim: str, df: Frame, table: Table) -> pl.Series:
         unlisted = named.filter(at.is_null()).unique(maintain_order=True).head(3)
         raise SpecDataError(
             f"{what} has row(s) at tuples of {list(over)} that '{dim}' does not "
-            f"list: {coordinates_shown(over, _coordinates_of(unlisted.to_numpy(), axes))}. An "
+            f"list: {coordinates_shown(over, _coordinates_of(unlisted.to_numpy(), axes), {})}. An "
             f"entry over '{dim}' has a row only at a tuple its table lists. Drop the rows, or "
             f"add the tuples to sources['{dim}']."
         )

@@ -39,20 +39,20 @@ def spelled(dim: str, label: Any, tuples: Tuples) -> Any:
     return tuples[dim].tuple_at(label) if dim in tuples else label
 
 
-def coordinate(dims: Sequence[str], key: Hashable, tuples: Tuples | None = None) -> str:
+def coordinate(dims: Sequence[str], key: Hashable, tuples: Tuples) -> str:
     """One coordinate as ``dim=label`` pairs, each label :func:`spelled`."""
     row = key if isinstance(key, tuple) and (len(dims) > 1 or len(key) == 1) else (key,)
-    return ", ".join(f"{d}={spelled(d, v, tuples or {})!r}" for d, v in zip(dims, row))
+    return ", ".join(f"{d}={spelled(d, v, tuples)!r}" for d, v in zip(dims, row))
 
 
 def coordinates_shown(
-    dims: Sequence[str], rows: Iterable[Hashable], tuples: Tuples | None = None
+    dims: Sequence[str], rows: Iterable[Hashable], tuples: Tuples
 ) -> str:
     """Several coordinates, one after another."""
     return "; ".join(coordinate(dims, row, tuples) for row in rows)
 
 
-def first_coordinates(flags: xr.DataArray, n: int, tuples: Tuples | None = None) -> str:
+def first_coordinates(flags: xr.DataArray, n: int, tuples: Tuples) -> str:
     """The first *n* coordinates *flags* is true at, spelled the way every refusal spells them."""
     dims = tuple(str(d) for d in flags.dims)
     if not dims:
