@@ -138,7 +138,7 @@ needs a row. linopy labels the dimension with the positions `0..n-1` of the
 tuples, in the order of the table's rows, and carries each member's labels
 beside them as an auxiliary coordinate named `<dimension>_<member>`. No other
 name of the spec may equal such a name. So `connection` below has the labels
-`0, 1` and the coordinates `connection_unit` and `connection_bus` along it:
+`0, 1` and the coordinates `connection.unit` and `connection.bus` along it:
 
 ```python
 # connection: {over: [unit, bus]}
@@ -157,7 +157,7 @@ refused. A relation column over a multi-dimension has the name of the
 dimension, and no other column of the relation has the name of a member. A
 grid is a `DataArray` stacked over the members with
 `DataArray.stack(connection=["unit", "bus"])`, or one over `connection` that
-carries the coordinates `connection_unit` and `connection_bus`, as every
+carries the coordinates `connection.unit` and `connection.bus`, as every
 result of a built model does. linopy reads such a grid by its member labels,
 in any row order. It refuses a grid over `connection` without them: a
 position alone may stand for another tuple.
@@ -168,8 +168,8 @@ the same on a variable, constraint, expression or solution, and keeps
 
 ```python
 flow = m.variables["flow"]
-pick = (flow.coords["connection_unit"] == "u1") & (
-    flow.coords["connection_bus"] == "b2"
+pick = (flow.coords["connection.unit"] == "u1") & (
+    flow.coords["connection.bus"] == "b2"
 )
 flow.isel(connection=pick)
 m.constraints["cap"].isel(connection=pick)
@@ -179,7 +179,7 @@ m.solution["flow"].isel(connection=pick)
 Group a result by a member through its coordinate:
 
 ```python
-m.solution["flow"].groupby("connection_unit").sum()
+m.solution["flow"].groupby("connection.unit").sum()
 ```
 
 The dimension is also a relation of its own name, keyed by itself with one

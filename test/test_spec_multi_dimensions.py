@@ -193,7 +193,7 @@ SOURCES: dict[str, Any] = {
 
 def _listed(obj: Any) -> list[tuple[Any, ...]]:
     """The tuple each position of ``connection`` stands for, read off its member coordinates."""
-    members = (obj.coords[f"connection_{m}"].values.tolist() for m in ("bus", "unit"))
+    members = (obj.coords[f"connection.{m}"].values.tolist() for m in ("bus", "unit"))
     return list(zip(*members))
 
 
@@ -201,7 +201,7 @@ def _over_connection(
     values: list[Any], rows: pd.DataFrame = CONNECTION
 ) -> xr.DataArray:
     """*values* over ``connection``, at the tuples *rows* lists, carried as member coordinates."""
-    members = {f"connection_{m}": ("connection", rows[m]) for m in ("bus", "unit")}
+    members = {f"connection.{m}": ("connection", rows[m]) for m in ("bus", "unit")}
     return xr.DataArray(values, coords=members, dims=["connection"])
 
 
@@ -265,8 +265,8 @@ def test_a_variable_over_a_multi_dimension_has_a_row_per_listed_combination() ->
 def test_a_mask_over_member_labels_selects_tuples(kind: str, name: str) -> None:
     m = Model.from_spec(MULTI, SOURCES)
     obj = getattr(m, kind)[name]
-    pick = (obj.coords["connection_unit"] == "u1") & (
-        obj.coords["connection_bus"] == "b2"
+    pick = (obj.coords["connection.unit"] == "u1") & (
+        obj.coords["connection.bus"] == "b2"
     )
     assert _listed(obj.isel(connection=pick)) == [("b2", "u1")]
 
@@ -276,11 +276,11 @@ def _on_backend(sparse: bool, path: Path) -> dict[str, Any]:
     m = Model(sparse=sparse)
     flow = m.add_variables(lower=0, coords=grid, name="flow")
     cap = m.add_constraints(flow <= 4, name="cap")
-    m.add_constraints(flow.groupby("connection_bus").sum() >= 1, name="demand")
+    m.add_constraints(flow.groupby("connection.bus").sum() >= 1, name="demand")
     cost = flow.coords["connection"] + 1
     m.add_objective((cost * flow).sum())
-    pick = (flow.coords["connection_unit"] == "u1") & (
-        flow.coords["connection_bus"] == "b2"
+    pick = (flow.coords["connection.unit"] == "u1") & (
+        flow.coords["connection.bus"] == "b2"
     )
     m.solve(solver_name="highs", output_flag=False)
     m.to_netcdf(path)
@@ -418,7 +418,7 @@ def test_a_grid_over_a_multi_dimension_is_read_by_its_member_labels(
             id="a-grid-on-positions-alone",
         ),
         pytest.param(
-            {"output": _over_connection([True] * 3).drop_vars("connection_bus")},
+            {"output": _over_connection([True] * 3).drop_vars("connection.bus")},
             "without the labels of its members ['bus', 'unit']",
             id="a-grid-lacking-a-member",
         ),
@@ -440,37 +440,34 @@ def test_a_refusal_names_a_row_of_a_multi_dimension_by_its_member_labels() -> No
     assert "at connection=('b2', 'u2'), snapshot=1, where" in str(caught.value)
 
 
-TAKEN = {"connection_unit": {"dims": ["unit"]}}
+@pytest.mark.parametrize(
+    ("section", "rename"),
+    [
+        ("variables", {"spill": "connection.unit"}),
+        ("constraints", {"cap": "connection.bus"}),
+    ],
+)
+def test_a_rename_onto_a_member_coordinate_is_refused(
+    section: str, rename: dict[str, str]
+) -> None:
+    with pytest.raises(SpecDataError, match="as the coordinate 'connection\\."):
+        Model.from_spec(MULTI, SOURCES, rename=rename)
 
 
 @pytest.mark.parametrize(
-    ("section", "entry", "rename"),
+    ("section", "entry"),
     [
-        pytest.param("dimensions", {"connection_unit": {}}, None, id="a-dimension"),
-        pytest.param(
-            "parameters", {"connection_bus": {"dims": ["unit"]}}, None, id="a-parameter"
-        ),
-        pytest.param("variables", TAKEN, None, id="a-variable"),
-        pytest.param(
-            "variables", {}, {"spill": "connection_unit"}, id="a-renamed-variable"
-        ),
-        pytest.param(
-            "constraints", {}, {"cap": "connection_bus"}, id="a-renamed-constraint"
-        ),
+        ("dimensions", {"connection_unit": {}}),
+        ("parameters", {"connection_bus": {"dims": ["unit"]}}),
+        ("variables", {"connection_unit": {"dims": ["unit"]}}),
     ],
 )
-def test_a_name_a_member_coordinate_takes_is_refused(
-    section: str, entry: dict[str, Any], rename: dict[str, str] | None
+def test_a_declaration_may_take_an_underscored_member_name(
+    section: str, entry: dict[str, Any]
 ) -> None:
     spec = {**MULTI, section: {**MULTI[section], **entry}}
-    with pytest.raises(SpecDataError, match="as the coordinate 'connection_"):
-        Model.from_spec(spec, SOURCES, rename=rename)
-
-
-def test_a_variable_renamed_off_a_member_coordinate_builds() -> None:
-    spec = {**MULTI, "variables": {**MULTI["variables"], **TAKEN}}
-    m = Model.from_spec(spec, SOURCES, rename={"connection_unit": "u"})
-    assert "u" in m.variables
+    sources = {**SOURCES, "connection_unit": ["c1"], "connection_bus": 1.0}
+    assert Model.from_spec(spec, sources).variables
 
 
 def test_a_fold_over_another_table_of_a_multi_dimension_is_refused() -> None:
@@ -718,9 +715,9 @@ def test_a_model_over_a_multi_dimension_round_trips_through_netcdf(
 def test_stored_data_without_the_member_coordinates_is_refused() -> None:
     stored = Model.from_spec(MULTI, SOURCES, store=True).parameters
     with pytest.raises(
-        SpecDataError, match=r"without the coordinate\(s\) \['connection_unit'\]"
+        SpecDataError, match=r"without the coordinate\(s\) \['connection\.unit'\]"
     ):
-        Model.from_spec(MULTI, stored.drop_vars("connection_unit"))
+        Model.from_spec(MULTI, stored.drop_vars("connection.unit"))
 
 
 def test_synthetic_sources_give_an_alias_no_source_and_a_keyed_relation_member_columns() -> (

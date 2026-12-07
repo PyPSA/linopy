@@ -33,7 +33,6 @@ from __future__ import annotations
 import difflib
 import functools
 import warnings
-from collections import Counter
 from collections.abc import (
     Callable,
     Hashable,
@@ -324,7 +323,7 @@ def member_columns(
 
 def aux_names(dim: str, over: Iterable[str]) -> dict[str, str]:
     """The name of the auxiliary coordinate carrying the labels of each member in *over* along the dimension *dim* that lists them, by member."""
-    return {member: f"{dim}_{member}" for member in over}
+    return {member: f"{dim}.{member}" for member in over}
 
 
 def member_tables(
@@ -347,23 +346,17 @@ def member_coords(
 
 
 def refuse_taken_aux_names(program: ms.Program, named: Callable[[str], str]) -> None:
-    """Refuse a spec taking the name of the auxiliary coordinate of a member for a declaration, a variable or constraint under the model name *named* gives it, or for the coordinate of another member."""
-    built = map(named, [*program.variables, *program.constraints])
-    sections = (program.dimensions, program.parameters, program.relations)
-    declared = {*built, *program.expressions, *(n for s in sections for n in s)}
-    taken = [
-        (dim, member, name)
-        for dim, over in members(program).items()
-        for member, name in aux_names(dim, over).items()
-    ]
-    names = Counter(name for *_, name in taken)
-    for dim, member, name in taken:
-        if name in declared or names[name] > 1:
-            raise SpecDataError(
-                f"dimension '{dim}' lists the member '{member}', whose labels linopy "
-                f"carries along '{dim}' as the coordinate '{name}', and the model names "
-                f"'{name}' otherwise as well. Rename the one or the other."
-            )
+    """Refuse a rename that gives a variable or constraint the name of the auxiliary coordinate of a member; a declared name cannot take it, as it holds no dot."""
+    built = set(map(named, [*program.variables, *program.constraints]))
+    for dim, over in members(program).items():
+        for member, name in aux_names(dim, over).items():
+            if name in built:
+                raise SpecDataError(
+                    f"dimension '{dim}' lists the member '{member}', whose labels linopy "
+                    f"carries along '{dim}' as the coordinate '{name}', and rename "
+                    f"gives '{name}' to a variable or constraint as well. Rename it "
+                    "otherwise."
+                )
 
 
 def _warn_near_misses(keys: frozenset[str], program: ms.Program) -> None:
