@@ -92,7 +92,6 @@ from linopy.common import (
     maybe_group_terms_polars,
     reassign_coords,
     save_join,
-    select_aux_coords,
     skip_full_indexers,
     to_dataframe,
     to_polars,
@@ -2249,7 +2248,7 @@ class BaseExpression(ABC):
 
     ffill = exprwrap(Dataset.ffill)
 
-    sel = select_aux_coords(skip_full_indexers(exprwrap(Dataset.sel)))
+    sel = skip_full_indexers(exprwrap(Dataset.sel))
 
     @abstractmethod
     def _shallow_copy(self) -> Self:
@@ -2575,14 +2574,11 @@ class LinearExpression(BaseExpression):
             return method(self._fallback(store))
         return type(self)._from_store(store, self._model)
 
-    @select_aux_coords
     @skip_full_indexers
     def sel(self, *args: Any, **kwargs: Any) -> Self:
         """
-        Select by label as ``Dataset.sel``, also by one-dimensional
-        auxiliary coordinates, see :func:`linopy.common.select_aux_coords`.
-        For a CSR-backed expression, returns a CSR-backed result when the
-        selection stays on the grid.
+        Select by label as ``Dataset.sel``. For a CSR-backed expression,
+        returns a CSR-backed result when the selection stays on the grid.
         """
         return self._gathered("sel", super().sel, *args, **kwargs)
 

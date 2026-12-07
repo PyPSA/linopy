@@ -51,7 +51,6 @@ from linopy.common import (
     iterate_slices,
     reassign_coords,
     save_join,
-    select_aux_coords,
     skip_full_indexers,
     to_dataframe,
     to_polars,
@@ -1505,7 +1504,7 @@ class Variable:
 
     expand_dims = varwrap(Dataset.expand_dims)  # type: ignore[arg-type]
 
-    sel = select_aux_coords(skip_full_indexers(varwrap(Dataset.sel)))  # type: ignore[arg-type]
+    sel = skip_full_indexers(varwrap(Dataset.sel))  # type: ignore[arg-type]
 
     def _shallow_copy(self) -> Variable:
         """A new Variable on the same model sharing this one's arrays."""

@@ -162,27 +162,24 @@ result of a built model does. linopy reads such a grid by its member labels,
 in any row order. It refuses a grid over `connection` without them: a
 position alone may stand for another tuple.
 
-Select a variable, constraint or expression by its member labels with
-`sel`. A label for every member picks one tuple and drops the dimension; fewer
-members or a list of labels keep the tuples that match:
+Select tuples by their member labels with a mask over `connection`. It works
+the same on a variable, constraint, expression or solution, and keeps
+`connection` with the tuples that match:
 
 ```python
-m.variables["flow"].sel(connection_unit="u1", connection_bus="b2")
-m.constraints["cap"].sel(connection_unit="u1")
-m.expressions["share"].sel(connection_bus=["b2"], snapshot=1)
+flow = m.variables["flow"]
+pick = (flow.coords["connection_unit"] == "u1") & (
+    flow.coords["connection_bus"] == "b2"
+)
+flow.isel(connection=pick)
+m.constraints["cap"].isel(connection=pick)
+m.solution["flow"].isel(connection=pick)
 ```
 
-A solution is a plain `DataArray`. Select or group it by a member through an
-index on its coordinates:
+Group a result by a member through its coordinate:
 
 ```python
-flow = m.solution["flow"]
-flow.set_xindex(["connection_unit", "connection_bus"]).sel(
-    connection_unit="u1", connection_bus="b2"
-)
-flow.set_xindex("connection_unit").sel(connection_unit="u1")
-flow.where(flow.coords["connection_unit"] == "u1", drop=True)
-flow.groupby("connection_unit").sum()
+m.solution["flow"].groupby("connection_unit").sum()
 ```
 
 The dimension is also a relation of its own name, keyed by itself with one

@@ -3,14 +3,10 @@
 order; if all are such, it returns a shallow copy without indexing.
 
 A CSR-backed expression gathering every row in place keeps its store.
-
-``sel`` also selects by the one-dimensional auxiliary coordinates of a
-dimension, as the positions where they hold the given labels.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -263,75 +259,3 @@ def test_sparse_gather_in_place_keeps_store() -> None:
     assert moved._store is not expr._store
     dense = LinearExpression(expr._to_dataset().isel(a=slice(1, None)), m)
     assert_linequal(moved, dense)
-
-
-@pytest.fixture
-def tagged(m: Model) -> dict[str, Any]:
-    coords = {
-        "c": range(3),
-        "c_u": ("c", ["u1", "u1", "u2"]),
-        "c_b": ("c", ["b1", "b2", "b2"]),
-        "t": [0, 1],
-    }
-    lower = xr.DataArray(np.zeros((3, 2)), coords, dims=["c", "t"])
-    y = m.add_variables(lower=lower, name="y")
-    return {
-        "variable": y,
-        "linear": 2 * y + 1,
-        "quadratic": y * y,
-        "constraint": m.add_constraints(2 * y >= 1, name="cy"),
-    }
-
-
-AUX_SELECTIONS = {
-    "full key": ({"c_u": "u1", "c_b": "b2"}, {"c": 1}),
-    "full key and dim": ({"c_b": "b2", "t": 1, "c_u": "u1"}, {"c": 1, "t": 1}),
-    "partial key": ({"c_u": "u1"}, {"c": [0, 1]}),
-    "list": ({"c_b": ["b2", "b1"]}, {"c": [0, 1, 2]}),
-    "full key with a list": ({"c_u": "u2", "c_b": ["b1", "b2"]}, {"c": [2]}),
-    "partial key and dim": ({"c_b": "b2", "t": [1]}, {"c": [1, 2], "t": [1]}),
-    "empty combination": ({"c_u": "u2", "c_b": ["b1"]}, {"c": []}),
-}
-
-
-@pytest.mark.parametrize("kind", list(ASSERT_EQUAL))
-@pytest.mark.parametrize("selection", AUX_SELECTIONS.values(), ids=list(AUX_SELECTIONS))
-def test_sel_by_aux_coords_picks_their_positions(
-    tagged: dict[str, Any], kind: str, selection: tuple[dict, dict]
-) -> None:
-    obj = tagged[kind]
-    indexers, positions = selection
-    result = obj.sel(**indexers)
-    ASSERT_EQUAL[kind](result, obj.isel(positions))
-    assert ("c" in result.dims) is not isinstance(positions["c"], int)
-
-
-def test_sel_by_full_aux_key_keeps_its_labels(tagged: dict[str, Any]) -> None:
-    result = tagged["variable"].sel(c_u="u1", c_b="b2")
-    assert (result.coords["c_u"].item(), result.coords["c_b"].item()) == ("u1", "b2")
-    assert result.labels.values.tolist() == tagged["variable"].labels[1].values.tolist()
-
-
-@pytest.mark.parametrize("kind", list(ASSERT_EQUAL))
-@pytest.mark.parametrize(
-    ("indexers", "error", "match"),
-    [
-        ({"c_u": "u2", "c_b": "b1"}, KeyError, "('u2', 'b1') matches no position"),
-        ({"c_u": ["u1", "u9"]}, KeyError, "['u9'] not found in coordinate 'c_u'"),
-        ({"c_u": "u1", "method": "nearest"}, ValueError, "`method` and `tolerance`"),
-    ],
-    ids=["missing combination", "missing label", "method"],
-)
-def test_sel_by_aux_coords_refuses(
-    tagged: dict[str, Any], kind: str, indexers: dict, error: type, match: str
-) -> None:
-    with pytest.raises(error, match=re.escape(match)):
-        tagged[kind].sel(**indexers)
-
-
-def test_sel_by_a_non_unique_full_aux_key_is_refused(m: Model) -> None:
-    lower = xr.DataArray([0, 0], {"c": range(2), "c_u": ("c", ["u1", "u1"])}, dims="c")
-    v = m.add_variables(lower=lower, name="v")
-    with pytest.raises(KeyError, match="is not unique"):
-        v.sel(c_u="u1")
-    assert v.sel(c_u=["u1"]).sizes["c"] == 2

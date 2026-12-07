@@ -26,12 +26,7 @@ from spec_helpers import eager, solved  # noqa: E402
 
 from linopy import Model, read_netcdf  # noqa: E402
 from linopy.spec import SpecDataError, evaluate  # noqa: E402
-from linopy.testing import (  # noqa: E402
-    assert_conequal,
-    assert_linequal,
-    assert_varequal,
-    synthetic_sources,
-)
+from linopy.testing import synthetic_sources  # noqa: E402
 
 DIMENSIONS: dict[str, Any] = {
     "unit": {},
@@ -263,31 +258,24 @@ def test_a_variable_over_a_multi_dimension_has_a_row_per_listed_combination() ->
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "name"),
+    [("variables", "flow"), ("constraints", "cap"), ("expressions", "share")],
+)
+def test_a_mask_over_member_labels_selects_tuples(kind: str, name: str) -> None:
+    m = Model.from_spec(MULTI, SOURCES)
+    obj = getattr(m, kind)[name]
+    pick = (obj.coords["connection_unit"] == "u1") & (
+        obj.coords["connection_bus"] == "b2"
+    )
+    assert _listed(obj.isel(connection=pick)) == [("b2", "u1")]
+
+
 def test_a_named_expression_over_a_multi_dimension_folds_from_the_stored_data() -> None:
     m = solved(MULTI, SOURCES)
     share = evaluate(MULTI, m, "share")["share"]
     assert _listed(share) == LISTED
     xr.testing.assert_allclose(share, m.expressions["share"].solution)
-
-
-@pytest.mark.parametrize(
-    ("pick", "assert_equal"),
-    [
-        pytest.param(lambda m: m.variables["flow"], assert_varequal, id="variable"),
-        pytest.param(lambda m: m.constraints["cap"], assert_conequal, id="constraint"),
-        pytest.param(
-            lambda m: m.expressions["share"], assert_linequal, id="expression"
-        ),
-    ],
-)
-def test_a_tuple_of_a_multi_dimension_is_selected_by_its_member_labels(
-    pick: Callable[[Model], Any], assert_equal: Callable[[Any, Any], None]
-) -> None:
-    obj = pick(Model.from_spec(MULTI, SOURCES))
-    picked = obj.sel(connection_unit="u1", connection_bus="b2")
-    assert "connection" not in picked.dims
-    assert_equal(picked, obj.isel(connection=1))
-    assert _listed(obj.sel(connection_bus="b2")) == LISTED[1:]
 
 
 @pytest.mark.parametrize(
