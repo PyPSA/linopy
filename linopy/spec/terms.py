@@ -27,14 +27,15 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
+import scipy.sparse
 import xarray as xr
 from mathspec import program as ms
 
-from linopy.csr import CSRStore, Grid, _grouped, coo_to_csr
+from linopy.csr import CSRStore, Grid, _grouped, _interleaved, coo_to_csr
 from linopy.expressions import LinearExpression
 from linopy.spec import attach
 from linopy.spec.context import Context, widened
@@ -51,6 +52,9 @@ from linopy.spec.evaluator import (
     through_spread,
 )
 from linopy.spec.where import looked_up
+
+if TYPE_CHECKING:
+    from linopy.model import Model
 
 DENSE_KEYS = 50_000_000
 _EAGER_ONLY: ContextVar[bool] = ContextVar("eager_only", default=False)
@@ -730,28 +734,27 @@ def materialised(table: Table, ctx: Context, dims: tuple[str, ...]) -> LinearExp
     const = const.reshape(-1)
     absent = np.isnan(const)
     masked = bool(absent.any())
-    data, rows, cols = [], [], []
+    size = (const.size, model._xCounter)
+    csrs = []
     for b in table.blocks:
         b = b.broadcast(sizes)
         coeff, row, var = b.coefficients(), b.key(sizes), b.var
         if masked:
             keep = ~absent[row]
             coeff, row, var = coeff[keep], row[keep], var[keep]
-        data.append(coeff)
-        rows.append(row)
-        cols.append(var)
-    csr = coo_to_csr(
-        _concatenated(data, float),
-        _concatenated(rows, np.int64),
-        _concatenated(cols, np.int64),
-        (const.size, model._xCounter),
-        model,
-    )
+        csrs.append(coo_to_csr(coeff, row, var, size, model))
+    csr = _combined(csrs, size, model)
     grid = Grid({d: pd.Index(ctx.coords[d]).rename(d) for d in order})
     return LinearExpression._from_store(CSRStore(csr, const, grid, model), model)
 
 
-def _concatenated(arrays: list[np.ndarray], dtype: type) -> np.ndarray:
-    if len(arrays) == 1:
-        return arrays[0]
-    return np.concatenate(arrays) if arrays else np.empty(0, dtype=dtype)
+def _combined(
+    csrs: list[scipy.sparse.csr_array], shape: tuple[int, int], model: Model
+) -> scipy.sparse.csr_array:
+    """The terms of each row across *csrs*, in order, as linopy adds expressions."""
+    if len(csrs) == 1:
+        return csrs[0]
+    if csrs:
+        return _interleaved(csrs, shape, model)
+    empty = np.empty(0, dtype=np.int64)
+    return coo_to_csr(np.empty(0), empty, empty, shape, model)
