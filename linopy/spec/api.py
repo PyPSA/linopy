@@ -33,6 +33,7 @@ from linopy.spec.attach import (
     member_coords,
     member_tables,
     reached_dimensions,
+    refuse_taken_aux_names,
 )
 from linopy.spec.builder import build
 from linopy.spec.context import Context, Memo, uses_of
@@ -169,10 +170,15 @@ def _renamer(program: ms.Program, rename: Rename | None) -> Callable[[str], str]
         A key of a mapping *rename* names no variable or constraint of *program*.
     ValueError
         Two variables, or two constraints, take one name.
+    SpecDataError
+        A model name, or a name the spec declares, is the name of the
+        coordinate of a member of a dimension.
     """
-    if rename is None:
-        return str
-    named = _mapped(program, rename) if isinstance(rename, Mapping) else rename
+    named: Callable[[str], str] = str
+    if isinstance(rename, Mapping):
+        named = _mapped(program, rename)
+    elif rename is not None:
+        named = rename
     for section, entries in (
         ("variables", program.variables),
         ("constraints", program.constraints),
@@ -181,6 +187,7 @@ def _renamer(program: ms.Program, rename: Rename | None) -> Callable[[str], str]
         twice = sorted(name for name, count in taken.items() if count > 1)
         if twice:
             raise ValueError(f"rename gives two {section} the name {twice[0]!r}")
+    refuse_taken_aux_names(program, named)
     return named
 
 

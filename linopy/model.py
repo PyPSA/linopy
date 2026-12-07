@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -157,24 +157,23 @@ def _variables_on(
     The dataset of a variable laid out in numpy, with its mask as an array,
     when ``coords`` labels every dim with an index and each bound,
     ``scaling`` and the mask is a number or a DataArray lying on them; else
-    None, for the aligning path. The auxiliary coordinates of an
-    ``xarray.Coordinates`` are set on the grid as they are.
+    None, for the aligning path. An ``xarray.Coordinates`` is the grid as it
+    is, its auxiliary coordinates and attrs kept.
     """
-    aux: dict[Hashable, xr.Variable] = {}
     if isinstance(coords, xr.Coordinates):
         if set(coords.xindexes) != set(coords.dims):
             return None
-        aux = {k: v for k, v in coords.variables.items() if k not in coords.dims}
-        coords = {d: coords.indexes[d] for d in coords.dims}
-    expected = _coords_to_dict(coords)
-    if not expected or not set(expected).isdisjoint(_VARIABLE_FIELDS):
+        grid = coords
+    else:
+        expected = _coords_to_dict(coords)
+        if any(
+            isinstance(v, DataArray) and v.coords.keys() - v.dims
+            for v in expected.values()
+        ):
+            return None
+        grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
+    if not grid.dims or not set(grid).isdisjoint(_VARIABLE_FIELDS):
         return None
-    if any(
-        isinstance(v, DataArray) and v.coords.keys() - v.dims for v in expected.values()
-    ):
-        return None
-    indexes = {str(d): _as_index(v) for d, v in expected.items()}
-    grid = xr.Coordinates(indexes).assign(aux)
     like, dims = on_coords({}, grid), tuple(grid.dims)
     shape = tuple(grid.sizes[d] for d in dims)
 

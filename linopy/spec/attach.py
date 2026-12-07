@@ -144,7 +144,6 @@ def attach(program: ms.Program, sources: Mapping[str, Any] | xr.Dataset) -> Atta
             "the spec reads names under given: that another model would provide, and "
             "linopy builds a spec on its own, with no host model to look them up in."
         )
-    _refuse_taken_aux_names(program)
     if isinstance(sources, xr.Dataset):
         sources = _from_dataset(program, sources)
     sources = _ArrowRead(sources)
@@ -347,24 +346,20 @@ def member_coords(
     }
 
 
-def _refuse_taken_aux_names(program: ms.Program) -> None:
-    """Refuse a spec declaring a name that the auxiliary coordinate of a member takes, or two members whose coordinates take one name."""
-    p = program
-    declared = {
-        *p.dimensions,
-        *p.parameters,
-        *p.relations,
-        *p.variables,
-        *p.constraints,
-        *p.expressions,
-    }
-    taken = [(d, m, aux_name(d, m)) for d, over in members(p).items() for m in over]
+def refuse_taken_aux_names(program: ms.Program, named: Callable[[str], str]) -> None:
+    """Refuse a spec taking the name of the auxiliary coordinate of a member for a declaration, a variable or constraint under the model name *named* gives it, or for the coordinate of another member."""
+    built = map(named, [*program.variables, *program.constraints])
+    sections = (program.dimensions, program.parameters, program.relations)
+    declared = {*built, *program.expressions, *(n for s in sections for n in s)}
+    taken = [
+        (d, m, aux_name(d, m)) for d, over in members(program).items() for m in over
+    ]
     names = Counter(name for *_, name in taken)
     for dim, member, name in taken:
         if name in declared or names[name] > 1:
             raise SpecDataError(
                 f"dimension '{dim}' lists the member '{member}', whose labels linopy "
-                f"carries along '{dim}' as the coordinate '{name}', and the spec names "
+                f"carries along '{dim}' as the coordinate '{name}', and the model names "
                 f"'{name}' otherwise as well. Rename the one or the other."
             )
 

@@ -394,24 +394,37 @@ def test_a_refusal_names_a_row_of_a_multi_dimension_by_its_member_labels() -> No
     assert "at connection=('b2', 'u2'), snapshot=1, where" in str(caught.value)
 
 
+TAKEN = {"connection_unit": {"dims": ["unit"]}}
+
+
 @pytest.mark.parametrize(
-    ("section", "entry"),
+    ("section", "entry", "rename"),
     [
-        pytest.param("dimensions", {"connection_unit": {}}, id="a-dimension"),
+        pytest.param("dimensions", {"connection_unit": {}}, None, id="a-dimension"),
         pytest.param(
-            "parameters", {"connection_bus": {"dims": ["unit"]}}, id="a-parameter"
+            "parameters", {"connection_bus": {"dims": ["unit"]}}, None, id="a-parameter"
+        ),
+        pytest.param("variables", TAKEN, None, id="a-variable"),
+        pytest.param(
+            "variables", {}, {"spill": "connection_unit"}, id="a-renamed-variable"
         ),
         pytest.param(
-            "variables", {"connection_unit": {"dims": ["unit"]}}, id="a-variable"
+            "constraints", {}, {"cap": "connection_bus"}, id="a-renamed-constraint"
         ),
     ],
 )
 def test_a_name_a_member_coordinate_takes_is_refused(
-    section: str, entry: dict[str, Any]
+    section: str, entry: dict[str, Any], rename: dict[str, str] | None
 ) -> None:
     spec = {**MULTI, section: {**MULTI[section], **entry}}
     with pytest.raises(SpecDataError, match="as the coordinate 'connection_"):
-        Model.from_spec(spec, SOURCES)
+        Model.from_spec(spec, SOURCES, rename=rename)
+
+
+def test_a_variable_renamed_off_a_member_coordinate_builds() -> None:
+    spec = {**MULTI, "variables": {**MULTI["variables"], **TAKEN}}
+    m = Model.from_spec(spec, SOURCES, rename={"connection_unit": "u"})
+    assert "u" in m.variables
 
 
 def test_a_fold_over_another_table_of_a_multi_dimension_is_refused() -> None:

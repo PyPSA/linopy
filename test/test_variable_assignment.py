@@ -12,7 +12,6 @@ import pytest
 import xarray as xr
 
 from linopy import Model
-from linopy.model import _variables_on
 
 # Test model functions
 
@@ -91,17 +90,16 @@ def test_variable_assignment_keeps_auxiliary_coords(as_coords: Any) -> None:
 
 
 @pytest.mark.parametrize("on_label", [False, True], ids=["bare", "with-label"])
-def test_variable_assignment_with_auxiliary_coords_skips_alignment(
-    on_label: bool,
-) -> None:
-    coords = xr.Coordinates({"i": range(3), "label": ("i", ["a", "b", "c"])})
-    upper = xr.DataArray([1.0, 2.0, 3.0], coords={"i": range(3)})
+def test_variable_assignment_keeps_auxiliary_coords_and_attrs(on_label: bool) -> None:
+    coords = xr.Coordinates(
+        {"i": ("i", [0, 1, 2], {"units": "h"}), "label": ("i", ["a", "b", "c"])}
+    )
+    upper = xr.DataArray([1.0, 2.0, 3.0], coords={"i": [0, 1, 2]})
     upper = upper.assign_coords(label=coords["label"]) if on_label else upper
-    laid = _variables_on(coords, 0, upper, xr.DataArray(1.0), None)
-    assert laid is not None, "auxiliary coords keep the numpy fast path"
-    data, _ = laid
-    assert data.coords["label"].equals(coords["label"])
-    assert data.upper.values.tolist() == [1.0, 2.0, 3.0]
+    x = Model().add_variables(0, upper, coords=coords, name="x")
+    assert x.coords["label"].equals(coords["label"])
+    assert x.coords["i"].attrs == {"units": "h"}
+    assert x.upper.values.tolist() == [1.0, 2.0, 3.0]
 
 
 def test_variable_assignment_with_dataframes() -> None:
