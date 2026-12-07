@@ -26,7 +26,6 @@ from numpy import inf
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
 from xarray import DataArray, Dataset
-from xarray.core.types import T_Chunks
 
 from linopy import solvers
 from linopy.alignment import (
@@ -111,6 +110,7 @@ from linopy.sos_reformulation import (
 )
 from linopy.store import DenseStore, Store, laid_on, on_cells, on_coords
 from linopy.types import (
+    Chunks,
     ConstantLike,
     ConstraintLike,
     ExpressionLike,
@@ -220,7 +220,7 @@ class Model:
     _connameCounter: int
     _pwlCounter: int
     _blocks: DataArray | None
-    _chunk: T_Chunks
+    _chunk: Chunks | None
     _force_dim_names: bool
     _sparse: bool
     _set_names_in_solver_io: bool
@@ -281,7 +281,7 @@ class Model:
     def __init__(
         self,
         solver_dir: str | None = None,
-        chunk: T_Chunks = None,
+        chunk: Chunks | None = None,
         force_dim_names: bool = False,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
@@ -638,14 +638,14 @@ class Model:
             self._termination_condition = TerminationCondition[value].value
 
     @property
-    def chunk(self) -> T_Chunks:
+    def chunk(self) -> Chunks | None:
         """
         Chunk sizes of the model.
         """
         return self._chunk
 
     @chunk.setter
-    def chunk(self, value: T_Chunks) -> None:
+    def chunk(self, value: Chunks | None) -> None:
         """
         Set the chunk sizes of the model.
         """
