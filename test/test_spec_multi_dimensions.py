@@ -271,6 +271,39 @@ def test_a_mask_over_member_labels_selects_tuples(kind: str, name: str) -> None:
     assert _listed(obj.isel(connection=pick)) == [("b2", "u1")]
 
 
+def _on_backend(sparse: bool, path: Path) -> dict[str, Any]:
+    grid = xr.Coordinates(Model.from_spec(MULTI, SOURCES).variables["flow"].coords)
+    m = Model(sparse=sparse)
+    flow = m.add_variables(lower=0, coords=grid, name="flow")
+    cap = m.add_constraints(flow <= 4, name="cap")
+    m.add_constraints(flow.groupby("connection_bus").sum() >= 1, name="demand")
+    cost = flow.coords["connection"] + 1
+    m.add_objective((cost * flow).sum())
+    pick = (flow.coords["connection_unit"] == "u1") & (
+        flow.coords["connection_bus"] == "b2"
+    )
+    m.solve(solver_name="highs", output_flag=False)
+    m.to_netcdf(path)
+    read = read_netcdf(path)
+    return {
+        "picked": [_listed(o.isel(connection=pick)) for o in (flow, cap, 2 * flow)],
+        "demand": dict(m.constraints["demand"].sizes),
+        "solution": m.solution["flow"].values.tolist(),
+        "objective": m.objective.value,
+        "read": [_listed(read.variables["flow"]), _listed(read.constraints["cap"])],
+    }
+
+
+def test_the_layout_of_a_multi_dimension_works_alike_dense_and_sparse(
+    tmp_path: Path,
+) -> None:
+    dense, sparse = (_on_backend(s, tmp_path / f"{s}.nc") for s in (False, True))
+    assert dense == sparse
+    assert dense["picked"] == [[("b2", "u1")]] * 3
+    assert dense["solution"] == [[1.0] * 3, [1.0] * 3, [0.0] * 3]
+    assert dense["read"] == [LISTED, LISTED]
+
+
 def test_a_named_expression_over_a_multi_dimension_folds_from_the_stored_data() -> None:
     m = solved(MULTI, SOURCES)
     share = evaluate(MULTI, m, "share")["share"]
