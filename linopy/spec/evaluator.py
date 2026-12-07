@@ -15,7 +15,7 @@ from mathspec import program as ms
 from linopy.constants import FACTOR_DIM
 from linopy.expressions import LinearExpression, QuadraticExpression
 from linopy.spec import operators
-from linopy.spec.attach import member_coords
+from linopy.spec.attach import member_coords, reading
 from linopy.spec.context import (
     Array,
     Context,
@@ -471,10 +471,11 @@ def _amount(amount: int | str, ctx: Context) -> operators.Amount:
     """An amount, a ``refused`` hole moving nothing: no live row reads it, as :func:`refuse_holes` checks."""
     if not isinstance(amount, str):
         return amount
-    values = ctx.parameter(amount).values
-    if ctx.program.parameters[amount].missing == "refused":
-        return values.fillna(0)
-    return values
+    values, present = ctx.parameter(amount)
+    declared = ctx.program.parameters[amount]
+    if "refused" not in declared.readings:
+        return values
+    return values.where(present | ~reading(declared, ctx.relations).refused, 0)
 
 
 def _moved(
@@ -508,7 +509,7 @@ def refuse_holes(
     rows: xr.DataArray | None = None,
 ) -> None:
     """
-    Refuse a missing row of a ``missing: refused`` parameter that a row of *nodes* reads.
+    Refuse a missing row that ``missing:`` reads as ``refused`` and a row of *nodes* reads.
 
     *nodes* are read together, as the sides of a comparison: a row exists
     where *rows* keeps it, every row when not given, and none of *nodes* is
@@ -522,16 +523,19 @@ def refuse_holes(
     live = xr.DataArray(True) if rows is None else rows
     for name in sorted(_read_parameters(nodes)):
         present = ctx.parameter(name).present
-        if ctx.program.parameters[name].missing != "refused" or bool(present.all()):
+        declared = ctx.program.parameters[name]
+        if "refused" not in declared.readings or bool(present.all()):
             continue
-        holes = ~present & admitted(name, ctx)
+        holes = (
+            ~present & admitted(name, ctx) & reading(declared, ctx.relations).refused
+        )
         found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
         if bool(found.any()):
             raise SpecDataError(
                 f"{subject} reads parameter '{name}' at "
                 f"{first_coordinates(found, 3, ctx.tuples)}, "
-                f"where it has no row. A missing: refused parameter needs a row wherever "
-                f"a declaration reads it.\n"
+                f"where it has no row and missing: reads it as refused. A refused row "
+                f"needs data wherever a declaration reads it.\n"
                 f"  Supply the row, mask the coordinate out with a where:, or say what a "
                 f"missing row means with missing:."
             )
@@ -644,10 +648,11 @@ def _parameter_marks(
     declared = ctx.program.parameters[node.name]
     if node.name == name:
         return holes.astype(float).where(admitted(name, ctx))
-    if declared.missing != "absent" and declared.where is None:
+    if "absent" not in declared.readings and declared.where is None:
         return _zeros(node, ctx)
     present = ctx.parameter(node.name).present
-    exists = present if declared.missing == "absent" else admitted(node.name, ctx)
+    absent = reading(declared, ctx.relations).absent
+    exists = admitted(node.name, ctx) & (present | ~absent)
     return xr.zeros_like(present, dtype=float).where(exists)
 
 
