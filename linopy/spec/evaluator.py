@@ -15,6 +15,7 @@ from mathspec import program as ms
 from linopy.constants import FACTOR_DIM
 from linopy.expressions import LinearExpression, QuadraticExpression
 from linopy.spec import operators
+from linopy.spec.attach import member_coords
 from linopy.spec.context import (
     Array,
     Context,
@@ -41,15 +42,16 @@ _Framed = TypeVar(
 
 
 def fold(name: str, ctx: Context) -> xr.DataArray:
-    """The named expression *name* as data, folded over the solution and the parameters *ctx* holds, framed as declared."""
+    """The named expression *name* as data, folded over the solution and the parameters *ctx* holds, framed as declared, with the member coordinates of each dimension with members."""
     declared = ctx.program.expressions[name]
     refuse_holes(f"expression '{name}'", [declared.expression], ctx)
     value = evaluate(declared.expression, ctx)
-    if isinstance(value, xr.DataArray):
-        return (
-            without_strays(value).rename(name).transpose(*ctx.frame(declared.dims), ...)
-        )
-    return xr.DataArray(float(cast(float, value)), name=name)
+    if not isinstance(value, xr.DataArray):
+        return xr.DataArray(float(cast(float, value)), name=name)
+    framed = (
+        without_strays(value).rename(name).transpose(*ctx.frame(declared.dims), ...)
+    )
+    return framed.assign_coords(member_coords(ctx.tuples, framed.dims))
 
 
 def without_strays(value: _Framed) -> _Framed:
@@ -214,6 +216,7 @@ def _variable(name: str, ctx: Context) -> Value:
             f"variable '{name}' has no solution yet: solve the model before reading a named expression"
         )
     solution = variable.solution
+    _refuse_other_tuples(solution, f"variable '{name}'", ctx)
     return solution if missing == "absent" else solution.fillna(missing)
 
 
@@ -233,6 +236,8 @@ def _dual(constraint: str, ctx: Context) -> xr.DataArray:
     reported: xr.DataArray | None = None
     if renamed in built:
         reported = built[renamed]._dual
+        if reported is not None:
+            _refuse_other_tuples(reported, f"constraint '{constraint}'", ctx)
     elif any(c._dual is not None for c in built.values()):
         dims = ctx.frame(ctx.program.constraints[constraint].dims)
         shape = [len(ctx.coords[d]) for d in dims]
@@ -244,6 +249,22 @@ def _dual(constraint: str, ctx: Context) -> xr.DataArray:
             f"and a problem that report duals, before reading one"
         )
     return -reported if flipped(ctx.program.constraints[constraint]) else reported
+
+
+def _refuse_other_tuples(arr: xr.DataArray, what: str, ctx: Context) -> None:
+    """
+    Refuse *arr*, read off the model for *what*, where it lies on other tuples
+    of a dimension with members than the data: a position stands for a tuple
+    only in the table it was taken from.
+    """
+    for name, (dim, labels) in member_coords(ctx.tuples, arr.dims).items():
+        held = arr.coords.get(name)
+        if held is None or not np.array_equal(held.values, labels):
+            raise SpecDataError(
+                f"{what} lies on other '{dim}' tuples than the data: the model was "
+                f"built from another '{dim}' table, or from one in another row order. "
+                f"Pass the data the model was built from."
+            )
 
 
 def flipped(constraint: ms.Constraint) -> bool:
@@ -377,7 +398,7 @@ def refuse_made(
     named = ", ".join(f"'{p}'" for p in sorted(ms.parameters_of(*nodes)))
     raise SpecDataError(
         f"{ctx.subject}: the {kind} of {named} is not finite at "
-        f"{first_coordinates(bad, 3)}, though its operands are present. A NaN made there "
+        f"{first_coordinates(bad, 3, ctx.tuples)}, though its operands are present. A NaN made there "
         f"would read as an absence and silently drop the row; an infinity would "
         f"stand in the problem.\n"
         f"  Mask the coordinates out with a where, or supply data the arithmetic "
@@ -507,7 +528,8 @@ def refuse_holes(
         found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
         if bool(found.any()):
             raise SpecDataError(
-                f"{subject} reads parameter '{name}' at {first_coordinates(found, 3)}, "
+                f"{subject} reads parameter '{name}' at "
+                f"{first_coordinates(found, 3, ctx.tuples)}, "
                 f"where it has no row. A missing: refused parameter needs a row wherever "
                 f"a declaration reads it.\n"
                 f"  Supply the row, mask the coordinate out with a where:, or say what a "

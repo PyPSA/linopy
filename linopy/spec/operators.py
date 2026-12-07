@@ -257,7 +257,13 @@ def at(
         expression = expression.drop_vars(
             [d for d in positions if d in expression.coords]
         )
-    picked = expression.isel(_keyed(positions, present))
+    along = set(positions)
+    aux = [
+        n
+        for n, c in expression.coords.items()
+        if n not in along and set(c.dims) & along
+    ]
+    picked = expression.drop_vars(aux).isel(_keyed(positions, present))
     joined = [d for d in positions if d not in picked.dims and d in picked.coords]
     picked = picked.drop_vars(joined).assign_coords(present.coords)
     if bool(present.all()):

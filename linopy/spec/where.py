@@ -12,7 +12,7 @@ from mathspec import program as ms
 
 from linopy.spec import operators
 from linopy.spec.context import Array, Context, widened
-from linopy.spec.errors import SpecDataError
+from linopy.spec.errors import SpecDataError, spelled
 
 _COMPARISONS: dict[str, Callable[..., xr.DataArray]] = {
     "==": operator.eq,
@@ -242,10 +242,12 @@ def _group_offsets(
     node: ms.DimensionPosition, within: ms.Partition, labels: np.ndarray, ctx: Context
 ) -> xr.DataArray:
     """Each coordinate's distance from the boundary of its own group; NaN where it is in no group."""
-    partition = operators.grouped(node.name, labels, groups_of(within, ctx))
+    groups = groups_of(within, ctx)
+    partition = operators.grouped(node.name, labels, groups)
     needed = node.position + 1 if node.position >= 0 else -node.position
+    counted = zip(partition.names, partition.counts)
     short = sorted(
-        str(g) for g, n in zip(partition.names, partition.counts) if n < needed
+        str(spelled(str(groups.name), g, ctx.tuples)) for g, n in counted if n < needed
     )
     if short:
         raise SpecDataError(

@@ -1,7 +1,8 @@
 """
-A multi-dimension, a dimension that lists members: its table attaches as tuple
-labels, and a model over it builds the same problem as the flat twin over its
-members confined to the listed tuples. ``at`` by every member spreads an
+A multi-dimension, a dimension that lists members: its table attaches as the
+positions of its tuples, each member's labels a coordinate beside them, and a
+model over it builds the same problem as the flat twin over its members
+confined to the listed tuples. ``at`` by every member spreads an
 operand onto the members, and two spreads state a join.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 import warnings
 from collections import Counter
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -22,7 +24,7 @@ pytest.importorskip("highspy")
 
 from spec_helpers import eager, solved  # noqa: E402
 
-from linopy import Model  # noqa: E402
+from linopy import Model, read_netcdf  # noqa: E402
 from linopy.spec import SpecDataError, evaluate  # noqa: E402
 from linopy.testing import synthetic_sources  # noqa: E402
 
@@ -164,9 +166,7 @@ FLAT: dict[str, Any] = {
 UNIT = pd.Index(["u1", "u2"], name="unit")
 BUS = pd.Index(["b1", "b2", "b3"], name="bus")
 CONNECTION = pd.DataFrame({"unit": ["u1", "u1", "u2"], "bus": ["b1", "b2", "b2"]})
-LISTED = pd.Index(
-    [("b1", "u1"), ("b2", "u1"), ("b2", "u2")], dtype=object, tupleize_cols=False
-)
+LISTED = [("b1", "u1"), ("b2", "u1"), ("b2", "u2")]
 SOURCES: dict[str, Any] = {
     "unit": UNIT,
     "bus": BUS,
@@ -189,6 +189,20 @@ SOURCES: dict[str, Any] = {
     ),
     "output": pd.DataFrame({"unit": ["u2"], "bus": ["b2"], "output": [True]}),
 }
+
+
+def _listed(obj: Any) -> list[tuple[Any, ...]]:
+    """The tuple each position of ``connection`` stands for, read off its member coordinates."""
+    members = (obj.coords[f"connection_{m}"].values.tolist() for m in ("bus", "unit"))
+    return list(zip(*members))
+
+
+def _over_connection(
+    values: list[Any], rows: pd.DataFrame = CONNECTION
+) -> xr.DataArray:
+    """*values* over ``connection``, at the tuples *rows* lists, carried as member coordinates."""
+    members = {f"connection_{m}": ("connection", rows[m]) for m in ("bus", "unit")}
+    return xr.DataArray(values, coords=members, dims=["connection"])
 
 
 def _plain(
@@ -236,7 +250,8 @@ def test_a_multi_dimension_solves_to_the_objective_of_its_flat_twin() -> None:
 
 def test_a_variable_over_a_multi_dimension_has_a_row_per_listed_combination() -> None:
     m = Model.from_spec(MULTI, SOURCES)
-    assert m.variables["flow"].indexes["connection"].equals(LISTED)
+    assert m.variables["flow"].indexes["connection"].equals(pd.RangeIndex(3))
+    assert _listed(m.variables["flow"]) == LISTED
     spill = m.variables["spill"].mask.sel(snapshot=0).to_pandas()
     assert spill.stack()[lambda s: s].index.tolist() == [("b1", "u1"), ("b2", "u1")], (
         "NOT output holds off connection"
@@ -246,7 +261,7 @@ def test_a_variable_over_a_multi_dimension_has_a_row_per_listed_combination() ->
 def test_a_named_expression_over_a_multi_dimension_folds_from_the_stored_data() -> None:
     m = solved(MULTI, SOURCES)
     share = evaluate(MULTI, m, "share")["share"]
-    assert share.indexes["connection"].equals(LISTED)
+    assert _listed(share) == LISTED
     xr.testing.assert_allclose(share, m.expressions["share"].solution)
 
 
@@ -261,18 +276,33 @@ def test_a_named_expression_over_a_multi_dimension_folds_from_the_stored_data() 
 )
 def test_a_multi_dimension_attaches_from_its_table(source: Any) -> None:
     m = Model.from_spec(MULTI, {**SOURCES, "connection": source})
-    assert m.variables["flow"].indexes["connection"].equals(LISTED)
+    assert _listed(m.variables["flow"]) == LISTED
 
 
-def test_a_grid_over_a_multi_dimension_may_be_stacked() -> None:
-    grid = xr.DataArray(
-        [[0.5, 0.5, 1.0], [1.0, 1.0, 1.0]], coords={"unit": UNIT, "bus": BUS}
-    )
-    stacked = grid.stack(connection=["unit", "bus"]).sel(
-        connection=list(CONNECTION.itertuples(index=False))
-    )
-    m = Model.from_spec(MULTI, {**SOURCES, "output": stacked > 0.9}, store=True)
-    assert m.parameters["output"].to_series().tolist() == [False, False, True]
+GRID = xr.DataArray(
+    [[0.5, 0.5, 1.0], [1.0, 1.0, 1.0]], coords={"unit": UNIT, "bus": BUS}
+)
+STACKED = GRID.stack(connection=["unit", "bus"]).sel(
+    connection=list(CONNECTION.itertuples(index=False))
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(STACKED > 0.9, id="stacked"),
+        pytest.param(
+            _over_connection([True, False, False], CONNECTION.iloc[::-1]),
+            id="member-coordinates-in-another-order",
+        ),
+    ],
+)
+def test_a_grid_over_a_multi_dimension_is_read_by_its_member_labels(
+    output: xr.DataArray,
+) -> None:
+    m = Model.from_spec(MULTI, {**SOURCES, "output": output}, store=True)
+    assert m.parameters["output"].values.tolist() == [False, False, True]
+    assert _listed(m.parameters["output"]) == LISTED
 
 
 @pytest.mark.parametrize(
@@ -326,6 +356,26 @@ def test_a_grid_over_a_multi_dimension_may_be_stacked() -> None:
             "connection=('b2', 'u2') (2 rows)",
             id="a-parameter-row-twice-shows-the-whole-label",
         ),
+        pytest.param(
+            {"output": _over_connection([True] * 3, CONNECTION.iloc[[0, 0, 2]])},
+            "connection=('b1', 'u1') (2 rows)",
+            id="a-grid-tuple-twice-shows-the-whole-label",
+        ),
+        pytest.param(
+            {"output": _over_connection([True] * 3, CONNECTION.replace("b1", "b3"))},
+            "that 'connection' does not list: bus='b3', unit='u1'",
+            id="a-grid-tuple-off-the-listed-ones",
+        ),
+        pytest.param(
+            {"output": xr.DataArray([True] * 3, coords={"connection": range(3)})},
+            "without the labels of its members ['bus', 'unit']",
+            id="a-grid-on-positions-alone",
+        ),
+        pytest.param(
+            {"output": _over_connection([True] * 3).drop_vars("connection_bus")},
+            "without the labels of its members ['bus', 'unit']",
+            id="a-grid-lacking-a-member",
+        ),
     ],
 )
 def test_data_a_multi_dimension_cannot_take_is_refused(
@@ -334,6 +384,41 @@ def test_data_a_multi_dimension_cannot_take_is_refused(
     with pytest.raises(SpecDataError) as caught:
         Model.from_spec(MULTI, {**SOURCES, **patch})
     assert fragment in str(caught.value)
+
+
+def test_a_refusal_names_a_row_of_a_multi_dimension_by_its_member_labels() -> None:
+    refused = {"dims": ["connection", "snapshot"]}
+    spec = {**MULTI, "parameters": {**MULTI["parameters"], "efficiency": refused}}
+    with pytest.raises(SpecDataError) as caught:
+        Model.from_spec(spec, SOURCES)
+    assert "at connection=('b2', 'u2'), snapshot=1, where" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("section", "entry"),
+    [
+        pytest.param("dimensions", {"connection_unit": {}}, id="a-dimension"),
+        pytest.param(
+            "parameters", {"connection_bus": {"dims": ["unit"]}}, id="a-parameter"
+        ),
+        pytest.param(
+            "variables", {"connection_unit": {"dims": ["unit"]}}, id="a-variable"
+        ),
+    ],
+)
+def test_a_name_a_member_coordinate_takes_is_refused(
+    section: str, entry: dict[str, Any]
+) -> None:
+    spec = {**MULTI, section: {**MULTI[section], **entry}}
+    with pytest.raises(SpecDataError, match="as the coordinate 'connection_"):
+        Model.from_spec(spec, SOURCES)
+
+
+def test_a_fold_over_another_table_of_a_multi_dimension_is_refused() -> None:
+    m = solved(MULTI, SOURCES)
+    reordered = {**SOURCES, "connection": CONNECTION.iloc[::-1]}
+    with pytest.raises(SpecDataError, match="lies on other 'connection' tuples"):
+        evaluate(MULTI, m, "share", sources=reordered)
 
 
 def test_synthetic_sources_list_a_strict_subset_of_the_combinations() -> None:
@@ -515,6 +600,68 @@ def test_a_relation_keyed_by_a_multi_dimension_rebuilds_from_its_stored_data() -
     assert set(m.parameters.data_vars) >= {"connection_bus", "share"}
     rebuilt = Model.from_spec(JOINED, m.parameters)
     assert _problem(rebuilt) == _problem(m)
+
+
+PICKED = """
+dimensions:
+  unit: {}
+  bus: {}
+  zone: {}
+  connection: {over: [unit, bus]}
+relations:
+  picked: {key: zone, values: connection}
+variables:
+  flow: {dims: [connection], bounds: {lower: 0}}
+constraints:
+  cap:
+    dims: [zone]
+    expression: at(flow, by=picked[connection]) <= 1
+objective:
+  expression: sum(flow)
+"""
+PICKED_SOURCES: dict[str, Any] = {
+    "unit": UNIT,
+    "bus": BUS,
+    "zone": ["z1", "z2"],
+    "connection": CONNECTION,
+    "picked": pd.DataFrame(
+        {"zone": ["z1", "z2"], "unit": ["u2", "u1"], "bus": ["b2", "b1"]}
+    ),
+}
+
+
+def test_a_relation_into_a_multi_dimension_picks_its_tuples_and_rebuilds() -> None:
+    m = Model.from_spec(PICKED, PICKED_SOURCES, store=True)
+    rows = {at: terms for at, _, _, terms in _problem(m)}
+    flow = ("flow", (("bus", "b2"), ("unit", "u2")))
+    assert rows[("cap", (("zone", "z1"),))] == {(flow, 1.0)}
+    assert _problem(Model.from_spec(PICKED, m.parameters)) == _problem(m)
+
+
+@pytest.mark.parametrize(
+    ("spec", "sources"),
+    [
+        pytest.param(MULTI, SOURCES, id="multi"),
+        pytest.param(JOINED, JOINED_SOURCES, id="joined"),
+        pytest.param(PICKED, PICKED_SOURCES, id="picked"),
+    ],
+)
+def test_a_model_over_a_multi_dimension_round_trips_through_netcdf(
+    spec: Any, sources: dict[str, Any], tmp_path: Path
+) -> None:
+    m = Model.from_spec(spec, sources, store=True)
+    m.to_netcdf(tmp_path / "model.nc")
+    restored = read_netcdf(tmp_path / "model.nc")
+    assert _problem(restored) == _problem(m)
+    assert _problem(Model.from_spec(spec, restored.parameters)) == _problem(m)
+
+
+def test_stored_data_without_the_member_coordinates_is_refused() -> None:
+    stored = Model.from_spec(MULTI, SOURCES, store=True).parameters
+    with pytest.raises(
+        SpecDataError, match=r"without the coordinate\(s\) \['connection_unit'\]"
+    ):
+        Model.from_spec(MULTI, stored.drop_vars("connection_unit"))
 
 
 def test_synthetic_sources_give_an_alias_no_source_and_a_keyed_relation_member_columns() -> (

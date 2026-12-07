@@ -212,7 +212,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
-    from linopy.spec.attach import member_columns
+    from linopy.spec.attach import aux_name, member_columns
 
     program = normalize_spec(spec)
 
@@ -229,9 +229,14 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
     for dim, decl in declared.items():
         if decl.over:
             sources[dim] = _tuples(decl, labels)
-            rows = list(sources[dim].itertuples(index=False, name=None))
-            labels[dim] = pd.Index(rows, dtype=object, tupleize_cols=False, name=dim)
+            labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
     over = {dim: decl.over for dim, decl in declared.items() if decl.over}
+    tables = {dim: sources[dim] for dim in over}
+    members = {
+        aux_name(dim, m): (dim, sources[dim][m].to_numpy())
+        for dim in over
+        for m in over[dim]
+    }
     for name, relation in program.relations.items():
         if name in declared:
             continue
@@ -244,9 +249,9 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             into = labels[relation.dim(role)].to_numpy()
             turn = sum((1 + j * k) * np.asarray(c) for k, c in enumerate(grid.codes))
             rows[role] = into[turn % len(into)]
-        sources[name] = member_columns(rows, over)
+        sources[name] = member_columns(rows, tables)
     for name, parameter in program.parameters.items():
-        sources[name] = _parameter(name, parameter, labels)
+        sources[name] = _parameter(name, parameter, labels, members)
     return sources
 
 
@@ -272,7 +277,12 @@ def _labels(name: str, dtype: str | None, n: int) -> pd.Index:
     return pd.Index([f"{name}{i}" for i in range(n)], name=name)
 
 
-def _parameter(name: str, declared: ms.Parameter, labels: dict[str, pd.Index]) -> Any:
+def _parameter(
+    name: str,
+    declared: ms.Parameter,
+    labels: dict[str, pd.Index],
+    members: dict[str, tuple[str, np.ndarray]],
+) -> Any:
     dims = declared.dims
     shape = [len(labels[d]) for d in dims]
     if declared.dtype == "bool":
@@ -287,4 +297,6 @@ def _parameter(name: str, declared: ms.Parameter, labels: dict[str, pd.Index]) -
         values = np.array(1.0)
     if not dims:
         return values.item()
-    return xr.DataArray(values, coords={d: labels[d] for d in dims}, dims=list(dims))
+    coords = {d: labels[d] for d in dims}
+    aux = {k: coord for k, coord in members.items() if coord[0] in dims}
+    return xr.DataArray(values, coords=coords | aux, dims=list(dims))
