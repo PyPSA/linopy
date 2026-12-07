@@ -21,7 +21,7 @@ from mathspec import program as ms
 
 from linopy.expressions import LinearExpression, QuadraticExpression
 from linopy.model import Model
-from linopy.spec.attach import Parameter, Table
+from linopy.spec.attach import Parameter, Table, member_tables
 from linopy.variables import Variable
 
 Term = Variable | LinearExpression | QuadraticExpression
@@ -152,6 +152,11 @@ class Context:
     memo: Memo = field(default_factory=Memo, compare=False, repr=False)
     rename: Callable[[str], str] = field(default=str, compare=False, repr=False)
     dim_order: tuple[str, ...] = ()
+
+    @property
+    def tuples(self) -> dict[str, Table]:
+        """The relation each dimension with members implies, by its name."""
+        return member_tables(self.program, self.relations)
 
     def frame(self, dims: tuple[str, ...]) -> tuple[str, ...]:
         """*dims* of an entry, those ``dim_order`` names first, in its order, the rest after in name order, as mathspec states them."""

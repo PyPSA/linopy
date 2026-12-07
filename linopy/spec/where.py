@@ -12,7 +12,7 @@ from mathspec import program as ms
 
 from linopy.spec import operators
 from linopy.spec.context import Array, Context, widened
-from linopy.spec.errors import SpecDataError
+from linopy.spec.errors import SpecDataError, spelled
 
 _COMPARISONS: dict[str, Callable[..., xr.DataArray]] = {
     "==": operator.eq,
@@ -149,12 +149,18 @@ def looked_up(arr: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
 
     *arr* is read along each dimension *columns* joins on: at the label a
     value column holds, and along a key column it carries at the key's own label.
+    A call that spreads reads *arr* at the one row holding each combination
+    of member labels, and is absent where no row holds it.
     """
     table = ctx.relations[columns.name]
+    onto = columns.grouped_dims if columns.spreads else table.key_dims
     if not len(table):
         along = tuple(columns.dim(role) for role in columns.joined)
-        onto = {d: ctx.coords[d] for d in table.key_dims}
-        return operators.nothing_read(arr, along, onto)
+        return operators.nothing_read(arr, along, {d: ctx.coords[d] for d in onto})
+    if columns.spreads:
+        rows = table.rows(columns.grouped)
+        read = xr.DataArray(np.maximum(rows.values, 0), dims=rows.dims)
+        return operators.at(arr, {columns.joined_dims[0]: read}, rows >= 0)
     present = table.defined
     positions = {}
     for role in columns.joined:
@@ -236,10 +242,12 @@ def _group_offsets(
     node: ms.DimensionPosition, within: ms.Partition, labels: np.ndarray, ctx: Context
 ) -> xr.DataArray:
     """Each coordinate's distance from the boundary of its own group; NaN where it is in no group."""
-    partition = operators.grouped(node.name, labels, groups_of(within, ctx))
+    groups = groups_of(within, ctx)
+    partition = operators.grouped(node.name, labels, groups)
     needed = node.position + 1 if node.position >= 0 else -node.position
+    counted = zip(partition.names, partition.counts)
     short = sorted(
-        str(g) for g, n in zip(partition.names, partition.counts) if n < needed
+        str(spelled(str(groups.name), g, ctx.tuples)) for g, n in counted if n < needed
     )
     if short:
         raise SpecDataError(

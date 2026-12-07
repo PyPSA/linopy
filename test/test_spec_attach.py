@@ -173,6 +173,9 @@ DIMENSION_SHAPES = {
     "ndarray": F.to_numpy(),
     "series": pd.Series(F),
     "polars-series": pl.Series("f", list(F)),
+    "pandas-table": pd.DataFrame({"f": F}),
+    "polars-table": pl.DataFrame({"f": list(F)}),
+    "arrow-table": ArrowStream(pl.DataFrame({"f": list(F)})),
 }
 
 
@@ -184,6 +187,20 @@ def test_dimension_shapes_keep_source_order(
     assert coords["f"].tolist() == ["b", "a", "c"]
     assert coords["f"].name == "f"
     assert list(coords) == ["f", "g", "t"]
+
+
+@pytest.mark.parametrize(
+    "labels", [[], pl.DataFrame({"c": pl.Series([], dtype=pl.String)})]
+)
+def test_an_empty_dimension_reads_an_empty_arrow_relation(labels: Any) -> None:
+    spec = {
+        "dimensions": {"e": {}, "c": {}},
+        "relations": {"c_e": {"key": "c", "values": "e", "missing": "absent"}},
+    }
+    empty = pl.Series([], dtype=pl.String)
+    rows = ArrowStream(pl.DataFrame({"c": empty, "e": empty}))
+    attached = attach(lower(spec), {"e": ["a"], "c": labels, "c_e": rows})
+    assert attached.coords["c"].empty
 
 
 def test_a_table_column_gives_a_dimension_through_unique(
@@ -723,6 +740,11 @@ REFUSALS = [
     ),
     pytest.param(
         {"grp": None}, r"no data provided for relation 'grp'", id="missing-relation"
+    ),
+    pytest.param(
+        {"f": pd.DataFrame({"f": F, "g": F})},
+        r"dimension 'f' arrived as a DataFrame with the columns \['f', 'g'\]",
+        id="dimension-two-columns",
     ),
     pytest.param(
         {"f": ArrowStream(pl.Series("f", list(F)))},

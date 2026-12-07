@@ -98,8 +98,8 @@ benchmarks = [
 ]
 solvers = [
     "gurobipy",
-    "highspy>=1.5.0,!=1.14.0,!=1.16.0; python_version < '3.12'",
-    "highspy>=1.7.1,!=1.14.0,!=1.16.0; python_version >= '3.12'",
+    "highspy>=1.5.0,!=1.14.0,!=1.16.0,!=1.16.1; python_version < '3.12'",
+    "highspy>=1.7.1,!=1.14.0,!=1.16.0,!=1.16.1; python_version >= '3.12'",
     "cplex; platform_system != 'Darwin'",
     "mosek",
     "mindoptpy",
@@ -109,7 +109,7 @@ solvers = [
     "knitro>=15.1.0",
 ]
 spec = [
-    "mathspec @ git+https://github.com/energy-models/mathspec.git@1ea31a70c18634892dede4258aa4c2ca2a07f264 ; python_version >= '3.12'",
+    "mathspec @ git+https://github.com/energy-models/mathspec.git@d3a141c5bad84d0d257c36f8b7bdea0d0d9926b4 ; python_version >= '3.12'",
     "pyarrow",
 ]
 # GPU-only solvers kept separate to avoid env clutter.

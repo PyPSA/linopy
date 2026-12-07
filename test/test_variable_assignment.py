@@ -89,6 +89,19 @@ def test_variable_assignment_keeps_auxiliary_coords(as_coords: Any) -> None:
     assert x.coords["label"].equals(coords["label"])
 
 
+@pytest.mark.parametrize("on_label", [False, True], ids=["bare", "with-label"])
+def test_variable_assignment_keeps_auxiliary_coords_and_attrs(on_label: bool) -> None:
+    coords = xr.Coordinates(
+        {"i": ("i", [0, 1, 2], {"units": "h"}), "label": ("i", ["a", "b", "c"])}
+    )
+    upper = xr.DataArray([1.0, 2.0, 3.0], coords={"i": [0, 1, 2]})
+    upper = upper.assign_coords(label=coords["label"]) if on_label else upper
+    x = Model().add_variables(0, upper, coords=coords, name="x")
+    assert x.coords["label"].equals(coords["label"])
+    assert x.coords["i"].attrs == {"units": "h"}
+    assert x.upper.values.tolist() == [1.0, 2.0, 3.0]
+
+
 def test_variable_assignment_with_dataframes() -> None:
     # setting bounds with pd.DataFrames
     m = Model()

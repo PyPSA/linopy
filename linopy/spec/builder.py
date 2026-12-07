@@ -27,6 +27,7 @@ from linopy.constraints import Constraint
 from linopy.expressions import LinearExpression, QuadraticExpression
 from linopy.restrict.matrix import DROPPED_ROW_TOL
 from linopy.spec import terms
+from linopy.spec.attach import member_coords
 from linopy.spec.context import Context, Term, Value, as_expression, is_empty
 from linopy.spec.errors import SpecDataError, first_coordinates
 from linopy.spec.evaluator import (
@@ -97,7 +98,7 @@ def _check_assumptions(ctx: Context) -> None:
         if bool(failing.any()):
             raise SpecDataError(
                 f"{ms.assumption_message(name, assumption)}\n"
-                f"  Not so at {first_coordinates(failing, 3)}"
+                f"  Not so at {first_coordinates(failing, 3, ctx.tuples)}"
             )
 
 
@@ -117,10 +118,12 @@ def _variables(ctx: Context) -> None:
             lower = _bound(declared.lower, ctx, -np.inf)
             upper = _bound(declared.upper, ctx, np.inf)
             mask = as_linopy_mask(rows)
+        dims = ctx.frame(declared.dims)
+        indexes = {d: ctx.coords[d] for d in dims}
         ctx.model.add_variables(
             lower=lower,
             upper=upper,
-            coords={d: ctx.coords[d] for d in ctx.frame(declared.dims)},
+            coords=xr.Coordinates({**indexes, **member_coords(ctx.tuples, dims)}),
             name=ctx.rename(name),
             mask=mask,
             binary=declared.domain == "binary",
@@ -171,12 +174,12 @@ def _constraints(ctx: Context) -> None:
                 mask=mask,
             )
             continue
-        term = cast(Term, _linear(name, _built(lhs, scoped, row.dims), rows))
-        other = _linear(name, _built(rhs, scoped, row.dims), rows)
+        term = cast(Term, _linear(name, _built(lhs, scoped, row.dims), rows, ctx))
+        other = _linear(name, _built(rhs, scoped, row.dims), rows, ctx)
         if any(term.sizes[d] == 0 for d in term.coord_dims):
             continue
         constant, holds = _constant_rows(term, other, rows)
-        _refuse_violated(name, (term, sense, other), constant)
+        _refuse_violated(name, (term, sense, other), constant, ctx)
         if not (holds or bool(constant.any())):
             continue
         if isinstance(other, xr.DataArray):
@@ -245,7 +248,7 @@ def _difference(
     return _from_terms(make, ctx)
 
 
-def _linear(name: str, side: Value, rows: xr.DataArray) -> Value:
+def _linear(name: str, side: Value, rows: xr.DataArray, ctx: Context) -> Value:
     """
     One *side* of a constraint as a linear expression, refused where the data leaves
     a product of two variables with a nonzero coefficient on a row *rows* keeps.
@@ -261,7 +264,7 @@ def _linear(name: str, side: Value, rows: xr.DataArray) -> Value:
         raise NotImplementedError(
             f"constraint '{name}': {int(live.sum())} row(s) multiply two variables with a "
             f"nonzero coefficient once the data is attached, the first at "
-            f"{first_coordinates(live, 3)}, and linopy carries a quadratic term in the "
+            f"{first_coordinates(live, 3, ctx.tuples)}, and linopy carries a quadratic term in the "
             f"objective only. Move the product into the objective, or write the constraint "
             f"so that at most one side of each product holds a variable."
         )
@@ -305,6 +308,7 @@ def _refuse_violated(
     name: str,
     row: tuple[Term, ms.ConstraintSense, Value],
     constant: xr.DataArray,
+    ctx: Context,
 ) -> None:
     """
     Refuse a row of constraint *name* that holds no variable term once the
@@ -333,7 +337,7 @@ def _refuse_violated(
     raise SpecDataError(
         f"constraint '{name}': {int(violated.sum())} row(s) hold no variable term once "
         f"the data is attached and do not hold, the first at "
-        f"{first_coordinates(violated, 3)}, which reads {lhs:g} {sense} {rhs:g}. "
+        f"{first_coordinates(violated, 3, ctx.tuples)}, which reads {lhs:g} {sense} {rhs:g}. "
         f"linopy keeps such a row, and it cannot hold for any value of the variables.\n"
         f"  Mask the rows out with a where on the constraint, if they should not "
         f"exist, or supply the data that gives them a variable term."
@@ -422,11 +426,20 @@ def _framed(
 ) -> LinearExpression | QuadraticExpression:
     """
     *term* with its dimensions in the order :meth:`Context.frame` gives the
-    entry's *dims*, without stray coordinates. A dimension the entry declares
+    entry's *dims*, without stray coordinates, and with the member
+    coordinates of each dimension with members. A dimension the entry declares
     and the term lacks is what the other side of a comparison brings in, and
     lands after the term's own, as a piecewise breakpoint dim does; one
     ``dim_order`` names is spread onto the term to take its place in front.
     """
+    framed = _ordered(term, dims, ctx)
+    aux = member_coords(ctx.tuples, framed.coord_dims)
+    return framed.assign_coords(aux) if aux else framed
+
+
+def _ordered(
+    term: Term, dims: tuple[str, ...], ctx: Context
+) -> LinearExpression | QuadraticExpression:
     expression = without_strays(as_expression(term))
     order = [
         d for d in ctx.frame(dims) if d in expression.coord_dims or d in ctx.dim_order

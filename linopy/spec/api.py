@@ -30,7 +30,9 @@ from linopy.spec.attach import (
     Parameter,
     attach,
     fill,
+    member_coords,
     reached_dimensions,
+    refuse_taken_aux_names,
 )
 from linopy.spec.builder import build
 from linopy.spec.context import Context, Memo, uses_of
@@ -118,7 +120,9 @@ def _build(
     raw = functools.cache(attached.read)
     if store:
         unfilled = {name: raw(name).values for name in program.parameters}
-        model.parameters = xr.Dataset(unfilled | relations, coords=attached.coords)
+        aux = member_coords(attached.tuples, attached.coords)
+        coords = {**attached.coords, **aux}
+        model.parameters = xr.Dataset(unfilled | relations, coords=coords)
     ctx = _context(
         attached, uses, model, raw, solved=False, rename=named, dim_order=dim_order
     )
@@ -164,10 +168,15 @@ def _renamer(program: ms.Program, rename: Rename | None) -> Callable[[str], str]
         A key of a mapping *rename* names no variable or constraint of *program*.
     ValueError
         Two variables, or two constraints, take one name.
+    SpecDataError
+        A model name, or a name the spec declares, is the name of the
+        coordinate of a member of a dimension.
     """
-    if rename is None:
-        return str
-    named = _mapped(program, rename) if isinstance(rename, Mapping) else rename
+    named: Callable[[str], str] = str
+    if isinstance(rename, Mapping):
+        named = _mapped(program, rename)
+    elif rename is not None:
+        named = rename
     for section, entries in (
         ("variables", program.variables),
         ("constraints", program.constraints),
@@ -176,6 +185,7 @@ def _renamer(program: ms.Program, rename: Rename | None) -> Callable[[str], str]
         twice = sorted(name for name, count in taken.items() if count > 1)
         if twice:
             raise ValueError(f"rename gives two {section} the name {twice[0]!r}")
+    refuse_taken_aux_names(program, named)
     return named
 
 
@@ -205,6 +215,8 @@ def _storable(attached: Attached) -> dict[str, xr.DataArray]:
     stored = {}
     for name, table in attached.relations.items():
         rel = table.declared
+        if name in attached.program.dimensions:
+            continue
         if not _is_storable(rel):
             raise SpecDataError(
                 f"relation '{name}' has the key column(s) {list(rel.key)} and the value "
@@ -293,7 +305,7 @@ def _stored(program: ms.Program, model: Model) -> xr.Dataset:
     lacking = [
         name
         for name in (*program.parameters, *program.relations)
-        if name not in model.parameters
+        if name not in model.parameters and name not in program.dimensions
     ] + sorted(reached_dimensions(program) - set(model.parameters.indexes))
     unstorable = [
         n

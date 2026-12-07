@@ -26,7 +26,6 @@ from numpy import inf
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
 from xarray import DataArray, Dataset
-from xarray.core.types import T_Chunks
 
 from linopy import solvers
 from linopy.alignment import (
@@ -111,6 +110,7 @@ from linopy.sos_reformulation import (
 )
 from linopy.store import DenseStore, Store, laid_on, on_cells, on_coords
 from linopy.types import (
+    Chunks,
     ConstantLike,
     ConstraintLike,
     ExpressionLike,
@@ -155,18 +155,25 @@ def _variables_on(
 ) -> tuple[Dataset, np.ndarray | None] | None:
     """
     The dataset of a variable laid out in numpy, with its mask as an array,
-    when ``coords`` labels every dim without auxiliary coordinates and each
-    bound, ``scaling`` and the mask is a number or a DataArray lying on them;
-    else None, for the aligning path.
+    when ``coords`` labels every dim with an index and each bound,
+    ``scaling`` and the mask is a number or a DataArray lying on them; else
+    None, for the aligning path. An ``xarray.Coordinates`` is the grid as it
+    is, its auxiliary coordinates and attrs kept.
     """
-    expected = _coords_to_dict(coords)
-    if not expected or not set(expected).isdisjoint(_VARIABLE_FIELDS):
+    if isinstance(coords, xr.Coordinates):
+        if set(coords.xindexes) != set(coords.dims):
+            return None
+        grid = coords
+    else:
+        expected = _coords_to_dict(coords)
+        if any(
+            isinstance(v, DataArray) and v.coords.keys() - v.dims
+            for v in expected.values()
+        ):
+            return None
+        grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
+    if not grid.dims or not set(grid).isdisjoint(_VARIABLE_FIELDS):
         return None
-    if any(
-        isinstance(v, DataArray) and v.coords.keys() - v.dims for v in expected.values()
-    ):
-        return None
-    grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
     like, dims = on_coords({}, grid), tuple(grid.dims)
     shape = tuple(grid.sizes[d] for d in dims)
 
@@ -220,7 +227,7 @@ class Model:
     _connameCounter: int
     _pwlCounter: int
     _blocks: DataArray | None
-    _chunk: T_Chunks
+    _chunk: Chunks | None
     _force_dim_names: bool
     _sparse: bool
     _set_names_in_solver_io: bool
@@ -281,7 +288,7 @@ class Model:
     def __init__(
         self,
         solver_dir: str | None = None,
-        chunk: T_Chunks = None,
+        chunk: Chunks | None = None,
         force_dim_names: bool = False,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
@@ -513,9 +520,9 @@ class Model:
             file name and is refused.
         sources : mapping or xarray.Dataset
             Data keyed by declared name. A dimension is a flat sequence of
-            unique labels. A parameter is a pandas or polars ``DataFrame``
-            with exactly one column per dimension and its values under its
-            own name, a ``DataArray`` over its dimensions, or one number if
+            unique labels, or a table with one column named for it. A
+            parameter is a pandas or polars ``DataFrame`` with exactly one
+            column per dimension and its values under its own name, a ``DataArray`` over its dimensions, or one number if
             it has none. A relation is a pandas or polars ``DataFrame`` with
             exactly its declared columns. A table exporting the Arrow stream
             interface, e.g. a pyarrow Table or a DuckDB relation, is read into
@@ -638,14 +645,14 @@ class Model:
             self._termination_condition = TerminationCondition[value].value
 
     @property
-    def chunk(self) -> T_Chunks:
+    def chunk(self) -> Chunks | None:
         """
         Chunk sizes of the model.
         """
         return self._chunk
 
     @chunk.setter
-    def chunk(self, value: T_Chunks) -> None:
+    def chunk(self, value: Chunks | None) -> None:
         """
         Set the chunk sizes of the model.
         """

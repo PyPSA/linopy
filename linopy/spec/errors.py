@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Sequence
-from typing import Any
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import xarray as xr
 from mathspec.errors import did_you_mean
+
+if TYPE_CHECKING:
+    from linopy.spec.attach import Table
+
+Tuples = Mapping[str, "Table"]
 
 
 class SpecDataError(ValueError):
@@ -29,21 +34,29 @@ def shown(labels: Sequence[Any], limit: int = 5) -> str:
     return head + (f" (and {len(labels) - limit} more)" if len(labels) > limit else "")
 
 
-def coordinate(dims: Sequence[str], key: Hashable) -> str:
-    """One coordinate as ``dim=label`` pairs."""
-    row = key if isinstance(key, tuple) else (key,)
-    return ", ".join(f"{d}={v!r}" for d, v in zip(dims, row))
+def spelled(dim: str, label: Any, tuples: Tuples) -> Any:
+    """*label* along *dim*, a position along a dimension with members as the tuple of member labels it stands for, read off the relation *tuples* holds for it."""
+    return tuples[dim].tuple_at(label) if dim in tuples else label
 
 
-def coordinates_shown(dims: Sequence[str], rows: Iterable[Hashable]) -> str:
+def coordinate(dims: Sequence[str], key: Hashable, tuples: Tuples) -> str:
+    """One coordinate as ``dim=label`` pairs, each label :func:`spelled`."""
+    row = key if isinstance(key, tuple) and (len(dims) > 1 or len(key) == 1) else (key,)
+    return ", ".join(f"{d}={spelled(d, v, tuples)!r}" for d, v in zip(dims, row))
+
+
+def coordinates_shown(
+    dims: Sequence[str], rows: Iterable[Hashable], tuples: Tuples
+) -> str:
     """Several coordinates, one after another."""
-    return "; ".join(coordinate(dims, row) for row in rows)
+    return "; ".join(coordinate(dims, row, tuples) for row in rows)
 
 
-def first_coordinates(flags: xr.DataArray, n: int) -> str:
+def first_coordinates(flags: xr.DataArray, n: int, tuples: Tuples) -> str:
     """The first *n* coordinates *flags* is true at, spelled the way every refusal spells them."""
     dims = tuple(str(d) for d in flags.dims)
     if not dims:
         return "the only row"
     stacked = flags.stack(_at=dims)
-    return coordinates_shown(dims, stacked.indexes["_at"][stacked.to_numpy()][:n])
+    at = stacked.indexes["_at"][stacked.to_numpy()][:n]
+    return coordinates_shown(dims, at, tuples)

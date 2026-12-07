@@ -82,7 +82,7 @@ RELATION_INTO = {"str_to_str": S2, "str_to_int": I2, "int_to_str": S2, "int_to_i
 DTYPE_SPEC: dict[str, Any] = {
     "dimensions": {"s1": {"dtype": "str"}},
     "parameters": {
-        "count": {"dims": ["s1"], "dtype": "int"},
+        "amount": {"dims": ["s1"], "dtype": "int"},
         "flag": {"dims": ["s1"], "dtype": "bool"},
         "cost": {"dims": ["s1"]},
         "tag": {"dims": ["s1"], "dtype": "str"},
@@ -95,7 +95,7 @@ DTYPE_SPEC: dict[str, Any] = {
         "report": {
             "dims": ["s1"],
             "cases": {
-                "on": {"when": "flag AND tag == 'u'", "expression": "cost * count"}
+                "on": {"when": "flag AND tag == 'u'", "expression": "cost * amount"}
             },
             "otherwise": 0,
         }
@@ -113,7 +113,7 @@ TAGGED_SPEC = with_(
 )
 DTYPE_DATA: dict[str, Any] = {
     "s1": S1,
-    "count": pd.DataFrame({"s1": S1, "count": [1, 2, 3]}),
+    "amount": pd.DataFrame({"s1": S1, "amount": [1, 2, 3]}),
     "flag": pd.DataFrame({"s1": S1, "flag": [True, False, True]}),
     "cost": pd.DataFrame({"s1": S1, "cost": [1.0, 2.0, 3.0]}),
     "tag": pd.DataFrame({"s1": S1, "tag": ["u", "v", "w"]}),

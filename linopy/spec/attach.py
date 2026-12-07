@@ -19,7 +19,13 @@ guessed at. A table is a pandas or polars DataFrame, or a table exporting the
 Arrow stream interface read into polars once, carrying its labels in
 columns named after the dimensions or roles, never in its index, and no
 column beyond those it is read for. A grid is a DataArray over the declared
-dimensions. A dimension is a flat sequence of unique labels.
+dimensions. A dimension is a flat sequence of unique labels. A dimension with
+members is a table of the tuples it lists, one column per member, and its
+labels are the positions 0..n-1 of the tuples in the table's order, each
+member's labels carried beside them as the auxiliary coordinate
+:func:`aux_names` gives it; a table over it carries the member columns in its
+place. An alias has the labels of its dimension and reads none. Each of the
+two implies a relation of its name, whose rows are its labels.
 """
 
 from __future__ import annotations
@@ -27,9 +33,17 @@ from __future__ import annotations
 import difflib
 import functools
 import warnings
-from collections.abc import Callable, Iterable, Iterator, KeysView, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Hashable,
+    Iterable,
+    Iterator,
+    KeysView,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
@@ -53,10 +67,12 @@ from linopy.long import (
 )
 from linopy.spec.errors import (
     SpecDataError,
+    Tuples,
     coordinate,
     coordinates_shown,
     first_coordinates,
     shown,
+    spelled,
     unknown,
 )
 
@@ -75,7 +91,10 @@ _EMPTY_DTYPES: dict[str, Any] = {
     "str": object,
 }
 _SCALARS = (bool, int, float, str, np.number, np.bool_)
-_DIMENSION_SHAPES = "a pandas Index, a list, a tuple, a 1-D numpy or pandas array, or a pandas or polars Series"
+_DIMENSION_SHAPES = (
+    "a pandas Index, a list, a tuple, a 1-D numpy or pandas array, a pandas or polars "
+    "Series, or a table with one column named for the dimension"
+)
 _UNIQUE_HINT = (
     "To take a dimension's labels from a table column, pass its unique values in order of "
     "first appearance: table['{dim}'].unique() for pandas, "
@@ -129,8 +148,8 @@ def attach(program: ms.Program, sources: Mapping[str, Any] | xr.Dataset) -> Atta
     sources = _ArrowRead(sources)
     keys = frozenset(sources.keys())
     _warn_near_misses(keys, program)
-    coords = _master_coords(program, sources, keys)
-    relations = _relations(program, sources, keys, coords)
+    coords, placed = _master_coords(program, sources, keys)
+    relations = _relations(program, sources, keys, coords, placed)
     return Attached(program, coords, relations, sources, keys)
 
 
@@ -218,10 +237,16 @@ class Attached:
             raise unknown("parameter", name, self.program.parameters)
         self.require([name])
         declared = self.program.parameters[name]
-        arr, present = _as_array(name, declared, self.sources[name], self.coords)()
+        source = self.sources[name]
+        arr, present = _as_array(name, declared, source, self.coords, self.tuples)()
         if declared.dtype != "bool" or bool(present.all()):
             return Parameter(arr, present)
         return Parameter(arr.astype(float), present)
+
+    @functools.cached_property
+    def tuples(self) -> dict[str, Table]:
+        """The relation each dimension with members implies, by its name."""
+        return member_tables(self.program, self.relations)
 
     def require(self, names: Iterable[str]) -> None:
         """
@@ -251,20 +276,90 @@ def _from_dataset(program: ms.Program, data: xr.Dataset) -> dict[str, Any]:
     over the key's dimension, NaN where a label is unmapped, and is read back
     into its rows, its values at the dtype of the dimension they label, which
     the NaN of an unmapped label turns to float. Any other relation variable
-    stays as it is and is refused.
+    stays as it is and is refused. A dimension with members is read back
+    into its member columns off the auxiliary coordinates beside it, and so
+    is a relation column over it.
     """
     out: dict[str, Any] = {str(k): v for k, v in data.indexes.items()}
     out.update({str(k): v for k, v in data.data_vars.items()})
+    over = members(program)
+    tables = {dim: _member_table(data, dim, over[dim]) for dim in over if dim in out}
     for name, rel in program.relations.items():
-        if name not in out or len(rel.key) != 1 or len(rel.values) != 1:
+        if name not in out or name in program.dimensions:
+            continue
+        if len(rel.key) != 1 or len(rel.values) != 1:
             continue
         (key,), (value,) = rel.key, rel.values
         if out[name].dims == (rel.dim(key),):
             rows = out[name].to_series().dropna().rename(value)
             if (into := out.get(rel.dim(value))) is not None:
                 rows = rows.astype(into.dtype)
-            out[name] = rows.rename_axis(key).reset_index()
-    return out
+            out[name] = member_columns(rows.rename_axis(key).reset_index(), tables)
+    return out | tables
+
+
+def _member_table(data: xr.Dataset, dim: str, over: Sequence[str]) -> pd.DataFrame:
+    """The member labels of each label of *dim*, one column per member, read off the auxiliary coordinates of *data* along it and indexed by the label."""
+    named = aux_names(dim, over)
+    lacking = [n for n in named.values() if n not in data.coords]
+    if lacking:
+        raise SpecDataError(
+            f"the Dataset holds the dimension '{dim}' without the coordinate(s) {lacking} "
+            f"along it. '{dim}' lists the members {list(over)} and is labelled by the "
+            f"position of each tuple, so only those coordinates say which tuple a label "
+            f"stands for; model.parameters keeps them beside '{dim}'."
+        )
+    labels = {member: data.coords[n].values for member, n in named.items()}
+    return pd.DataFrame(labels, index=data.indexes[dim].rename(None))
+
+
+def member_columns(
+    rows: pd.DataFrame, tables: Mapping[str, pd.DataFrame]
+) -> pd.DataFrame:
+    """*rows* with each column named after a dimension in *tables* as one column per member in its place, read off the row of its table each label indexes."""
+    for column in tables.keys() & set(rows.columns):
+        at = rows[column].to_numpy()
+        labels = tables[column].reindex(at).set_axis(rows.index)
+        rows = rows.drop(columns=column).join(labels)
+    return rows
+
+
+def aux_names(dim: str, over: Iterable[str]) -> dict[str, str]:
+    """The name of the auxiliary coordinate carrying the labels of each member in *over* along the dimension *dim* that lists them, by member."""
+    return {member: f"{dim}.{member}" for member in over}
+
+
+def member_tables(
+    program: ms.Program, relations: Mapping[str, Table]
+) -> dict[str, Table]:
+    """The relation each dimension with members implies, by its name."""
+    return {dim: relations[dim] for dim in members(program)}
+
+
+def member_coords(
+    tuples: Tuples, dims: Iterable[Hashable]
+) -> dict[str, tuple[str, np.ndarray]]:
+    """The member labels of each of *dims* that lists members, as auxiliary coordinates along it, read off its relation in *tuples*."""
+    return {
+        name: coord
+        for dim in map(str, dims)
+        if dim in tuples
+        for name, coord in tuples[dim].member_coords.items()
+    }
+
+
+def refuse_taken_aux_names(program: ms.Program, named: Callable[[str], str]) -> None:
+    """Refuse a rename that gives a variable or constraint the name of the auxiliary coordinate of a member; a declared name cannot take it, as it holds no dot."""
+    built = set(map(named, [*program.variables, *program.constraints]))
+    for dim, over in members(program).items():
+        for member, name in aux_names(dim, over).items():
+            if name in built:
+                raise SpecDataError(
+                    f"dimension '{dim}' lists the member '{member}', whose labels linopy "
+                    f"carries along '{dim}' as the coordinate '{name}', and rename "
+                    f"gives '{name}' to a variable or constraint as well. Rename it "
+                    "otherwise."
+                )
 
 
 def _warn_near_misses(keys: frozenset[str], program: ms.Program) -> None:
@@ -293,6 +388,11 @@ def _warn_near_misses(keys: frozenset[str], program: ms.Program) -> None:
 # ---------------------------------------------------------------------------
 
 
+def members(program: ms.Program) -> dict[str, tuple[str, ...]]:
+    """The members of each dimension of *program* that lists some, by its name."""
+    return {d: dim.over for d, dim in program.dimensions.items() if dim.over}
+
+
 def reached_dimensions(program: ms.Program) -> set[str]:
     p = program
     sections = (p.parameters, p.variables, p.constraints, p.relations)
@@ -301,23 +401,113 @@ def reached_dimensions(program: ms.Program) -> set[str]:
 
 def _master_coords(
     program: ms.Program, sources: Mapping[str, Any], keys: frozenset[str]
-) -> dict[str, pd.Index]:
+) -> tuple[dict[str, pd.Index], dict[str, dict[str, pl.Series]]]:
+    """
+    The labels of each dimension the sources give or the spec reaches, and
+    the position in each member of each tuple a dimension with members lists.
+
+    A dimension is read before an alias of it, and both before a dimension
+    that lists them as members. An alias and a dimension with members are
+    reached by the relation each implies.
+    """
     reached = reached_dimensions(program)
     coords: dict[str, pd.Index] = {}
-    for dim in program.dimensions:
-        if dim in keys:
-            coords[dim] = _index(dim, sources[dim], program.dimensions[dim])
-        elif dim in reached:
+    placed: dict[str, dict[str, pl.Series]] = {}
+    for dim, declared in sorted(
+        program.dimensions.items(), key=lambda d: (bool(d[1].over), bool(d[1].alias))
+    ):
+        if declared.alias is not None:
+            coords[dim] = _alias(dim, declared, sources, keys, coords)
+        elif dim not in keys and dim in reached:
             raise SpecDataError(
                 f"dimension '{dim}' has no index: pass its labels under key '{dim}' as "
-                f"{_DIMENSION_SHAPES}. The index is what says which labels exist, and without "
+                f"{_tuple_shapes(declared.over) if declared.over else _DIMENSION_SHAPES}. "
+                f"The index is what says which labels exist, and without "
                 f"one a mistyped label is indistinguishable from a new one. "
-                + _UNIQUE_HINT.format(dim=dim)
+                + ("" if declared.over else _UNIQUE_HINT.format(dim=dim))
             )
-    return coords
+        elif declared.over:
+            coords[dim], placed[dim] = _tuples(dim, sources[dim], declared, coords)
+        elif dim in keys:
+            coords[dim] = _index(dim, sources[dim], declared)
+    return coords, placed
+
+
+def _alias(
+    dim: str,
+    declared: ms.Dimension,
+    sources: Mapping[str, Any],
+    keys: frozenset[str],
+    coords: Mapping[str, pd.Index],
+) -> pd.Index:
+    """The labels of the alias *dim*, those of the dimension it names; labels given under its own key have to be the same."""
+    index = coords[cast(str, declared.alias)].rename(dim)
+    if dim in keys and not _index(dim, sources[dim], declared).equals(index):
+        raise SpecDataError(
+            f"dimension '{dim}' is an alias of '{declared.alias}' and has its labels, and "
+            f"sources['{dim}'] gives other labels. Drop the key '{dim}': an alias reads no "
+            f"labels of its own."
+        )
+    return index
+
+
+def _tuple_shapes(over: Sequence[str]) -> str:
+    return (
+        f"a pandas or polars DataFrame with exactly the columns {list(over)}, one row per "
+        f"tuple, or a pandas MultiIndex with those level names"
+    )
+
+
+def _tuples(
+    dim: str, obj: Any, declared: ms.Dimension, coords: Mapping[str, pd.Index]
+) -> tuple[pd.RangeIndex, dict[str, pl.Series]]:
+    """
+    The tuples the table *obj* lists, as labels of the dimension *dim* with
+    members, and the position of each tuple's label in each member.
+
+    The labels are the positions 0..n-1 of the tuples in the table's order.
+    """
+    over = declared.over
+    what = f"dimension '{dim}'"
+    if isinstance(obj, pd.MultiIndex):
+        obj = obj.to_frame(index=False)
+    if not isinstance(obj, (pd.DataFrame, pl.DataFrame)):
+        raise SpecDataError(
+            f"{what} lists the members {list(over)}, so its labels are the tuples its table "
+            f"lists, and it arrived as {type(obj).__name__}. Pass {_tuple_shapes(over)}."
+        )
+    _check_table(what, obj, over)
+    for member in over:
+        holes = _holes(obj[member])
+        if holes.any():
+            raise SpecDataError(
+                f"{what} lists {int(holes.sum())} tuple(s) with no label, null or NaN, in "
+                f"'{member}'. Each row names one label of each of {list(over)}."
+            )
+    positions = _member_positions(what, obj, over, coords)
+    axes = [coords[m] for m in over]
+    shape = [len(index) for index in axes]
+    flat = _ravel(positions, shape)
+    if flat.n_unique() != len(flat):
+        twice = _coordinates_of(_repeated(flat), axes)
+        raise SpecDataError(
+            f"{what} lists {shown(twice)} more than once. A tuple is one label of "
+            f"'{dim}', so each row of its table appears once."
+        )
+    full = int(np.prod(shape))
+    if declared.missing == "refused" and len(flat) < full:
+        raise SpecDataError(
+            f"{what} lists {len(flat)} of the {full} combinations of {list(over)}, and it "
+            f"declares missing: refused. Every combination needs a row, or the dimension "
+            f"declares missing: absent."
+        )
+    return pd.RangeIndex(len(flat), name=dim), dict(zip(over, positions))
 
 
 def _index(dim: str, obj: Any, declared: ms.Dimension) -> pd.Index:
+    if isinstance(obj, (pd.DataFrame, pl.DataFrame)):
+        _check_table(f"dimension '{dim}'", obj, [dim])
+        obj = obj[dim]
     obj = _pandas(obj)
     if isinstance(obj, (set, frozenset)):
         raise SpecDataError(
@@ -363,6 +553,23 @@ def _index(dim: str, obj: Any, declared: ms.Dimension) -> pd.Index:
             + _UNIQUE_HINT.format(dim=dim)
         )
     return index
+
+
+def _member_positions(
+    what: str, frame: Frame, over: Sequence[str], coords: Mapping[str, pd.Index]
+) -> list[pl.Series]:
+    """The position of each row of *frame* in each member of *over*, read off the column of its name; a label the member lacks is refused."""
+    positions = []
+    for member in over:
+        pos, strays = _looked_up(what, member, frame[member], coords[member])
+        if strays:
+            raise SpecDataError(
+                f"{what} has label(s) in member '{member}' that are not coordinates of it: "
+                f"{shown(strays)}.\n  {member} has: {shown(coords[member].tolist(), 10)}\n"
+                f"Fix the label, or add it to sources['{member}']."
+            )
+        positions.append(pos)
+    return positions
 
 
 def _pandas(obj: Any) -> Any:
@@ -438,10 +645,33 @@ class Table:
             self._columns[role] = _scattered(self.at, values, self._on_key)
         return self._columns[role]
 
+    def tuple_at(self, row: int) -> tuple[Any, ...]:
+        """The labels of the value columns at *row*: for the relation a dimension with members implies, the tuple its label *row* stands for."""
+        roles = self.declared.values
+        index = [self.coords[self.declared.dim(role)] for role in roles]
+        at = [self.positions[role][int(row)] for role in roles]
+        return tuple(i.take([p]).tolist()[0] for i, p in zip(index, at))
+
+    @functools.cached_property
+    def member_coords(self) -> dict[str, tuple[str, np.ndarray]]:
+        """The labels of each value column as an auxiliary coordinate along the key, named by :func:`aux_names`: for the relation a dimension with members implies, its member coordinates."""
+        (dim,) = self.key_dims
+        named = aux_names(dim, self.declared.values)
+        return {
+            name: (dim, self.labels(role).to_numpy()) for role, name in named.items()
+        }
+
     @functools.cached_property
     def defined(self) -> xr.DataArray:
         """Where the relation has a row, over the key's dimensions."""
         return _present(self.at, self._on_key)
+
+    def rows(self, roles: Sequence[str]) -> xr.DataArray:
+        """The row holding each combination of labels of *roles*, which no two rows share, over their dimensions: -1 where none does."""
+        onto = {d: self.coords[d] for d in map(self.declared.dim, roles)}
+        shape = [len(index) for index in onto.values()]
+        at = _ravel([self.positions[role] for role in roles], shape)
+        return _scattered(at, np.arange(len(self)), onto, (-1, np.int64))
 
     @property
     def _on_key(self) -> dict[str, pd.Index]:
@@ -453,24 +683,72 @@ def _relations(
     sources: Mapping[str, Any],
     keys: frozenset[str],
     coords: Mapping[str, pd.Index],
+    placed: Mapping[str, Mapping[str, pl.Series]],
 ) -> dict[str, Table]:
-    out: dict[str, Table] = {}
+    declared = program.dimensions
+    out: dict[str, Table] = {
+        name: _implied(rel, coords, placed.get(name))
+        for name, rel in program.relations.items()
+        if name in declared
+    }
+    tuples = member_tables(program, out)
     for name, rel in program.relations.items():
+        if name in declared:
+            continue
+        columns = _role_columns(name, rel, tuples)
         if name not in keys:
             raise SpecDataError(
                 f"no data provided for relation '{name}'. Pass it under key '{name}' as "
-                f"{_relation_shapes(rel)}, with a row for each key tuple it holds and "
+                f"{_relation_shapes(columns)}, with a row for each key tuple it holds and "
                 f"none for one it does not."
             )
-        rows = _relation_rows(name, rel, sources[name])
-        positions, at = _check_relation(rows, name, rel, coords)
+        rows = _relation_rows(name, columns, sources[name])
+        positions, at = _check_relation(rows, name, rel, coords, tuples)
         out[name] = Table(rel, positions, coords, at)
-        _refuse_unmapped(name, out[name])
+        _refuse_unmapped(name, out[name], tuples)
     return out
 
 
-def _relation_shapes(rel: ms.Relation) -> str:
-    return f"a pandas or polars DataFrame with exactly the columns {list(rel.roles)}"
+def _implied(
+    rel: ms.Relation,
+    coords: Mapping[str, pd.Index],
+    placed: Mapping[str, pl.Series] | None,
+) -> Table:
+    """
+    The relation an alias or a dimension with members implies: a row for each
+    of its labels, in their order, which sends an alias label to itself and a
+    tuple to each of its member labels, at the positions *placed* holds.
+    """
+    (dim,) = rel.key
+    labels = coords[dim]
+    at = pl.Series(np.arange(len(labels)))
+    positions = {dim: at}
+    for role in rel.values:
+        known = coords[rel.dim(role)]
+        own = pl.Series(known.get_indexer(labels)) if placed is None else placed[role]
+        positions[role] = own.cast(pl.Int64)
+    return Table(rel, positions, coords, at)
+
+
+def _role_columns(name: str, rel: ms.Relation, tuples: Tuples) -> list[str]:
+    """The columns the table of relation *name* carries, role by role: the members of a dimension with members in its place."""
+    flat: list[str] = []
+    for role in rel.roles:
+        dim = rel.dim(role)
+        flat += tuples[dim].declared.values if dim in tuples else (role,)
+    renamed = [r for r in rel.roles if rel.dim(r) in tuples and r != rel.dim(r)]
+    if renamed or len(set(flat)) != len(flat):
+        raise SpecDataError(
+            f"relation '{name}' has the columns {list(rel.roles)}, and linopy reads a column "
+            f"over a dimension with members from the member columns in its place, which "
+            f"gives the columns {flat}. A column so read has the name of its dimension, and "
+            f"no other column has the name of a member."
+        )
+    return flat
+
+
+def _relation_shapes(columns: Sequence[str]) -> str:
+    return f"a pandas or polars DataFrame with exactly the columns {list(columns)}"
 
 
 def _named(roles: Sequence[Any]) -> str:
@@ -493,6 +771,11 @@ def _numpy(arr: xr.DataArray) -> xr.DataArray:
 
 def _twice(index: pd.Index) -> list[Any]:
     return index[index.duplicated()].unique().tolist()
+
+
+def _repeated(flat: pl.Series) -> np.ndarray:
+    """The values *flat* holds more than once, each once, in order of first repetition."""
+    return flat.filter(~flat.is_first_distinct()).unique(maintain_order=True).to_numpy()
 
 
 def _holes(column: Column) -> np.ndarray:
@@ -540,19 +823,18 @@ def _outside(labels: pd.Index, known: pd.Index) -> list[Any]:
     return labels[~labels.isin(known)].unique().tolist()
 
 
-def _relation_rows(name: str, rel: ms.Relation, obj: Any) -> Frame:
-    """*obj* as the relation's rows, one column per role."""
-    roles = list(rel.roles)
+def _relation_rows(name: str, columns: list[str], obj: Any) -> Frame:
+    """*obj* as the relation's rows, with exactly its *columns*."""
     if isinstance(obj, pl.DataFrame):
-        _check_table(f"relation '{name}'", obj, roles)
-        return obj.select(roles)
+        _check_table(f"relation '{name}'", obj, columns)
+        return obj.select(columns)
     if not isinstance(obj, pd.DataFrame):
         raise SpecDataError(
             f"relation '{name}': cannot read rows out of {type(obj).__name__}; pass "
-            f"{_relation_shapes(rel)}, one row per key tuple."
+            f"{_relation_shapes(columns)}, one row per key tuple."
         )
-    _check_table(f"relation '{name}'", obj, roles)
-    return obj[roles].reset_index(drop=True)
+    _check_table(f"relation '{name}'", obj, columns)
+    return obj[columns].reset_index(drop=True)
 
 
 def _check_relation(
@@ -560,31 +842,40 @@ def _check_relation(
     name: str,
     rel: ms.Relation,
     coords: Mapping[str, pd.Index],
+    tuples: Tuples,
 ) -> tuple[dict[str, pl.Series], pl.Series]:
     """Refuse a null, a label its dimension lacks or a key tuple taking two rows; the position of each row's label per role and the flat position of its key tuple."""
     key = list(rel.key)
-    for role in rel.roles:
-        holes = _holes(rows[role])
+    keyed = _label_columns(key, tuples)
+    for column in rows.columns:
+        holes = _holes(rows[column])
         if holes.any():
-            nulls = _rows_at(rows, key, holes)[:5]
+            nulls = _rows_at(rows, keyed, holes)[:5]
             raise SpecDataError(
                 f"relation '{name}' carries {int(holes.sum())} row(s) with a null in "
-                f"'{role}': {coordinates_shown(key, nulls)}. A relation is partial by "
+                f"'{column}': {coordinates_shown(keyed, nulls, tuples)}. A relation is partial by "
                 f"leaving a row out, not by a null in it: drop the row and the key is "
                 f"unmapped, which is what every operator reading the relation already "
                 f"means by it."
             )
     positions = {}
+    what = f"relation '{name}'"
     for role in rel.roles:
         dim = rel.dim(role)
-        pos, strays = _looked_up(f"relation '{name}'", dim, rows[role], coords[dim])
+        if dim in tuples:
+            positions[role] = _tuple_positions(what, dim, rows, tuples[dim])
+            continue
+        pos, strays = _looked_up(what, dim, rows[role], coords[dim])
         _refuse_stray_labels(strays, name, rel, role, coords)
         positions[role] = pos
     axes = [coords[rel.dim(role)] for role in key]
     at = _ravel([positions[role] for role in key], [len(i) for i in axes])
     if at.n_unique() != len(at):
-        flat = at.filter(~at.is_first_distinct()).unique(maintain_order=True)
-        twice = _coordinates_of(flat.to_numpy(), axes)
+        dims = [rel.dim(role) for role in key]
+        twice = [
+            tuple(spelled(d, v, tuples) for d, v in zip(dims, row))
+            for row in _coordinates_of(_repeated(at), axes)
+        ]
         labels = twice if len(key) > 1 else [k for (k,) in twice]
         raise SpecDataError(
             f"relation '{name}' maps {len(labels)} {_named(key)} label(s) more than once: "
@@ -621,7 +912,7 @@ def _refuse_stray_labels(
     )
 
 
-def _refuse_unmapped(name: str, table: Table) -> None:
+def _refuse_unmapped(name: str, table: Table, tuples: Tuples) -> None:
     """Refuse a ``missing: refused`` relation lacking a key tuple, a keyed one naming the first few."""
     rel = table.declared
     grid = int(np.prod([len(table.coords[d]) for d in table.key_dims]))
@@ -629,7 +920,9 @@ def _refuse_unmapped(name: str, table: Table) -> None:
     if rel.missing != "refused" or not lacking:
         return
     first = (
-        f", the first at {first_coordinates(~table.defined, 3)}" if rel.values else ""
+        f", the first at {first_coordinates(~table.defined, 3, tuples)}"
+        if rel.values
+        else ""
     )
     raise SpecDataError(
         f"relation '{name}' has no row for {lacking} {_named(rel.key)} label(s){first}. "
@@ -647,14 +940,16 @@ def _as_array(
     declared: ms.Parameter,
     obj: Any,
     coords: Mapping[str, pd.Index],
+    tuples: Tuples,
 ) -> Callable[[], Parameter]:
-    """*obj* checked as the data of parameter *name*, and the call laying it out on *coords*."""
+    """*obj* checked as the data of parameter *name*, and the call laying it out on *coords*; *tuples* holds the relation of each of its dimensions with members."""
     obj = _pandas(obj)
     dims = declared.dims
     if isinstance(obj, xr.DataArray):
-        return _from_dense(name, declared, obj, coords)
+        positioned = _positioned(name, obj, tuples)
+        return _from_dense(name, declared, positioned, coords, tuples)
     if dims and isinstance(obj, (pd.DataFrame, pl.DataFrame)):
-        return _from_table(name, declared, obj, coords)
+        return _from_table(name, declared, obj, coords, tuples)
     if not dims and isinstance(obj, _SCALARS):
         return _from_scalar(name, declared, obj)
     if not dims:
@@ -665,8 +960,8 @@ def _as_array(
         )
     raise SpecDataError(
         f"parameter '{name}': cannot read {type(obj).__name__} as values over {list(dims)}; "
-        f"pass a pandas or polars DataFrame with exactly the columns {[*dims, name]}, or a "
-        f"DataArray over {list(dims)}."
+        f"pass a pandas or polars DataFrame with exactly the columns "
+        f"{[*_label_columns(dims, tuples), name]}, or a DataArray over {list(dims)}."
     )
 
 
@@ -692,6 +987,7 @@ def _from_dense(
     declared: ms.Parameter,
     arr: xr.DataArray,
     coords: Mapping[str, pd.Index],
+    tuples: Tuples,
 ) -> Callable[[], Parameter]:
     dims = declared.dims
     _check_dense_dtype(name, declared.dtype, arr)
@@ -706,7 +1002,7 @@ def _from_dense(
                 f"parameter '{name}' has no coordinate labels along '{d}'. A parameter is read for "
                 f"values against its labels, so every dimension needs an index coordinate."
             )
-        _refuse_duplicate_coordinates(name, (d,), arr.indexes[d])
+        _refuse_duplicate_coordinates(name, (d,), arr.indexes[d], tuples)
         if not arr.indexes[d].equals(coords[d]):
             strangers = _outside(arr.indexes[d], coords[d])
             if strangers:
@@ -714,6 +1010,47 @@ def _from_dense(
             _refuse_strangers(name, d, strangers, coords[d])
     onto = {d: coords[d] for d in dims}
     return functools.partial(_aligned, arr.transpose(*dims), onto)
+
+
+def _positioned(name: str, arr: xr.DataArray, tuples: Tuples) -> xr.DataArray:
+    """
+    *arr* with each dimension with members it lies on labelled by the
+    positions of its tuples, read off the member labels it carries.
+
+    It carries them as a MultiIndex stacked over the members, or as the
+    auxiliary coordinates :func:`aux_names` names, as a built model does. The
+    member labels decide, and the labels *arr* gives the dimension are not
+    read: a position stands for a tuple only in the table it was taken
+    from. A tuple the dimension does not list is refused, and so is an
+    array without the member labels.
+    """
+    for dim in tuples.keys() & set(arr.dims):
+        over = list(tuples[dim].declared.values)
+        named = list(aux_names(dim, over).values())
+        index = arr.indexes.get(dim)
+        if isinstance(index, pd.MultiIndex) and set(index.names) == set(over):
+            frame, stale = index.to_frame(index=False), [dim, *over]
+        elif all(n in arr.coords and arr.coords[n].dims == (dim,) for n in named):
+            frame = pd.DataFrame({m: arr.coords[n].values for m, n in zip(over, named)})
+            stale = [n for n in (dim, *named) if n in arr.coords]
+        else:
+            raise SpecDataError(
+                f"parameter '{name}' arrived as a DataArray over '{dim}' without the labels "
+                f"of its members {over}. '{dim}' is labelled by the position of each tuple "
+                f"in its table, and a position alone may stand for another tuple. Carry "
+                f"the member labels as the coordinates {named} along '{dim}', as a built "
+                f"model does, stack the array over {over}, or pass a table."
+            )
+        at = _tuple_positions(f"parameter '{name}'", dim, frame, tuples[dim])
+        arr = arr.drop_vars(stale).assign_coords({dim: at.to_numpy()})
+    return arr
+
+
+def _label_columns(dims: Sequence[str], tuples: Tuples) -> list[str]:
+    """The label columns a table over *dims* carries: the members of a dimension with members in its place."""
+    return [
+        c for d in dims for c in (tuples[d].declared.values if d in tuples else (d,))
+    ]
 
 
 def _check_dense_dtype(name: str, declared: str, arr: xr.DataArray) -> None:
@@ -738,28 +1075,32 @@ def _from_table(
     declared: ms.Parameter,
     df: Frame,
     coords: Mapping[str, pd.Index],
+    tuples: Tuples,
 ) -> Callable[[], Parameter]:
     """
     A table of rows, one column per dim and the values under the parameter's name.
 
     A coordinate the table leaves out is a missing row; a row holding no value
-    is refused, since it says the coordinate exists and denies it at once.
+    is refused, since it says the coordinate exists and denies it at once. A
+    dimension with members is read off its member columns, and a row at a
+    tuple it does not list is refused.
     """
     dims = declared.dims
-    _check_table(f"parameter '{name}'", df, [*dims, name])
-    for d in dims:
+    labelled = _label_columns(dims, tuples)
+    _check_table(f"parameter '{name}'", df, [*labelled, name])
+    for d in labelled:
         unlabelled = _holes(df[d])
         if unlabelled.any():
             raise SpecDataError(
                 f"parameter '{name}' carries {int(unlabelled.sum())} row(s) with a null label "
-                f"in '{d}': {coordinates_shown(dims, _rows_at(df, dims, unlabelled)[:3])}. A row "
+                f"in '{d}': {coordinates_shown(labelled, _rows_at(df, labelled, unlabelled)[:3], tuples)}. A row "
                 f"without a label belongs to no coordinate: drop it, or supply the label."
             )
     holes = _holes(df[name])
     if holes.any():
         raise SpecDataError(
             f"parameter '{name}' carries {int(holes.sum())} row(s) with no value, null or NaN: "
-            f"{coordinates_shown(dims, _rows_at(df, dims, holes)[:3])}. In a table the absence "
+            f"{coordinates_shown(labelled, _rows_at(df, labelled, holes)[:3], tuples)}. In a table the absence "
             f"of a value is the absence of the row, and such a row says the coordinate exists and "
             f"denies it in the same breath. Drop those rows, or supply the values."
         )
@@ -772,14 +1113,37 @@ def _from_table(
     _check_value_dtype(name, declared.dtype, values.dtype)
     onto = {d: coords[d] for d in dims}
     positions = []
-    for d, index in onto.items():
-        pos, strays = _looked_up(f"parameter '{name}'", d, df[d], index)
-        _refuse_strangers(name, d, strays, index)
+    what = f"parameter '{name}'"
+    for d in dims:
+        if d in tuples:
+            positions.append(_tuple_positions(what, d, df, tuples[d]))
+            continue
+        pos, strays = _looked_up(what, d, df[d], onto[d])
+        _refuse_strangers(name, d, strays, onto[d])
         positions.append(pos)
     at = _ravel(positions, [len(i) for i in onto.values()])
     if at.n_unique() != len(at):
-        _refuse_duplicate_rows(name, at, onto)
+        _refuse_duplicate_rows(name, at, onto, tuples)
     return functools.partial(_on_grid, at, values, onto)
+
+
+def _tuple_positions(what: str, dim: str, df: Frame, table: Table) -> pl.Series:
+    """The position in *dim* of the tuple each row of *df* names in its member columns, refusing one *dim* does not list."""
+    over = table.declared.values
+    axes = [table.coords[m] for m in over]
+    shape = [len(index) for index in axes]
+    listed = _ravel([table.positions[m] for m in over], shape)
+    named = _ravel(_member_positions(what, df, over, table.coords), shape)
+    at = named.replace_strict(listed, table.at, default=None, return_dtype=pl.Int64)
+    if at.null_count():
+        unlisted = named.filter(at.is_null()).unique(maintain_order=True).head(3)
+        raise SpecDataError(
+            f"{what} has row(s) at tuples of {list(over)} that '{dim}' does not "
+            f"list: {coordinates_shown(over, _coordinates_of(unlisted.to_numpy(), axes), {})}. An "
+            f"entry over '{dim}' has a row only at a tuple its table lists. Drop the rows, or "
+            f"add the tuples to sources['{dim}']."
+        )
+    return at
 
 
 def _on_grid(
@@ -825,7 +1189,7 @@ def _hole(dtype: np.dtype) -> tuple[Any, Any]:
 
 
 def _refuse_duplicate_rows(
-    name: str, at: pl.Series, onto: Mapping[str, pd.Index]
+    name: str, at: pl.Series, onto: Mapping[str, pd.Index], tuples: Tuples
 ) -> None:
     counts = (
         at.to_frame("at")
@@ -837,7 +1201,7 @@ def _refuse_duplicate_rows(
     )
     keys = _coordinates_of(counts["at"].to_numpy(), list(onto.values()))
     shown = "; ".join(
-        f"{coordinate(tuple(onto), key)} ({n} rows)"
+        f"{coordinate(tuple(onto), key, tuples)} ({n} rows)"
         for key, n in zip(keys, counts["len"].to_list())
     )
     raise SpecDataError(
@@ -848,14 +1212,15 @@ def _refuse_duplicate_rows(
 
 
 def _refuse_duplicate_coordinates(
-    name: str, dims: tuple[str, ...], index: pd.Index
+    name: str, dims: tuple[str, ...], index: pd.Index, tuples: Tuples
 ) -> None:
     duplicated = index.duplicated()
     if not duplicated.any():
         return
     counts = index[duplicated].value_counts()
     shown = "; ".join(
-        f"{coordinate(dims, key)} ({n + 1} rows)" for key, n in counts.iloc[:3].items()
+        f"{coordinate(dims, key, tuples)} ({n + 1} rows)"
+        for key, n in counts.iloc[:3].items()
     )
     raise SpecDataError(
         f"parameter '{name}' has more than one row for a coordinate: {shown}. A parameter is a "

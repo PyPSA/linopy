@@ -172,6 +172,8 @@ def _lookup(index: pd.Index, column: Column) -> pl.Series:
     dtype family of ``index``; tz-aware datetimes match by instant, values
     of a mixed-type ``index`` by value.
     """
+    if index.empty:
+        return pl.Series(values=[None] * len(column), dtype=pl.Int64)
     if isinstance(column, pl.Series) and _family(index) not in FAMILIES:
         column = column.to_pandas()
     if isinstance(column, pd.Series):
