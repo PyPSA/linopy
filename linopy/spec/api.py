@@ -31,7 +31,6 @@ from linopy.spec.attach import (
     attach,
     fill,
     member_coords,
-    member_tables,
     reached_dimensions,
     refuse_taken_aux_names,
 )
@@ -121,8 +120,8 @@ def _build(
     raw = functools.cache(attached.read)
     if store:
         unfilled = {name: raw(name).values for name in program.parameters}
-        tuples = member_tables(program, attached.relations)
-        coords = {**attached.coords, **member_coords(tuples, attached.coords)}
+        aux = member_coords(attached.tuples, attached.coords)
+        coords = {**attached.coords, **aux}
         model.parameters = xr.Dataset(unfilled | relations, coords=coords)
     ctx = _context(
         attached, uses, model, raw, solved=False, rename=named, dim_order=dim_order

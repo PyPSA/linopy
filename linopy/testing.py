@@ -212,7 +212,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
-    from linopy.spec.attach import attach, member_columns, member_coords, member_tables
+    from linopy.spec.attach import attach, member_columns, member_coords
 
     program = normalize_spec(spec)
 
@@ -244,7 +244,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             turn = sum((1 + j * k) * np.asarray(c) for k, c in enumerate(grid.codes))
             rows[role] = into[turn % len(into)]
         sources[name] = member_columns(rows, tables)
-    tuples = member_tables(program, attach(program, sources).relations)
+    tuples = attach(program, sources).tuples
     for name, parameter in program.parameters.items():
         aux = member_coords(tuples, parameter.dims)
         sources[name] = _parameter(name, parameter, labels, aux)

@@ -237,13 +237,16 @@ class Attached:
             raise unknown("parameter", name, self.program.parameters)
         self.require([name])
         declared = self.program.parameters[name]
-        over = members(self.program)
-        tuples = {d: self.relations[d] for d in declared.dims if d in over}
         source = self.sources[name]
-        arr, present = _as_array(name, declared, source, self.coords, tuples)()
+        arr, present = _as_array(name, declared, source, self.coords, self.tuples)()
         if declared.dtype != "bool" or bool(present.all()):
             return Parameter(arr, present)
         return Parameter(arr.astype(float), present)
+
+    @functools.cached_property
+    def tuples(self) -> dict[str, Table]:
+        """The relation each dimension with members implies, by its name."""
+        return member_tables(self.program, self.relations)
 
     def require(self, names: Iterable[str]) -> None:
         """
@@ -727,17 +730,12 @@ def _implied(
     return Table(rel, positions, coords, at)
 
 
-def _role_columns(
-    name: str, rel: ms.Relation, tuples: Mapping[str, Table]
-) -> dict[str, tuple[str, ...]]:
-    """The columns the table of relation *name* carries for each role: the members of a dimension with members in its place."""
-    columns = {
-        role: tuples[rel.dim(role)].declared.values
-        if rel.dim(role) in tuples
-        else (role,)
-        for role in rel.roles
-    }
-    flat = [c for named in columns.values() for c in named]
+def _role_columns(name: str, rel: ms.Relation, tuples: Tuples) -> list[str]:
+    """The columns the table of relation *name* carries, role by role: the members of a dimension with members in its place."""
+    flat: list[str] = []
+    for role in rel.roles:
+        dim = rel.dim(role)
+        flat += tuples[dim].declared.values if dim in tuples else (role,)
     renamed = [r for r in rel.roles if rel.dim(r) in tuples and r != rel.dim(r)]
     if renamed or len(set(flat)) != len(flat):
         raise SpecDataError(
@@ -746,12 +744,11 @@ def _role_columns(
             f"gives the columns {flat}. A column so read has the name of its dimension, and "
             f"no other column has the name of a member."
         )
-    return columns
+    return flat
 
 
-def _relation_shapes(columns: Mapping[str, Sequence[str]]) -> str:
-    flat = [c for named in columns.values() for c in named]
-    return f"a pandas or polars DataFrame with exactly the columns {flat}"
+def _relation_shapes(columns: Sequence[str]) -> str:
+    return f"a pandas or polars DataFrame with exactly the columns {list(columns)}"
 
 
 def _named(roles: Sequence[Any]) -> str:
@@ -826,19 +823,18 @@ def _outside(labels: pd.Index, known: pd.Index) -> list[Any]:
     return labels[~labels.isin(known)].unique().tolist()
 
 
-def _relation_rows(name: str, columns: Mapping[str, Sequence[str]], obj: Any) -> Frame:
-    """*obj* as the relation's rows, the *columns* of each role."""
-    flat = [c for named in columns.values() for c in named]
+def _relation_rows(name: str, columns: list[str], obj: Any) -> Frame:
+    """*obj* as the relation's rows, with exactly its *columns*."""
     if isinstance(obj, pl.DataFrame):
-        _check_table(f"relation '{name}'", obj, flat)
-        return obj.select(flat)
+        _check_table(f"relation '{name}'", obj, columns)
+        return obj.select(columns)
     if not isinstance(obj, pd.DataFrame):
         raise SpecDataError(
             f"relation '{name}': cannot read rows out of {type(obj).__name__}; pass "
             f"{_relation_shapes(columns)}, one row per key tuple."
         )
-    _check_table(f"relation '{name}'", obj, flat)
-    return obj[flat].reset_index(drop=True)
+    _check_table(f"relation '{name}'", obj, columns)
+    return obj[columns].reset_index(drop=True)
 
 
 def _check_relation(
@@ -846,7 +842,7 @@ def _check_relation(
     name: str,
     rel: ms.Relation,
     coords: Mapping[str, pd.Index],
-    tuples: Mapping[str, Table],
+    tuples: Tuples,
 ) -> tuple[dict[str, pl.Series], pl.Series]:
     """Refuse a null, a label its dimension lacks or a key tuple taking two rows; the position of each row's label per role and the flat position of its key tuple."""
     key = list(rel.key)
@@ -863,13 +859,13 @@ def _check_relation(
                 f"means by it."
             )
     positions = {}
+    what = f"relation '{name}'"
     for role in rel.roles:
         dim = rel.dim(role)
         if dim in tuples:
-            what = f"relation '{name}'"
             positions[role] = _tuple_positions(what, dim, rows, tuples[dim])
             continue
-        pos, strays = _looked_up(f"relation '{name}'", dim, rows[role], coords[dim])
+        pos, strays = _looked_up(what, dim, rows[role], coords[dim])
         _refuse_stray_labels(strays, name, rel, role, coords)
         positions[role] = pos
     axes = [coords[rel.dim(role)] for role in key]
@@ -944,15 +940,14 @@ def _as_array(
     declared: ms.Parameter,
     obj: Any,
     coords: Mapping[str, pd.Index],
-    tuples: Mapping[str, Table],
+    tuples: Tuples,
 ) -> Callable[[], Parameter]:
     """*obj* checked as the data of parameter *name*, and the call laying it out on *coords*; *tuples* holds the relation of each of its dimensions with members."""
     obj = _pandas(obj)
     dims = declared.dims
     if isinstance(obj, xr.DataArray):
-        return _from_dense(
-            name, declared, _positioned(name, obj, tuples), coords, tuples
-        )
+        positioned = _positioned(name, obj, tuples)
+        return _from_dense(name, declared, positioned, coords, tuples)
     if dims and isinstance(obj, (pd.DataFrame, pl.DataFrame)):
         return _from_table(name, declared, obj, coords, tuples)
     if not dims and isinstance(obj, _SCALARS):
@@ -1051,7 +1046,7 @@ def _positioned(name: str, arr: xr.DataArray, tuples: Tuples) -> xr.DataArray:
     return arr
 
 
-def _label_columns(dims: Sequence[str], tuples: Mapping[str, Table]) -> list[str]:
+def _label_columns(dims: Sequence[str], tuples: Tuples) -> list[str]:
     """The label columns a table over *dims* carries: the members of a dimension with members in its place."""
     return [
         c for d in dims for c in (tuples[d].declared.values if d in tuples else (d,))
@@ -1080,7 +1075,7 @@ def _from_table(
     declared: ms.Parameter,
     df: Frame,
     coords: Mapping[str, pd.Index],
-    tuples: Mapping[str, Table],
+    tuples: Tuples,
 ) -> Callable[[], Parameter]:
     """
     A table of rows, one column per dim and the values under the parameter's name.
@@ -1118,12 +1113,12 @@ def _from_table(
     _check_value_dtype(name, declared.dtype, values.dtype)
     onto = {d: coords[d] for d in dims}
     positions = []
+    what = f"parameter '{name}'"
     for d in dims:
         if d in tuples:
-            what = f"parameter '{name}'"
             positions.append(_tuple_positions(what, d, df, tuples[d]))
             continue
-        pos, strays = _looked_up(f"parameter '{name}'", d, df[d], onto[d])
+        pos, strays = _looked_up(what, d, df[d], onto[d])
         _refuse_strangers(name, d, strays, onto[d])
         positions.append(pos)
     at = _ravel(positions, [len(i) for i in onto.values()])

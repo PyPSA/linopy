@@ -197,6 +197,12 @@ def _listed(obj: Any) -> list[tuple[Any, ...]]:
     return list(zip(*members))
 
 
+def _u1_b2(obj: Any) -> xr.DataArray:
+    """The mask over ``connection`` of the tuple of unit ``u1`` and bus ``b2``."""
+    coords = obj.coords
+    return (coords["connection.unit"] == "u1") & (coords["connection.bus"] == "b2")
+
+
 def _over_connection(
     values: list[Any], rows: pd.DataFrame = CONNECTION
 ) -> xr.DataArray:
@@ -265,10 +271,7 @@ def test_a_variable_over_a_multi_dimension_has_a_row_per_listed_combination() ->
 def test_a_mask_over_member_labels_selects_tuples(kind: str, name: str) -> None:
     m = Model.from_spec(MULTI, SOURCES)
     obj = getattr(m, kind)[name]
-    pick = (obj.coords["connection.unit"] == "u1") & (
-        obj.coords["connection.bus"] == "b2"
-    )
-    assert _listed(obj.isel(connection=pick)) == [("b2", "u1")]
+    assert _listed(obj.isel(connection=_u1_b2(obj))) == [("b2", "u1")]
 
 
 def _on_backend(sparse: bool, path: Path) -> dict[str, Any]:
@@ -279,9 +282,7 @@ def _on_backend(sparse: bool, path: Path) -> dict[str, Any]:
     m.add_constraints(flow.groupby("connection.bus").sum() >= 1, name="demand")
     cost = flow.coords["connection"] + 1
     m.add_objective((cost * flow).sum())
-    pick = (flow.coords["connection.unit"] == "u1") & (
-        flow.coords["connection.bus"] == "b2"
-    )
+    pick = _u1_b2(flow)
     m.solve(solver_name="highs", output_flag=False)
     m.to_netcdf(path)
     read = read_netcdf(path)
@@ -441,15 +442,9 @@ def test_a_refusal_names_a_row_of_a_multi_dimension_by_its_member_labels() -> No
 
 
 @pytest.mark.parametrize(
-    ("section", "rename"),
-    [
-        ("variables", {"spill": "connection.unit"}),
-        ("constraints", {"cap": "connection.bus"}),
-    ],
+    "rename", [{"spill": "connection.unit"}, {"cap": "connection.bus"}]
 )
-def test_a_rename_onto_a_member_coordinate_is_refused(
-    section: str, rename: dict[str, str]
-) -> None:
+def test_a_rename_onto_a_member_coordinate_is_refused(rename: dict[str, str]) -> None:
     with pytest.raises(SpecDataError, match="as the coordinate 'connection\\."):
         Model.from_spec(MULTI, SOURCES, rename=rename)
 
