@@ -26,7 +26,12 @@ from spec_helpers import eager, solved  # noqa: E402
 
 from linopy import Model, read_netcdf  # noqa: E402
 from linopy.spec import SpecDataError, evaluate  # noqa: E402
-from linopy.testing import synthetic_sources  # noqa: E402
+from linopy.testing import (  # noqa: E402
+    assert_conequal,
+    assert_linequal,
+    assert_varequal,
+    synthetic_sources,
+)
 
 DIMENSIONS: dict[str, Any] = {
     "unit": {},
@@ -263,6 +268,26 @@ def test_a_named_expression_over_a_multi_dimension_folds_from_the_stored_data() 
     share = evaluate(MULTI, m, "share")["share"]
     assert _listed(share) == LISTED
     xr.testing.assert_allclose(share, m.expressions["share"].solution)
+
+
+@pytest.mark.parametrize(
+    ("pick", "assert_equal"),
+    [
+        pytest.param(lambda m: m.variables["flow"], assert_varequal, id="variable"),
+        pytest.param(lambda m: m.constraints["cap"], assert_conequal, id="constraint"),
+        pytest.param(
+            lambda m: m.expressions["share"], assert_linequal, id="expression"
+        ),
+    ],
+)
+def test_a_tuple_of_a_multi_dimension_is_selected_by_its_member_labels(
+    pick: Callable[[Model], Any], assert_equal: Callable[[Any, Any], None]
+) -> None:
+    obj = pick(Model.from_spec(MULTI, SOURCES))
+    picked = obj.sel(connection_unit="u1", connection_bus="b2")
+    assert "connection" not in picked.dims
+    assert_equal(picked, obj.isel(connection=1))
+    assert _listed(obj.sel(connection_bus="b2")) == LISTED[1:]
 
 
 @pytest.mark.parametrize(

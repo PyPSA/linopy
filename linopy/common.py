@@ -1186,6 +1186,93 @@ def skip_full_indexers(sel: SelectT) -> SelectT:
     return wrapper  # type: ignore[return-value]
 
 
+def select_aux_coords(sel: SelectT) -> SelectT:
+    """
+    Wrap the ``sel`` method ``sel`` to also select by one-dimensional
+    auxiliary coordinates, such as ``connection_unit`` along ``connection``.
+
+    The keys naming auxiliary coordinates are grouped by their dimension
+    and turned into positions on it, the rest goes to ``sel``. A scalar
+    for every auxiliary coordinate of a dimension picks its single matching
+    position and drops the dimension; otherwise the positions where every
+    given label (scalar) or any of the given labels (list) is found are
+    kept, in order. A label its coordinate lacks raises a ``KeyError``.
+    """
+
+    @wraps(sel)
+    def wrapper(
+        obj: Any,
+        indexers: Mapping[Any, Any] | None = None,
+        method: str | None = None,
+        tolerance: Any = None,
+        drop: bool = False,
+        **indexers_kwargs: Any,
+    ) -> Any:
+        given = {**(indexers or {}), **indexers_kwargs}
+        indexes = obj.indexes
+        if set(given) <= set(indexes):
+            return sel(obj, indexers, method, tolerance, drop, **indexers_kwargs)
+        coords = obj.coords
+        aux = {k: given[k] for k in given if _is_aux(coords, indexes, k)}
+        if not aux:
+            return sel(obj, indexers, method, tolerance, drop, **indexers_kwargs)
+        if method is not None or tolerance is not None:
+            raise ValueError(
+                f"`method` and `tolerance` do not apply to the auxiliary "
+                f"coordinates {list(aux)}."
+            )
+        every = [k for k in coords if _is_aux(coords, indexes, k)]
+        picks: dict[Hashable, int | np.ndarray] = {}
+        for dim in dict.fromkeys(coords[k].dims[0] for k in aux):
+            keys = {k: v for k, v in aux.items() if coords[k].dims[0] == dim}
+            full = set(keys) == {k for k in every if coords[k].dims == (dim,)}
+            picks[dim] = _aux_positions(coords, dim, keys, full)
+        obj = obj.isel(picks, drop=drop)
+        rest = {k: v for k, v in given.items() if k not in aux}
+        return sel(obj, rest, drop=drop) if rest else obj
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _is_aux(coords: Any, indexes: Mapping[Any, pd.Index], name: Hashable) -> bool:
+    """Whether ``name`` is a one-dimensional, non-index coordinate of ``coords``."""
+    return (
+        name in coords
+        and name not in coords.dims
+        and name not in indexes
+        and coords[name].ndim == 1
+    )
+
+
+def _aux_positions(
+    coords: Mapping[Hashable, DataArray],
+    dim: Hashable,
+    keys: dict[Hashable, Any],
+    full: bool,
+) -> int | np.ndarray:
+    """
+    The positions along ``dim`` where the auxiliary coordinates
+    ``keys`` hold their labels; the single one if ``full`` and every label
+    is a scalar, see :func:`select_aux_coords`.
+    """
+    hits = np.ones(coords[next(iter(keys))].size, bool)
+    for name, labels in keys.items():
+        values = pd.Index(coords[name].values)
+        wanted = pd.Index(labels if np.ndim(labels) else [labels])
+        missing = wanted[~wanted.isin(values)]
+        if len(missing):
+            raise KeyError(f"{list(missing)} not found in coordinate {name!r}.")
+        hits &= values.isin(wanted)
+    positions = np.flatnonzero(hits)
+    if not full or any(np.ndim(v) for v in keys.values()):
+        return positions
+    key = tuple(keys.values())
+    if len(positions) != 1:
+        problem = "matches no position" if not len(positions) else "is not unique"
+        raise KeyError(f"{key!r} {problem} of {dim!r} by {tuple(keys)}.")
+    return int(positions[0])
+
+
 def _without_full(
     indexes: Mapping[Any, pd.Index], indexers: Mapping[Any, Any]
 ) -> dict[Any, Any]:

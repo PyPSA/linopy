@@ -38,6 +38,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - `@`/`dot` contract a `DataArray` backed by a [pydata/sparse](https://sparse.pydata.org) array without densifying. Where no sparse path exists, e.g. for a `QuadraticExpression`, it densifies with a `PerformanceWarning`; `warn_on_densify=False` silences it.
 - `linopy.options["warn_on_absorbed_terms"] = True` emits an `AbsorbedTermsWarning` wherever an absent operand drops the present terms of another, e.g. in `p - r.reindex(unit=units)`. ([\#1135](https://github.com/PyPSA/linopy/issues/1135))
 - `linopy.testing.assert_equivalent` compares two linear expressions independently of their backing (dense or sparse) and term layout. ([\#1044](https://github.com/PyPSA/linopy/issues/1044))
+- `sel` of a variable, expression or constraint selects by auxiliary coordinates, e.g. `flow.sel(connection_unit="u1", connection_bus="b2")`. A label for each auxiliary coordinate of a dimension picks one position and drops the dimension; fewer coordinates or a list of labels keep the matching positions. ([\#1142](https://github.com/PyPSA/linopy/pull/1142))
 - The `Variable` methods that wrap xarray, e.g. `sel`, `isel` and `shift`, carry typed signatures and return `Variable` for type checkers and IDEs. ([\#1029](https://github.com/PyPSA/linopy/pull/1029))
 
 **Breaking changes**
