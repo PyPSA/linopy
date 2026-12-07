@@ -136,9 +136,10 @@ names are the members. Every label must be a label of its member, and each
 tuple appears once; under `missing: refused` every combination of member labels
 needs a row. linopy labels the dimension with the positions `0..n-1` of the
 tuples, in the order of the table's rows, and carries each member's labels
-beside them as an auxiliary coordinate named `<dimension>_<member>`. No other
-name of the spec may equal such a name. So `connection` below has the labels
-`0, 1` and the coordinates `connection.unit` and `connection.bus` along it:
+beside them as an auxiliary coordinate named `<dimension>.<member>`. `rename=`
+may not give a variable or constraint such a name. So `connection` below has
+the labels `0, 1` and the coordinates `connection.unit` and `connection.bus`
+along it:
 
 ```python
 # connection: {over: [unit, bus]}

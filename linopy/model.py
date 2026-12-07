@@ -520,9 +520,9 @@ class Model:
             file name and is refused.
         sources : mapping or xarray.Dataset
             Data keyed by declared name. A dimension is a flat sequence of
-            unique labels, or a table with one column named for it. A parameter is a pandas or polars ``DataFrame``
-            with exactly one column per dimension and its values under its
-            own name, a ``DataArray`` over its dimensions, or one number if
+            unique labels, or a table with one column named for it. A
+            parameter is a pandas or polars ``DataFrame`` with exactly one
+            column per dimension and its values under its own name, a ``DataArray`` over its dimensions, or one number if
             it has none. A relation is a pandas or polars ``DataFrame`` with
             exactly its declared columns. A table exporting the Arrow stream
             interface, e.g. a pyarrow Table or a DuckDB relation, is read into
