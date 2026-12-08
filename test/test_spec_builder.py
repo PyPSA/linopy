@@ -1110,6 +1110,119 @@ def test_a_missing_row_in_a_where_reads_the_way_missing_says(
     assert (m.variables["x"].labels != -1).values.tolist() == [True, kept]
 
 
+PER_LABEL: dict[str, Any] = {
+    "dimensions": {
+        "kind": {"dtype": "str", "one_of": ["Gen", "Load", "Store"]},
+        "e": {"dtype": "str"},
+    },
+    "relations": {"kind_of": {"key": "e", "values": "kind", "missing": "absent"}},
+    "parameters": {
+        "sign": {
+            "dims": ["e"],
+            "missing": {
+                "by": "kind_of[kind]",
+                "fill": {"Load": -1, "Store": "absent"},
+                "otherwise": "refused",
+            },
+        },
+        "step": {
+            "dims": ["e"],
+            "dtype": "int",
+            "missing": {"by": "kind_of[kind]", "fill": {"Load": 2}, "otherwise": 0},
+        },
+    },
+    "variables": {"x": {"dims": ["e"], "bounds": {"lower": 0, "upper": 1}}},
+    "constraints": {"signed": {"dims": ["e"], "expression": "sign * x <= 1"}},
+    "expressions": {"stepped": {"dims": ["e"], "expression": "step"}},
+}
+PER_LABEL_DATA: dict[str, Any] = {
+    "kind": ["Gen", "Load", "Store"],
+    "e": ["g", "l", "s", "u"],
+    "kind_of": pd.DataFrame({"e": ["g", "l", "s"], "kind": ["Gen", "Load", "Store"]}),
+    "step": pd.DataFrame({"e": ["g"], "step": [5]}),
+}
+
+
+def signs(**rows: float) -> pd.DataFrame:
+    return pd.DataFrame({"e": list(rows), "sign": list(rows.values())})
+
+
+def test_a_missing_row_reads_the_fill_of_its_label() -> None:
+    m = Model.from_spec(
+        PER_LABEL, {**PER_LABEL_DATA, "sign": signs(g=2.0, u=3.0)}, store=True
+    )
+    signed = m.constraints["signed"]
+    built = (signed.labels != -1).values.tolist()
+    assert built == [True, True, False, True], "a Store row reads absent"
+    coeffs = signed.lhs.coeffs.squeeze(TERM_DIM).values[built].tolist()
+    assert coeffs == [2.0, -1.0, 3.0], "a Load row reads -1"
+    step = evaluate(PER_LABEL, m, "stepped")["stepped"].values.tolist()
+    assert step == [5, 2, 0, 0], "a Load row reads 2, any other 0"
+
+
+@pytest.mark.parametrize(
+    ("rows", "at"),
+    [
+        pytest.param({"g": 2.0}, "u", id="no-label-reads-otherwise"),
+        pytest.param({"u": 3.0}, "g", id="unfilled-label-reads-otherwise"),
+    ],
+)
+def test_a_missing_row_whose_label_reads_refused_is_refused(
+    rows: dict[str, float], at: str
+) -> None:
+    match = rf"reads parameter 'sign' at e='{at}', where it has no row"
+    with pytest.raises(SpecDataError, match=match):
+        Model.from_spec(PER_LABEL, {**PER_LABEL_DATA, "sign": signs(**rows)})
+
+
+def test_a_refused_row_beside_a_row_its_label_reads_absent_builds() -> None:
+    spec = with_(
+        PER_LABEL,
+        parameters={"w": {"dims": ["e"]}},
+        constraints={"signed": {"dims": ["e"], "expression": "w * sign * x <= 1"}},
+    )
+    w = pd.DataFrame({"e": ["g", "l", "u"], "w": [1.0, 1.0, 1.0]})
+    data = {**PER_LABEL_DATA, "sign": signs(g=2.0, u=3.0), "w": w}
+    built = Model.from_spec(spec, data).constraints["signed"].labels != -1
+    assert built.values.tolist() == [True, True, False, True], "w has no row at s"
+
+
+def test_a_shift_amount_reads_the_fill_of_its_label() -> None:
+    spec = with_(
+        PER_LABEL,
+        dimensions={"t": {"dtype": "int", "ordered": True}},
+        parameters={
+            "lead": {
+                "dims": ["e"],
+                "dtype": "int",
+                "missing": {"by": "kind_of[kind]", "fill": {"Load": 1}},
+            },
+            "on": {"dims": ["e"], "dtype": "bool", "missing": False},
+        },
+        variables={
+            "y": {"dims": ["e", "t"], "where": "on", "bounds": {"lower": 0, "upper": 1}}
+        },
+        constraints={
+            "lagged": {
+                "dims": ["e", "t"],
+                "where": "on",
+                "expression": "shift(y, along=t, offset=lead, edge=0) >= 0",
+            }
+        },
+    )
+    data = {
+        **PER_LABEL_DATA,
+        "t": [0, 1],
+        "sign": signs(g=2.0, u=3.0),
+        "lead": pd.DataFrame({"e": ["g"], "lead": [0]}),
+        "on": pd.DataFrame({"e": ["g", "l"], "on": [True, True]}),
+    }
+    m = Model.from_spec(spec, data)
+    y = m.variables["y"].labels.values
+    read = m.constraints["lagged"].lhs.vars.squeeze(TERM_DIM).values[:2].tolist()
+    assert read == [y[0].tolist(), [-1, y[1, 0]]], "g shifts by 0, a Load row by 1"
+
+
 def test_a_where_reads_a_window_of_absent_rows_as_the_sum_of_the_rest() -> None:
     spec = {
         "dimensions": {"t": {"dtype": "int", "ordered": True}},

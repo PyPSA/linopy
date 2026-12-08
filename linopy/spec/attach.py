@@ -1292,38 +1292,71 @@ def _aligned(arr: xr.DataArray, onto: Mapping[str, pd.Index]) -> Parameter:
     )
 
 
+class Reading(NamedTuple):
+    """
+    What a missing row of a parameter reads as, by coordinate.
+
+    ``value`` is the value the row takes, NaN where it takes none;
+    ``refused`` and ``absent`` say where it reads so. Each is a scalar under
+    one reading for every row, and over the key of the ``by:`` relation under
+    a reading per label, so each broadcasts against the parameter.
+    """
+
+    value: xr.DataArray
+    refused: xr.DataArray
+    absent: xr.DataArray
+
+
+def reading(declared: ms.Parameter, relations: Mapping[str, Table]) -> Reading:
+    """What a missing row of *declared* reads as, a label of its ``by:`` relation choosing the reading where its ``missing:`` reads by label."""
+    missing = declared.missing
+    if isinstance(missing, ms.MissingBy):
+        labels = relations[missing.by].column(missing.column)
+        per = np.full(labels.shape, missing.otherwise, dtype=object)
+        for label, read in missing.fill.items():
+            per[labels.values == label] = read
+        readings = labels.copy(data=per)
+    else:
+        readings = xr.DataArray(np.array(missing, dtype=object))
+    refused = readings == "refused"
+    absent = readings == "absent"
+    return Reading(readings.where(~(refused | absent)).astype(float), refused, absent)
+
+
 def fill(
     program: ms.Program,
     name: str,
     parameter: Parameter,
+    relations: Mapping[str, Table],
     admitted: xr.DataArray | None = None,
 ) -> xr.DataArray:
     """
     The values of *parameter* with its missing rows reading the way *program* declares *name* ``missing:``.
 
     *parameter* is what :meth:`Attached.read` returns, so
-    ``fill(attached.program, name, attached.read(name))`` reads a parameter
-    filled. An ``absent`` row is NaN and a value row that value; an ``int`` or ``bool`` parameter is back at its declared
-    dtype unless a row stays NaN. A ``refused`` row stays NaN too: whether a
-    declaration reads it is for :func:`linopy.spec.evaluator.refuse_holes` to
-    decide. *admitted* is where the parameter's ``where:`` holds: outside it,
-    the parameter is absent and its rows of data are dropped.
+    ``fill(attached.program, name, attached.read(name), attached.relations)``
+    reads a parameter filled. *relations* give the label a reading per label
+    reads by. An ``absent`` row is NaN and a value row that value; an ``int``
+    or ``bool`` parameter is back at its declared dtype unless a row stays
+    NaN. A ``refused`` row stays NaN too: whether a declaration reads it is
+    for :func:`linopy.spec.evaluator.refuse_holes` to decide. *admitted* is
+    where the parameter's ``where:`` holds: outside it, the parameter is
+    absent and its rows of data are dropped.
     """
     arr, present = parameter
     declared = program.parameters[name]
-    missing = declared.missing
-    if missing not in ("refused", "absent") and not bool(present.all()):
-        arr = _with_fill(arr, present, missing, declared.dtype)
+    valued = not all(isinstance(r, str) for r in declared.readings)
+    if valued and not bool(present.all()):
+        value = reading(declared, relations).value
+        arr = _with_fill(arr.where(present, value), declared.dtype)
     if admitted is None:
         return arr
     return arr.where(admitted).transpose(*arr.dims)
 
 
-def _with_fill(
-    arr: xr.DataArray, present: xr.DataArray, value: Any, dtype: str
-) -> xr.DataArray:
-    filled = arr.where(present, value)
-    if dtype in ("int", "bool"):
+def _with_fill(filled: xr.DataArray, dtype: str) -> xr.DataArray:
+    """*filled* at its declared *dtype* where no row stays NaN."""
+    if dtype in ("int", "bool") and not bool(filled.isnull().any()):
         return filled.astype(_EMPTY_DTYPES[dtype])
     return filled
 

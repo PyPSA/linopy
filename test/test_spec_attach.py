@@ -107,7 +107,7 @@ def good() -> dict[str, Any]:
 
 
 def filled(attached: Attached, name: str) -> xr.DataArray:
-    return fill(attached.program, name, attached.read(name))
+    return fill(attached.program, name, attached.read(name), attached.relations)
 
 
 def read_all(

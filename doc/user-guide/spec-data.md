@@ -241,6 +241,19 @@ The parameter's `missing:` decides what a missing row means:
     arithmetic that reads it. A condition reads the row as false.
 - a value, such as `0`, `1`, `.inf` or `false`: the row takes that value
     wherever the parameter is read, a condition included.
+- a reading per label, `{by, fill, otherwise}`: the row takes the reading
+    that `fill:` gives the label a relation column holds at its coordinate,
+    and `otherwise:` (by default `refused`) where `fill:` names no such label
+    or the relation has no row there. Each reading is one of the three above:
+
+    ```yaml
+    sign:
+      dims: [entity]
+      missing:
+        by: component_of[component]
+        fill: { Load: -1, Store: absent }
+        otherwise: 1
+    ```
 
 A parameter with a `where:` is absent wherever its condition is false: the
 rows of data there are dropped, and `missing:` applies only where the
@@ -477,6 +490,9 @@ spec = mathspec.to_spec(Path("dispatch.yaml"))
 latex = mathspec.typeset(spec, "latex")
 line = mathspec.typeset_line(spec, "balance", "latex")
 ```
+
+`mathspec.typeset_symbols(spec, "latex")` returns the symbol `typeset` prints
+for each declared name, to label a plot or a results table with the same math.
 
 In Jupyter, render a line with `IPython.display.Math(line)`. The markdown
 format uses the math delimiters GitHub renders, which Jupyter does not.

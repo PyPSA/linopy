@@ -343,7 +343,9 @@ def _context(
     @functools.cache
     def unmasked(name: str) -> Parameter:
         parameter = raw(name)
-        return Parameter(fill(program, name, parameter), parameter.present)
+        return Parameter(
+            fill(program, name, parameter, attached.relations), parameter.present
+        )
 
     conditions = Context(
         *tables, unmasked, solved=solved, rename=rename, dim_order=dim_order
@@ -354,7 +356,7 @@ def _context(
             return unmasked(name)
         parameter = raw(name)
         inside = admitted(name, conditions)
-        filled = fill(program, name, parameter, inside)
+        filled = fill(program, name, parameter, attached.relations, inside)
         return Parameter(filled, (parameter.present & inside).transpose(*filled.dims))
 
     return Context(
