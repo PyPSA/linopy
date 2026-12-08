@@ -2955,7 +2955,7 @@ class SCIP(Solver[None]):
         if basis_fn:
             logger.warning("Basis not implemented for SCIP")
 
-        if solution_fn:
+        if solution_fn and m.getNSols() > 0:
             try:
                 m.writeSol(m.getBestSol(), filename=path_to_string(solution_fn))
             except FileNotFoundError as err:
@@ -2967,6 +2967,8 @@ class SCIP(Solver[None]):
         status.legacy_status = condition
 
         def get_solver_solution() -> Solution:
+            if m.getNSols() == 0:
+                return Solution()
             objective = m.getObjVal()
             vars_to_ignore = {"quadobjvar", "qmatrixvar", "quadobj", "qmatrix"}
 
