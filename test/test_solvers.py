@@ -143,7 +143,9 @@ def test_highs_primal_feasibility_after_time_limit(
 
     if time_limit is not None:
         assert condition == "time_limit"
-        assert np.isnan(m.objective.value)
+        objective = m.objective.value
+        assert objective is not None
+        assert np.isnan(objective)
         assert m.solver is not None
         assert m.solver.solution is not None
         assert m.solver.solution.primal.size == 0
@@ -167,6 +169,7 @@ def test_highs_time_limit_preserves_feasible_incumbent(
         io_api="direct",
         options={"output_flag": False},
     )
+    assert isinstance(solver, solvers.Highs)
     optimal = solver.solve()
 
     assert optimal.solution is not None
