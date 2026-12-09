@@ -50,8 +50,8 @@ Model.from_spec(Path("dispatch.yaml"), sources)  # reads the file
 `sources` is any `collections.abc.Mapping` keyed by the names the spec
 declares, or an `xarray.Dataset` laid out the way `store=True` writes
 `m.parameters`: its indexes are dimension sources, its data variables
-parameters, and a relation of one key and one value column its value column
-over the key's dimension.
+parameters, and the coordinate `<dimension>.<column>` along a dimension holds
+a member or a mapping of that dimension.
 
 Each kind of data takes exactly one shape for tables and one for grids, and
 anything else is refused with `SpecDataError` naming the shape to pass,
@@ -81,8 +81,11 @@ sources["bus"] = generators["bus"].unique()  # pandas
 sources["bus"] = generators["bus"].unique(maintain_order=True)  # polars
 ```
 
-A dimension is never derived from a relation or a parameter: without a source
+A dimension is never derived from a mapping or a parameter: without a source
 under its name, it is refused.
+
+A dimension that declares mappings takes a table instead, as
+[Mappings](#mappings) describes.
 
 **Parameters.** A parameter source is read for values, aligned onto the
 dimension members. A parameter over dimensions is
@@ -106,28 +109,37 @@ A `Series`, a `dict`, a frame with its labels in the index or with a
 further column is refused; pass `frame.reset_index()` or select the
 columns.
 
-**Relations.** A relation is a table of rows with one column per column its
-entry declares, key and value columns alike, each named after it. Its source is
-a table with exactly those columns. A bare relation (key columns only), several
-key columns and several value columns all arrive this way:
+**Mappings.** A mapping gives each label of a dimension one label of another
+dimension. The dimension that declares it takes one source, its table: a
+column under the dimension's name with one row per label, and one column per
+mapping, named after the mapping. Both readings of the dimension, keyed and
+flat, come from this one table:
 
 ```python
-# cover: {key: {start: t, covered: t}, missing: absent}
-sources["cover"] = pd.DataFrame({"start": [0, 0, 1], "covered": [0, 1, 1]})
-# ends: {key: line, values: {bus0: bus, bus1: bus}}
-sources["ends"] = pd.DataFrame({"line": ["l0"], "bus0": ["b0"], "bus1": ["b1"]})
+# mappings: {line: {bus0: {dim: bus}, bus1: {dim: bus}}}
+sources["line"] = pd.DataFrame(
+    {"line": ["l0", "l1"], "bus0": ["b0", "b1"], "bus1": ["b1", "b2"]}
+)
 ```
 
-Each key tuple takes one row at most, a null in any column is refused, and every
-label must be a member of its column's dimension. Under `missing: refused`
-(the default) every key tuple needs a row.
+Every label in a mapping column must be a label of the target dimension, and
+each label of the dimension takes one row. A null in a mapping column means
+the label maps to nothing. Under `missing: refused` (the default of a
+mapping) a null is refused; declare `missing: absent` on that mapping to
+allow it:
 
-linopy holds a relation as its rows and never lays it out as a grid over its
-key, so a bare relation over two columns of one long dimension stays as small
-as its data. A `sum(..., by=...)` through it joins and groups row by row,
-with mathspec's semantics: an unnamed key column is joined on and kept, and
-`by=` may name a list of columns. `within=` partitions by one value column
-of a relation keyed by the stepped dimension alone.
+```python
+# mappings: {generator: {carrier: {dim: carrier, missing: absent}}}
+sources["generator"] = pd.DataFrame(
+    {"generator": ["g1", "g2"], "carrier": ["gas", None]}
+)
+```
+
+A dimension with mappings and no other column, a list or an index, is refused
+with the table to pass. linopy holds a mapping as one position per row and
+never lays it out as a grid. A `sum(..., by=...)` through it joins and groups
+row by row, with mathspec's semantics: `by=` may name a list of columns.
+`within=` partitions by one mapping of the stepped dimension.
 
 **Multi-dimensions.** A dimension declared `over: [unit, bus]` lists the
 tuples of member labels that exist. Its source is a table with exactly one
@@ -148,15 +160,23 @@ sources["connection"] = pd.DataFrame({"unit": ["u1", "u1"], "bus": ["b1", "b2"]}
 sources["efficiency"] = pd.DataFrame(
     {"unit": ["u1"], "bus": ["b2"], "snapshot": [0], "efficiency": [0.9]}
 )
-# zone_of: {key: connection, values: zone}
-sources["zone_of"] = pd.DataFrame({"unit": ["u1"], "bus": ["b2"], "zone": ["z1"]})
 ```
 
-A parameter or relation table over a multi-dimension carries the member
-columns in its place, and a row at a tuple the dimension does not list is
-refused. A relation column over a multi-dimension has the name of the
-dimension, and no other column of the relation has the name of a member. A
-grid is a `DataArray` stacked over the members with
+A multi-dimension with mappings carries them as further columns of the same
+table, one value per tuple:
+
+```python
+# mappings: {connection: {zone: {dim: zone}}}
+sources["connection"] = pd.DataFrame(
+    {"unit": ["u1", "u1"], "bus": ["b1", "b2"], "zone": ["z1", "z1"]}
+)
+```
+
+A parameter table over a multi-dimension carries the member columns in its
+place, and a row at a tuple the dimension does not list is refused. A mapping
+into a multi-dimension has the name of that dimension, and its table carries
+the target's member columns in its place, so no other column may have the
+name of a member. A grid is a `DataArray` stacked over the members with
 `DataArray.stack(connection=["unit", "bus"])`, or one over `connection` that
 carries the coordinates `connection.unit` and `connection.bus`, as every
 result of a built model does. linopy reads such a grid by its member labels,
@@ -183,9 +203,8 @@ Group a result by a member through its coordinate:
 m.solution["flow"].groupby("connection.unit").sum()
 ```
 
-The dimension is also a relation of its own name, keyed by itself with one
-value column per member, which takes its rows from the labels and reads no
-table. A spec reads a member through it, as the language reference of
+The table of the dimension holds one column per member beside its mappings.
+A spec reads a member or a mapping through it, as the language reference of
 [mathspec](https://mathspec.readthedocs.io) describes:
 
 | Written                                          | Result                                                     |
@@ -193,19 +212,26 @@ table. A spec reads a member through it, as the language reference of
 | `at(capacity, by=connection[unit])`              | the capacity of the unit of each connection                |
 | `sum(flow, over=connection, by=connection[bus])` | the flows of each bus, added over its connections          |
 | `at(flow, by=connection[unit, bus])`             | `flow` spread onto `unit` and `bus`, absent off the tuples |
+| `at(at(price, by=connection[zone]), by=connection[unit, bus])` | the price of each tuple's zone, gathered, then spread onto the members |
 
 A spread builds a grid over every combination of the members. A sum of a
 spread over a member, `sum(at(flow, by=connection[unit, bus]), over=unit)`, is
-built as the sum through the relation that it equals and takes no such grid.
+built as the sum through the table that it equals and takes no such grid.
+
+The members also read the dimension flat, over `unit` and `bus` with
+`where: connection`, and one model may use both readings:
+`sum(flow, over=[unit, bus], by=connection[zone])` over a flat `flow` and
+`sum(flow, over=connection, by=connection[zone])` over a keyed one build the
+same rows.
 
 **Aliases.** A dimension declared `from_region: {alias: region}` has the
 labels of `region` and takes no source; labels given under its key must equal
-those of `region`. It is also the relation `{key: from_region, values: region}`
-that sends each label to itself, and reads no table.
+those of `region`. Its table has the one column `region`, which sends each
+label to itself and reads no source. An alias has no mappings.
 
 !!! note
 
-    A parameter, unlike a relation, is laid out on the full grid of its dimensions once a declaration reads it, so its memory follows the grid, not the rows of its table; `store=True` stores that grid. Reduce sparse data on a large grid before attaching it, e.g. pass `sum(c, over=t)` as its own parameter, summed with pandas.
+    A parameter, unlike a mapping, is laid out on the full grid of its dimensions once a declaration reads it, so its memory follows the grid, not the rows of its table; `store=True` stores that grid. Reduce sparse data on a large grid before attaching it, e.g. pass `sum(c, over=t)` as its own parameter, summed with pandas.
 
 ### Missing rows
 
@@ -242,15 +268,15 @@ The parameter's `missing:` decides what a missing row means:
 - a value, such as `0`, `1`, `.inf` or `false`: the row takes that value
     wherever the parameter is read, a condition included.
 - a reading per label, `{by, fill, otherwise}`: the row takes the reading
-    that `fill:` gives the label a relation column holds at its coordinate,
-    and `otherwise:` (by default `refused`) where `fill:` names no such label
-    or the relation has no row there. Each reading is one of the three above:
+    that `fill:` gives the label a mapping holds at its coordinate, and
+    `otherwise:` (by default `refused`) where `fill:` names no such label or
+    the mapping gives none. Each reading is one of the three above:
 
     ```yaml
     sign:
       dims: [entity]
       missing:
-        by: component_of[component]
+        by: entity[component]
         fill: { Load: -1, Store: absent }
         otherwise: 1
     ```
@@ -362,7 +388,7 @@ variables:
 ## Holes that operators create
 
 Data the sources hold in full can still leave a hole in an expression: an
-operator that reads along a dimension, or through a relation, finds nothing at
+operator that reads along a dimension, or through a mapping, finds nothing at
 some rows. Such a hole is absence, and it behaves as above: outside a sum it
 takes the row with it, also beside other terms, and inside a sum it is a term
 left out. The model builds without an error or a warning, so a spec states
@@ -384,7 +410,7 @@ present `p + q` does not keep it. Pick what the edge means:
     stays: `shift(p, along=s, offset=1, edge=0)` gives `p[0] <= 0` at the
     first `s`.
 - `edge='wrap'` reads from the other end, as on a cyclic horizon. With
-    `within=rel[col]` each group of a relation closes on itself.
+    `within=s[period]` each group of a mapping closes on itself.
 - `where: position(s) > 0` on the constraint keeps the drop and says so in
     the spec. The rows built are the same as without it. For `offset=2` write
     `position(s) >= 2`, for `offset=-1` `position(s) != -1`.
@@ -396,11 +422,10 @@ The other operators read past an edge in their own way:
     A window that holds only absent terms is 0, as a `sum` of them is.
     A member that `within=` places in no group, or one with no width, has
     no window, and the row goes with it.
-    `edge='wrap'` reaches back into the end, `within=rel[col]` stops at each
+    `edge='wrap'` reaches back into the end, `within=s[period]` stops at each
     group's edge.
-- `at(p, by=rel[col])` reads nothing for a member the relation maps nowhere,
-    and the row goes with it. `where: rel` on the constraint names the rows it
-    keeps.
+- `at(p, by=s[period])` reads nothing for a label an `absent` mapping maps
+    nowhere, and the row goes with it.
 - Inside a sum a hole is a term left out, so
     `sum(shift(q, along=s, offset=1), over=s)` builds every row.
 
@@ -413,17 +438,16 @@ masked has no label.
 
 `Model.from_spec` reads the data straight from `sources` and, by default,
 leaves `m.parameters` untouched. With `store=True` it writes the spec's
-parameters and relations into `m.parameters` under their declared names, on
-the dimension members it attached. Nothing else of the spec is kept on the
-model.
+parameters into `m.parameters` under their declared names, on the dimension
+members it attached, and each member and mapping as the coordinate
+`<dimension>.<column>` along its dimension. Nothing else of the spec is kept
+on the model.
 
 The stored parameters are raw: a missing row is a `NaN` hole, and an `int`
-or `bool` parameter with a hole is `float64`. A relation is an array over
-its key dimension, `NaN` where a label is unmapped, so only a relation of one
-key column and one value column is stored. With `store=True`, a bare relation
-or one with several key or value columns raises `SpecDataError` before
-anything is written; build with `store=False` and keep the sources, to
-rebuild from and to pass as `evaluate(spec, m, sources=...)`.
+or `bool` parameter with a hole is `float64`. A mapping holds the label it
+gives each row, `NaN` where an `absent` mapping gives none. A mapping into a
+multi-dimension holds the position of the target tuple. Every dimension
+stores, so a rebuild from `m.parameters` needs no other source.
 
 Editing `m.parameters` does not change the model: bounds, coefficients and
 right-hand sides were fixed when the model was built. `evaluate(spec, m)`
