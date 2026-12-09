@@ -114,7 +114,7 @@ def test_a_sum_over_a_member_of_a_spread_takes_no_grid(sparse: pd.DataFrame) -> 
 BUSES = pd.Index([f"b{i}" for i in range(400)], name="b")
 JOINED = """
 dimensions: {t: {dtype: int}, g: {}, b: {}}
-relations: {gen_bus: {key: g, values: b}}
+mappings: {g: {b: {dim: b}}}
 parameters: {c: {dims: [g]}, d: {dims: [b]}}
 variables: {x: {dims: [g, t], bounds: {lower: 0, upper: 1}}}
 expressions:
@@ -129,12 +129,12 @@ objective: {sense: minimize, expression: "sum(x)"}
     [
         pytest.param(
             "{dims: [b, t], where: \"b != 'b0' and t >= 0\", "
-            'expression: "sum(rated, over=g, by=gen_bus[b]) <= 1"}',
+            'expression: "sum(rated, over=g, by=g[b]) <= 1"}',
             id="grouped-sum",
         ),
         pytest.param(
             "{dims: [g, t], where: \"g != 'g0' and t >= 0\", "
-            'expression: "x <= at(rating, by=gen_bus[b])"}',
+            'expression: "x <= at(rating, by=g[b])"}',
             id="lookup",
         ),
     ],
@@ -146,9 +146,8 @@ def test_a_join_checks_its_operand_rows_without_the_dims_it_adds(
     t = T[:50]
     sources = {
         "t": t,
-        "g": G,
+        "g": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
         "b": BUSES,
-        "gen_bus": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
         "c": pd.DataFrame({"g": G, "c": 1.0}),
         "d": pd.DataFrame({"b": BUSES, "d": 1.0}),
     }

@@ -35,7 +35,7 @@ def shown(labels: Sequence[Any], limit: int = 5) -> str:
 
 
 def spelled(dim: str, label: Any, tuples: Tuples) -> Any:
-    """*label* along *dim*, a position along a dimension with members as the tuple of member labels it stands for, read off the relation *tuples* holds for it."""
+    """*label* along *dim*, a position along a dimension with members as the tuple of member labels it stands for, read off the table *tuples* holds for it."""
     return tuples[dim].tuple_at(label) if dim in tuples else label
 
 

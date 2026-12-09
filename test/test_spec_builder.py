@@ -65,7 +65,7 @@ REFUSED: dict[str, tuple[type[Exception], str]] = {
     ),
     "pypsa.yaml": (
         SpecDataError,
-        "the synthetic data breaks Link_output_delay_under_uniform_weighting",
+        "the synthetic data breaks Generator_marginal_cost_curve_on_a_fixed_build",
     ),
 }
 
@@ -317,7 +317,7 @@ def test_a_named_expression_reading_a_refused_row_is_refused_by_build_and_evalua
 GROUPS = pd.Index(["p", "q"], name="s")
 ABSENT_SPEC: dict[str, Any] = {
     "dimensions": {"t": {"dtype": "int", "ordered": True}, "s": {"dtype": "str"}},
-    "relations": {"grp": {"key": "t", "values": "s"}},
+    "mappings": {"t": {"s": {"dim": "s"}}},
     "parameters": {
         "a": {"dims": ["t"], "missing": "absent"},
         "z": {"dims": ["s"], "missing": "absent"},
@@ -326,9 +326,8 @@ ABSENT_SPEC: dict[str, Any] = {
     "objective": {"sense": "maximize", "expression": "sum(x)"},
 }
 ABSENT_DATA: dict[str, Any] = {
-    "t": T,
+    "t": pd.DataFrame({"t": T, "s": ["p", "p", "q"]}),
     "s": GROUPS,
-    "grp": pd.DataFrame({"t": T, "s": ["p", "p", "q"]}),
     "a": xr.DataArray([2.0, 3.0], coords=[T[1:]]),
     "z": xr.DataArray([5.0], coords=[GROUPS[1:]]),
 }
@@ -348,7 +347,7 @@ def absent_row(expression: str) -> dict[str, Any]:
         pytest.param("x / a <= 1", [1, 2], id="divisor"),
         pytest.param("x <= a", [1, 2], id="constant-side"),
         pytest.param("x <= shift(a, along=t, offset=1, edge=0)", [0, 2], id="shift"),
-        pytest.param("x <= at(z, by=grp[s])", [2], id="at"),
+        pytest.param("x <= at(z, by=t[s])", [2], id="at"),
     ],
 )
 def test_an_absent_row_masks_the_row_it_reaches(
@@ -814,8 +813,8 @@ def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() 
         Model.from_spec(spec, ZERO_AT_0)
 
 
-SUCC = {"relations": {"succ": {"key": "t", "values": {"u": "t"}}}}
-SUCC_DATA = {**ZERO_AT_0, "succ": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
+SUCC = {"mappings": {"t": {"u": {"dim": "t"}}}}
+SUCC_DATA = {**ZERO_AT_0, "t": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
 
 
 @pytest.mark.parametrize(
@@ -823,7 +822,7 @@ SUCC_DATA = {**ZERO_AT_0, "succ": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
     [
         pytest.param("x <= shift(a / b, along=t, offset=1, edge=0)", id="shift"),
         pytest.param("x <= sum_back(a / b, along=t, window=2)", id="window"),
-        pytest.param("x <= at(a / b, by=succ[u])", id="lookup"),
+        pytest.param("x <= at(a / b, by=t[u])", id="lookup"),
         pytest.param("x <= sum(a / b, over=t)", id="sum"),
         pytest.param("shift(a / b * x, along=t, offset=1, edge=0) <= 1", id="term"),
     ],
@@ -859,7 +858,7 @@ def test_a_where_guards_what_a_row_reads_at_its_own_coordinate(
     "when",
     [
         pytest.param("shift(a / b > 0.1, along=t, offset=1)", id="shift"),
-        pytest.param("at(a / b > 0.1, by=succ[u])", id="lookup"),
+        pytest.param("at(a / b > 0.1, by=t[u])", id="lookup"),
         pytest.param("count(a / b > 0.1, over=t) >= 1", id="count"),
     ],
 )
@@ -901,7 +900,7 @@ def test_a_where_does_not_guard_a_shift_summed_over_an_empty_dimension() -> None
         pytest.param(
             "x <= shift(a / b, along=t, offset=1, edge=0)", [0.0, 0.5, 0.5], id="shift"
         ),
-        pytest.param("x <= at(a / b, by=lag[u])", [0.5, 0.5, 0.5], id="lookup"),
+        pytest.param("x <= at(a / b, by=t[u])", [0.5, 0.5, 0.5], id="lookup"),
     ],
 )
 def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
@@ -912,17 +911,15 @@ def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
     spec = with_(
         quotient(""),
         dimensions={"s": {"dtype": "str"}},
-        relations={"lag": {"key": ["t", "s"], "values": {"u": "t"}}},
+        mappings={"t": {"u": {"dim": "t"}}},
         parameters={"a": {"dims": ["t", "s"]}, "b": {"dims": ["t", "s"]}},
         variables={"x": {"dims": ["t", "s"], "bounds": {"lower": 0, "upper": 10}}},
         constraints={"row": row},
         objective={"sense": "minimize", "expression": "sum(x, over=[t, s])"},
     )
-    lag = {"t": [0, 0, 1, 1, 2, 2], "s": ["p", "q"] * 3, "u": [0, 0, 0, 0, 1, 1]}
     data = {
-        "t": T,
+        "t": pd.DataFrame({"t": T, "u": [0, 0, 1]}),
         "s": GROUPS,
-        "lag": pd.DataFrame(lag),
         "a": xr.DataArray(np.ones((3, 2)), coords=[T, GROUPS]),
         "b": xr.DataArray([[0.0, 2.0]] * 3, coords=[T, GROUPS]),
     }
@@ -1115,12 +1112,12 @@ PER_LABEL: dict[str, Any] = {
         "kind": {"dtype": "str", "one_of": ["Gen", "Load", "Store"]},
         "e": {"dtype": "str"},
     },
-    "relations": {"kind_of": {"key": "e", "values": "kind", "missing": "absent"}},
+    "mappings": {"e": {"kind": {"dim": "kind", "missing": "absent"}}},
     "parameters": {
         "sign": {
             "dims": ["e"],
             "missing": {
-                "by": "kind_of[kind]",
+                "by": "e[kind]",
                 "fill": {"Load": -1, "Store": "absent"},
                 "otherwise": "refused",
             },
@@ -1128,7 +1125,7 @@ PER_LABEL: dict[str, Any] = {
         "step": {
             "dims": ["e"],
             "dtype": "int",
-            "missing": {"by": "kind_of[kind]", "fill": {"Load": 2}, "otherwise": 0},
+            "missing": {"by": "e[kind]", "fill": {"Load": 2}, "otherwise": 0},
         },
     },
     "variables": {"x": {"dims": ["e"], "bounds": {"lower": 0, "upper": 1}}},
@@ -1137,8 +1134,9 @@ PER_LABEL: dict[str, Any] = {
 }
 PER_LABEL_DATA: dict[str, Any] = {
     "kind": ["Gen", "Load", "Store"],
-    "e": ["g", "l", "s", "u"],
-    "kind_of": pd.DataFrame({"e": ["g", "l", "s"], "kind": ["Gen", "Load", "Store"]}),
+    "e": pd.DataFrame(
+        {"e": ["g", "l", "s", "u"], "kind": ["Gen", "Load", "Store", None]}
+    ),
     "step": pd.DataFrame({"e": ["g"], "step": [5]}),
 }
 
@@ -1195,7 +1193,7 @@ def test_a_shift_amount_reads_the_fill_of_its_label() -> None:
             "lead": {
                 "dims": ["e"],
                 "dtype": "int",
-                "missing": {"by": "kind_of[kind]", "fill": {"Load": 1}},
+                "missing": {"by": "e[kind]", "fill": {"Load": 1}},
             },
             "on": {"dims": ["e"], "dtype": "bool", "missing": False},
         },
@@ -1869,9 +1867,9 @@ def test_a_spec_built_again_from_its_kept_program_builds_the_same_model() -> Non
 ZONED = pd.date_range("2030-01-01", periods=3, freq="h", tz="Europe/Berlin", name="b")
 ZONED_SPEC: dict[str, Any] = {
     "dimensions": {"g": {}, "b": {"dtype": "datetime"}, "p": {}},
-    "relations": {
-        "gen_bus": {"key": "g", "values": "b", "missing": "absent"},
-        "period_of": {"key": "b", "values": "p"},
+    "mappings": {
+        "g": {"b": {"dim": "b", "missing": "absent"}},
+        "b": {"p": {"dim": "p"}},
     },
     "parameters": {"price": {"dims": ["b"]}},
     "variables": {
@@ -1879,9 +1877,9 @@ ZONED_SPEC: dict[str, Any] = {
         "y": {"dims": ["b"], "bounds": {"lower": 0}},
     },
     "constraints": {
-        "k": {"dims": ["g"], "expression": "x <= at(price, by=gen_bus[b])"},
-        "s": {"dims": ["b"], "expression": "sum(x, over=g, by=gen_bus[b]) <= 10"},
-        "q": {"dims": ["p"], "expression": "sum(y, over=b, by=period_of[p]) <= 1"},
+        "k": {"dims": ["g"], "expression": "x <= at(price, by=g[b])"},
+        "s": {"dims": ["b"], "expression": "sum(x, over=g, by=g[b]) <= 10"},
+        "q": {"dims": ["p"], "expression": "sum(y, over=b, by=b[p]) <= 1"},
     },
     "objective": {"sense": "maximize", "expression": "sum(x) + sum(y)"},
 }
@@ -1889,21 +1887,19 @@ ZONED_SPEC: dict[str, Any] = {
 
 def zoned_sources(zone: str, convert: Any) -> dict[str, Any]:
     labels = ZONED.tz_convert(zone)
-    gen_bus = pd.DataFrame({"g": ["w", "s", "v"], "b": labels[[2, 0, 1]]})
-    period_of = pd.DataFrame({"b": labels, "p": ["e", "e", "l"]})
+    g = pd.DataFrame({"g": ["w", "s", "v"], "b": labels[[2, 0, 1]]})
+    b = pd.DataFrame({"b": ZONED, "p": ["e", "e", "l"]})
     return {
-        "g": ["w", "s", "v"],
-        "b": ZONED,
+        "g": convert(g),
+        "b": convert(b),
         "p": ["e", "l"],
         "price": pd.DataFrame({"b": ZONED, "price": [1.0, 2.0, 3.0]}),
-        "gen_bus": convert(gen_bus),
-        "period_of": convert(period_of),
     }
 
 
 @pytest.mark.parametrize("zone", ["Europe/Berlin", "UTC"])
 @pytest.mark.parametrize("lib", ["pandas", "polars"])
-def test_tz_aware_relation_labels_build_the_model_of_their_instants(
+def test_tz_aware_mapping_labels_build_the_model_of_their_instants(
     lib: str, zone: str
 ) -> None:
     convert = pl.from_pandas if lib == "polars" else (lambda f: f)

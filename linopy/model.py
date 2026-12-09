@@ -521,16 +521,19 @@ class Model:
         sources : mapping or xarray.Dataset
             Data keyed by declared name. A dimension is a flat sequence of
             unique labels, or a table with one column named for it. A
+            dimension with mappings is a table with that column and one
+            column per mapping, a null where an ``absent`` mapping gives no
+            label. A
             parameter is a pandas or polars ``DataFrame`` with exactly one
             column per dimension and its values under its own name, a ``DataArray`` over its dimensions, or one number if
-            it has none. A relation is a pandas or polars ``DataFrame`` with
-            exactly its declared columns. A table exporting the Arrow stream
+            it has none. A table exporting the Arrow stream
             interface, e.g. a pyarrow Table or a DuckDB relation, is read into
             polars once. See :doc:`spec-data`.
         store : bool, default False
             Write the spec's parameters, unfilled with a missing row a NaN
-            hole, and its relations into ``model.parameters`` under their
-            declared names. They travel with the model through netcdf, and
+            hole, into ``model.parameters`` under their declared names, and
+            each member and mapping as the coordinate ``<dimension>.<column>``
+            along its dimension. They travel with the model through netcdf, and
             ``Model.from_spec(spec, model.parameters, store=True)`` rebuilds
             the model from them, edits included. An edit reaches the
             variables, constraints and objective only on that rebuild, while

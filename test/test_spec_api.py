@@ -371,14 +371,14 @@ def test_aliasing_a_named_expression_leaves_the_original_named() -> None:
 def test_from_spec_stores_parameters_only_when_asked(store: bool) -> None:
     m = Model.from_spec(WHERE_SPEC, WHERE_DATA, store=store)
     program = lower(WHERE_SPEC)
-    names = {*program.parameters, *program.relations} if store else set()
+    names = set(program.parameters) if store else set()
     assert set(m.parameters.data_vars) == names
 
 
-def test_from_spec_stores_raw_parameters_and_relations() -> None:
+def test_from_spec_stores_raw_parameters_and_mappings() -> None:
     m = Model.from_spec(WHERE_SPEC, WHERE_DATA, store=True)
-    for name in ("cost", "season_of"):
-        assert m.parameters[name].isnull().values.tolist() == [False] * 3 + [True]
+    for stored in (m.parameters["cost"], m.parameters.coords["t.s"]):
+        assert stored.isnull().values.tolist() == [False] * 3 + [True]
 
 
 def test_a_missing_parameter_is_refused() -> None:

@@ -49,11 +49,11 @@ from test_spec_builder import (  # noqa: E402
     zoned_sources,
 )
 from test_spec_operators import (  # noqa: E402
+    JOIN_SUMS,
     OPERATOR_DATA,
-    RELATION_DATA,
-    RELATION_SUMS,
+    TABLE_DATA,
     operator_spec,
-    relations_spec,
+    tables_spec,
 )
 
 from linopy import LinearExpression, Model, QuadraticExpression  # noqa: E402
@@ -123,8 +123,8 @@ PROGRAMS: dict[str, tuple[Any, dict[str, Any]]] = {
         {**CURVE_DATA, "bp_x": RAGGED_X, "bp_y": RAGGED_Y},
     ),
     "operators": (operator_spec(), OPERATOR_DATA),
-    "relations": (relations_spec(), RELATION_DATA),
-    **{f"relation-sum-{k}": v for k, v in RELATION_SUMS.items()},
+    "tables": (tables_spec(), TABLE_DATA),
+    **{f"join-sum-{k}": v for k, v in JOIN_SUMS.items()},
     "sparse": (SPARSE_SPEC, SPARSE_DATA),
     "named-expression": (NAMED_WX, SPARSE_DATA),
     "beside-a-vacated-shift": (BESIDE_A_VACATED_SHIFT, SPARSE_DATA),
@@ -159,9 +159,8 @@ Q = xr.DataArray(
 )
 DATA: dict[str, Any] = {
     "t": TT,
-    "e": E,
+    "e": pd.DataFrame({"e": E, "g": ["north", "north", "south"]}),
     "g": G,
-    "group_of": pd.DataFrame({"e": E, "g": ["north", "north", "south"]}),
     "p": xr.DataArray([2.0, 4.0, 8.0], coords=[E]),
     "q": Q,
     "r": Q.where(Q != 0, np.inf).fillna(1.0),
@@ -178,7 +177,7 @@ def row(dims: list[str], expression: str) -> dict[str, Any]:
             "e": {"dtype": "str"},
             "g": {"dtype": "str"},
         },
-        "relations": {"group_of": {"key": "e", "values": "g"}},
+        "mappings": {"e": {"g": {"dim": "g"}}},
         "parameters": {
             "p": {"dims": ["e"]},
             "q": {"dims": ["e", "t"], "missing": "absent"},
@@ -204,27 +203,27 @@ ROWS: dict[str, tuple[list[str], str]] = {
     "a-factor-over-a-dimension-the-term-lacks": (["e", "t"], "q * x + y <= 1"),
     "a-factor-with-a-hole-summed": (["e"], "sum(q * y + 1, over=t) <= 1"),
     "a-sum-over-everything": ([], "sum(p * y) <= 1"),
-    "a-grouped-sum": (["g", "t"], "sum(p * y, over=e, by=group_of[g]) + z <= 1"),
+    "a-grouped-sum": (["g", "t"], "sum(p * y, over=e, by=e[g]) + z <= 1"),
     "a-grouped-sum-of-a-broadcast-term": (
         ["g", "t"],
-        "sum(x + q, over=e, by=group_of[g]) + z <= 1",
+        "sum(x + q, over=e, by=e[g]) + z <= 1",
     ),
-    "a-lookup-of-a-term": (["e", "t"], "y <= at(2 * z, by=group_of[g])"),
+    "a-lookup-of-a-term": (["e", "t"], "y <= at(2 * z, by=e[g])"),
     "a-lookup-of-data-beside-a-term": (
         ["e"],
-        "sum(u * at(w, by=group_of[g]), over=t) <= 1",
+        "sum(u * at(w, by=e[g]), over=t) <= 1",
     ),
     "a-lookup-of-data-beside-a-term-and-a-constant": (
         ["e"],
-        "sum((y + 1) * at(w, by=group_of[g]), over=t) <= 1",
+        "sum((y + 1) * at(w, by=e[g]), over=t) <= 1",
     ),
     "a-lookup-of-a-term-with-a-constant": (
         ["e", "t"],
-        "y <= at(2 * z + 1, by=group_of[g])",
+        "y <= at(2 * z + 1, by=e[g])",
     ),
     "a-lookup-of-data-summed-over-the-key": (
         ["t"],
-        "sum(u * at(w, by=group_of[g]), over=e) + sum(z, over=g) <= 1",
+        "sum(u * at(w, by=e[g]), over=e) + sum(z, over=g) <= 1",
     ),
     "a-shift": (["e", "t"], "y - shift(y, along=t, offset=1) <= 1"),
     "a-shift-with-an-edge-value": (
@@ -235,7 +234,7 @@ ROWS: dict[str, tuple[list[str], str]] = {
         ["e", "t"],
         "y <= shift(p * x + y, along=t, offset=1, edge='wrap')",
     ),
-    "a-lookup-of-a-term-over-the-key": (["e", "t"], "at(z + x, by=group_of[g]) <= 1"),
+    "a-lookup-of-a-term-over-the-key": (["e", "t"], "at(z + x, by=e[g]) <= 1"),
 }
 
 
@@ -256,15 +255,15 @@ def test_a_row_from_term_tables_is_the_row_the_eager_path_builds(
 ZONED_TERMS = with_(
     ZONED_SPEC,
     constraints={
-        "k": {"dims": ["g"], "expression": "at(price, by=gen_bus[b]) * x <= 1"},
-        "s": {"dims": ["b"], "expression": "sum(x + 1, over=g, by=gen_bus[b]) <= 10"},
-        "q": {"dims": ["g"], "expression": "at(y, by=gen_bus[b]) <= 1"},
+        "k": {"dims": ["g"], "expression": "at(price, by=g[b]) * x <= 1"},
+        "s": {"dims": ["b"], "expression": "sum(x + 1, over=g, by=g[b]) <= 10"},
+        "q": {"dims": ["g"], "expression": "at(y, by=g[b]) <= 1"},
     },
 )
 
 
 @pytest.mark.parametrize("lib", ["pandas", "polars"])
-def test_tz_aware_relation_labels_build_on_the_term_path(
+def test_tz_aware_mapping_labels_build_on_the_term_path(
     tables: list[terms.Table], lib: str
 ) -> None:
     convert = pl.from_pandas if lib == "polars" else (lambda f: f)
