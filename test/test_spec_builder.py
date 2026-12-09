@@ -85,6 +85,7 @@ EXAMPLES = (
         glob.glob(f"{EXAMPLES_DIR}/*.yaml")
         + glob.glob(f"{EXAMPLES_DIR}/operators/*.yaml")
         + glob.glob(f"{EXAMPLES_DIR}/ports/*.yaml")
+        + glob.glob(f"{EXAMPLES_DIR}/times/*.yaml")
     )
     if EXAMPLES_DIR
     else []
@@ -99,6 +100,158 @@ def test_every_mathspec_example_builds_and_solves(path: Path) -> None:
     m = solved(path, synthetic_sources(path), store=False)
     assert set(m.variables) == set(program.variables)
     assert m.termination_condition in ("optimal", "infeasible")
+
+
+UNIT = pd.Index(["u1", "u2"], name="unit")
+PORT = pd.Index(["p1", "p2"], name="port")
+BUSES = pd.Index(["b1", "b2"], name="bus")
+PERIOD = pd.Index([0, 1, 2], name="period")
+CONNECTION = pd.DataFrame(
+    {"unit": ["u1", "u1", "u2"], "port": ["p1", "p2", "p1"], "bus": ["b1", "b2", "b2"]}
+)
+ACTIVE = pd.DataFrame(
+    {"unit": ["u1", "u1", "u1", "u2", "u2"], "period": [0, 1, 2, 1, 2]}
+)
+CAPACITY = xr.DataArray([4.0, 3.0], coords=[UNIT])
+RAMP = xr.DataArray([3.0, 3.0], coords=[UNIT])
+LOAD = xr.DataArray([[1.0, 2.0, 2.0], [1.0, 1.0, 2.0]], coords=[BUSES, PERIOD])
+HALF = pd.DataFrame({"unit": "u1", "port": "p2", "period": PERIOD, "efficiency": 0.5})
+
+
+def _flags(rows: pd.DataFrame, *coords: pd.Index) -> xr.DataArray:
+    """True at the combinations *rows* lists, false elsewhere on *coords*."""
+    names = [c.name for c in coords]
+    listed = pd.MultiIndex.from_frame(rows[names])
+    full = pd.MultiIndex.from_product(coords)
+    return xr.DataArray(
+        full.isin(listed).reshape([len(c) for c in coords]), coords=coords
+    )
+
+
+def _plain_sparse() -> Model:
+    """``sparse.yaml`` written by hand in linopy."""
+    m = Model()
+    linked = _flags(CONNECTION, UNIT, PORT)
+    output = m.add_variables(
+        0, coords=[UNIT, PERIOD], name="output", mask=_flags(ACTIVE, UNIT, PERIOD)
+    )
+    flow = m.add_variables(0, coords=[UNIT, PORT, PERIOD], name="flow", mask=linked)
+    m.add_constraints(flow <= CAPACITY, name="port_limit")
+    m.add_constraints(flow.sum("port") == output, name="split")
+    m.add_constraints(output - output.shift(period=1) <= RAMP, name="ramp_up")
+    feeds = xr.concat(
+        [_flags(CONNECTION[CONNECTION.bus == b], UNIT, PORT) for b in BUSES], BUSES
+    )
+    efficiency = xr.where(
+        (flow.coords["unit"] == "u1") & (flow.coords["port"] == "p2"), 0.5, 1.0
+    )
+    delivered = (feeds * efficiency * flow).sum(["unit", "port"])
+    m.add_constraints(delivered >= LOAD, name="balance")
+    m.add_objective(output.sum())
+    return m
+
+
+@needs_examples
+def test_the_sparse_example_solves_to_its_plain_linopy_model() -> None:
+    data = {
+        "unit": UNIT,
+        "port": PORT,
+        "bus": BUSES,
+        "period": PERIOD,
+        "connection": CONNECTION,
+        "active": ACTIVE,
+        "efficiency": HALF,
+        "capacity": CAPACITY,
+        "ramp": RAMP,
+        "load": LOAD,
+    }
+    m = solved(Path(EXAMPLES_DIR or "", "sparse.yaml"), data)
+    plain = _plain_sparse()
+    plain.solve(solver_name="highs", output_flag=False)
+    assert m.objective.value == pytest.approx(plain.objective.value) == 8.0
+    xr.testing.assert_allclose(m.solution["output"], plain.solution["output"].T)
+
+
+def maintenance_spec() -> dict[str, Any]:
+    """``pypsa/generator_maintenance.yaml`` with what it reads under ``given:`` declared, and an objective."""
+    raw = yaml.safe_load(
+        Path(EXAMPLES_DIR or "", "pypsa/generator_maintenance.yaml").read_text()
+    )
+    given = raw.pop("given")
+    raw["parameters"].update(given["parameters"])
+    bounded = {"bounds": {"lower": 0, "upper": 10}}
+    raw["variables"].update(
+        {k: {**v, **bounded} for k, v in given["variables"].items()}
+    )
+    committed = {"condition": "Generator_committable AND Generator_active"}
+    raw["conditions"]["Generator_committed"] = committed
+    raw["objective"] = {
+        "sense": "minimize",
+        "expression": "sum(Generator_maintenance_capacity)",
+    }
+    return raw
+
+
+def maintenance_data() -> dict[str, Any]:
+    """One maintainable generator ``g1`` beside one that is not, an event of two snapshots due."""
+    snapshot = pd.date_range("2030-01-01", periods=4, freq="h", name="snapshot")
+    generator = pd.Index(["g1", "g2"], name="generator")
+    scenario = pd.Index(["s"], name="scenario")
+    starts = [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2), (2, 3), (3, 3)]
+    cover = pd.DataFrame(
+        {
+            "scenario": "s",
+            "generator": "g1",
+            "start": snapshot[[a for a, _ in starts]],
+            "snapshot": snapshot[[b for _, b in starts]],
+        }
+    )
+    by_generator = {
+        "Generator_maintainable": [True, False],
+        "Generator_p_nom_extendable": [True, False],
+        "Generator_committable": [False, False],
+        "Generator_p_nom_mod": [0.0, 0.0],
+    }
+    over_scenario = {
+        "Generator_maintenance_pu": 1.0,
+        "Generator_maintenance_events": 1,
+        "Generator_maintenance_duration": 2.0,
+        "Generator_modules_installed": 0.0,
+        "Generator_p_nom_min": 1.0,
+        "Generator_p_nom_max": 5.0,
+    }
+    blocked = xr.DataArray(
+        [[[False, False, False, True]] * 2], coords=[scenario, generator, snapshot]
+    )
+    return {
+        "scenario": scenario,
+        "snapshot": snapshot,
+        "generator": generator,
+        "Generator_maintenance_cover": cover,
+        **{k: xr.DataArray(v, coords=[generator]) for k, v in by_generator.items()},
+        **{
+            k: xr.DataArray([[v] * 2], coords=[scenario, generator])
+            for k, v in over_scenario.items()
+        },
+        "Generator_maintenance_start_blocked": blocked,
+        "Generator_active": xr.DataArray(
+            np.ones((4, 2), bool), coords=[snapshot, generator]
+        ),
+        "snapshot_weightings_generators": xr.DataArray(np.ones(4), coords=[snapshot]),
+    }
+
+
+@needs_examples
+def test_the_generator_maintenance_example_takes_one_event_off_its_build() -> None:
+    spec = maintenance_spec()
+    built = Model.from_spec(spec, maintenance_data(), store=True)
+    assert_model_equal(Model.from_spec(spec, built.parameters, store=True), built)
+    m = solved(spec, maintenance_data())
+    assert m.objective.value == pytest.approx(2.0), (
+        "two snapshots in maintenance, the floor of 1 off each"
+    )
+    maintained = m.solution["Generator_maintenance"].sel(scenario="s", generator="g1")
+    assert maintained.values.tolist() in ([1, 1, 0, 0], [0, 1, 1, 0], [0, 0, 1, 1])
 
 
 def test_the_dispatch_example_solves_and_its_expressions_fold() -> None:
