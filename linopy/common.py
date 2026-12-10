@@ -606,15 +606,34 @@ def align_lines_by_delimiter(lines: list[str], delimiter: str | list[str]) -> li
     return formatted_lines
 
 
-def index_level_coords(ds: Dataset, dim: Hashable) -> list[str]:
+def index_level_coords(ds: Dataset | DataArray, dim: Hashable) -> list[str]:
     """
-    Auxiliary (non-dimension) coords aligned solely to ``dim``, its levels.
+    Auxiliary (non-dimension) coords aligned solely to ``dim`` that act as its
+    levels, i.e. that jointly identify every position along ``dim`` — as the
+    levels of a decomposed ``pd.MultiIndex`` do.
+
+    Aux coords with repeated values merely annotate ``dim`` (e.g. the ``week``
+    that ``.sel(week=day_to_week)`` leaves along ``day``) and cannot stand in
+    for its index, so none are returned and ``dim`` keeps its own labels.
     """
-    return [
+    names = [
         str(name)
         for name, coord in ds.coords.items()
         if name != dim and coord.dims == (dim,)
     ]
+    if not names:
+        return names
+    if len(names) == 1:
+        index = pd.Index(ds.coords[names[0]].values)
+    else:
+        index = pd.MultiIndex.from_arrays([ds.coords[n].values for n in names])
+    return names if index.is_unique else []
+
+
+def _dim_index(ds: Dataset | DataArray, dim: Hashable) -> pd.Index:
+    """The index of ``dim``, or its positions if it has none."""
+    index = ds.indexes.get(dim)
+    return pd.RangeIndex(ds.sizes[dim]) if index is None else index
 
 
 def get_dims_with_index_levels(
@@ -636,20 +655,29 @@ def get_dims_with_index_levels(
     ]
 
 
-def label_coord(obj: Any, dims: Sequence[Hashable], index: Sequence[int]) -> dict:
+def label_coord(
+    obj: Any,
+    dims: Sequence[Hashable],
+    index: Sequence[int],
+    levels: Sequence[list[str]] | None = None,
+) -> dict:
     """
     Identifying coordinate for a single flat position, per dimension:
     several aux levels stack into a tuple, one level is its bare value.
+
+    ``levels`` may pass the per-dim ``index_level_coords`` precomputed, to
+    spare repeated lookups the uniqueness check.
     """
+    if levels is None:
+        levels = [index_level_coords(obj, dim) for dim in dims]
     coord = {}
-    for dim, i in zip(dims, index):
-        levels = index_level_coords(obj, dim)
-        if len(levels) > 1:
-            coord[dim] = tuple(obj.coords[level].values[i] for level in levels)
-        elif len(levels) == 1:
-            coord[dim] = obj.coords[levels[0]].values[i]
+    for dim, i, dim_levels in zip(dims, index, levels):
+        if len(dim_levels) > 1:
+            coord[dim] = tuple(obj.coords[level].values[i] for level in dim_levels)
+        elif len(dim_levels) == 1:
+            coord[dim] = obj.coords[dim_levels[0]].values[i]
         else:
-            coord[dim] = obj.indexes[dim][i]
+            coord[dim] = _dim_index(obj, dim)[i]
     return coord
 
 
@@ -667,7 +695,7 @@ def get_printout_labels(ds: Dataset, dims: Sequence[Hashable]) -> list[Any]:
         elif len(levels) == 1:
             labels.append(ds[levels[0]].values)
         else:
-            labels.append(ds.indexes[dim])
+            labels.append(_dim_index(ds, dim))
     return labels
 
 
@@ -685,13 +713,15 @@ class LabelPositionIndex:
         where val has .labels and .range attributes.
     """
 
-    __slots__ = ("_starts", "_names", "_obj", "_built")
+    __slots__ = ("_starts", "_names", "_obj", "_built", "_levels")
 
     def __init__(self, obj: Any) -> None:
         self._obj = obj
         self._starts: np.ndarray | None = None
         self._names: list[str] | None = None
         self._built = False
+        # per-container index levels of each dim, see ``index_level_coords``
+        self._levels: dict[str, list[list[str]]] = {}
 
     def _build_index(self) -> None:
         """Build the sorted index of label ranges."""
@@ -714,6 +744,7 @@ class LabelPositionIndex:
         self._built = False
         self._starts = None
         self._names = None
+        self._levels = {}
 
     def find_single(self, value: int) -> tuple[str, dict] | tuple[None, None]:
         """Find the name and coordinates for a single label value."""
@@ -753,7 +784,11 @@ class LabelPositionIndex:
 
         labels = val.labels
         index = np.unravel_index(value - start, labels.shape)
-        coord = label_coord(labels, labels.dims, index)
+        levels = self._levels.get(name)
+        if levels is None:
+            levels = [index_level_coords(labels, dim) for dim in labels.dims]
+            self._levels[name] = levels
+        coord = label_coord(labels, labels.dims, index, levels)
         return name, coord, index
 
 

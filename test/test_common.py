@@ -205,15 +205,26 @@ def test_get_printout_labels() -> None:
     multi = get_printout_labels(flat, ["node"])[0]
     assert multi == [("a", 1), ("a", 2), ("b", 1), ("b", 2)]
 
-    single = flat.drop_vars("tech")
-    assert list(get_printout_labels(single, ["node"])[0]) == ["a", "a", "b", "b"]
+    single = flat.drop_vars("tech").assign_coords(region=("node", list("abcd")))
+    assert list(get_printout_labels(single, ["node"])[0]) == ["a", "b", "c", "d"]
+
+    # aux coords with repeated values do not identify the dim, its index does
+    annotated = xr.Dataset(coords={"day": [10, 11, 12, 13]}).assign_coords(
+        week=("day", ["w1", "w1", "w2", "w2"])
+    )
+    assert list(get_printout_labels(annotated, ["day"])[0]) == [10, 11, 12, 13]
+    assert get_dims_with_index_levels(annotated) == ["day"]
+
+    # without an index the positions label the dim
+    non_unique = flat.drop_vars("tech")
+    assert list(get_printout_labels(non_unique, ["node"])[0]) == [0, 1, 2, 3]
 
 
 def test_label_coord() -> None:
     mi = pd.MultiIndex.from_product([["a", "b"], [1, 2]], names=["region", "tech"])
     flat = xr.DataArray(np.zeros(4), coords=[mi], dims=["node"]).reset_index("node")
     assert label_coord(flat, ["node"], [2]) == {"node": ("b", 1)}
-    assert label_coord(flat.drop_vars("tech"), ["node"], [2]) == {"node": "b"}
+    assert label_coord(flat.drop_vars("tech"), ["node"], [2]) == {"node": 2}
 
     plain = xr.DataArray(np.zeros(3), coords=[pd.Index([10, 20, 30], name="t")])
     assert label_coord(plain, ["t"], [1]) == {"t": 20}
