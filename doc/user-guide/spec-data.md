@@ -85,7 +85,7 @@ A dimension is never derived from a mapping or a parameter: without a source
 under its name, it is refused.
 
 A dimension that declares mappings takes a table instead, as
-[Mappings](#mappings) describes.
+*Mappings* describes below.
 
 **Parameters.** A parameter source is read for values, aligned onto the
 dimension members. A parameter over dimensions is
