@@ -1868,11 +1868,12 @@ class Model:
     @property
     def type(self) -> str:
         """Short string identifying the problem type."""
-        if (
-            len(self.binaries) or len(self.integers) or len(self.semi_continuous)
-        ) and len(self.continuous):
+        discrete = (
+            self.binaries.nvars + self.integers.nvars + self.semi_continuous.nvars
+        )
+        if discrete and self.continuous.nvars:
             variable_type = "MI"
-        elif len(self.binaries) or len(self.integers) or len(self.semi_continuous):
+        elif discrete:
             variable_type = "I"
         else:
             variable_type = ""

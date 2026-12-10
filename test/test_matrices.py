@@ -123,6 +123,17 @@ def test_matrices_type(
     assert m.matrices.type == m.type == expected
 
 
+def test_type_ignores_a_discrete_variable_without_active_labels() -> None:
+    m = Model()
+    i = pd.RangeIndex(2, name="i")
+    x = m.add_variables(0, 10, coords=[i], name="x")
+    m.add_variables(coords=[i], name="z", binary=True, mask=pd.Series(False, i))
+    m.add_variables(0, 3, coords=[i], name="k", integer=True, mask=pd.Series(False, i))
+    m.add_constraints(x.sum() >= 1)
+    m.add_objective(x.sum())
+    assert m.matrices.type == m.type == "LP"
+
+
 def test_matrices_sol_aligned_with_vlabels() -> None:
     m = Model()
     i = pd.RangeIndex(3, name="i")
