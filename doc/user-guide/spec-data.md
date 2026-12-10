@@ -213,6 +213,7 @@ A spec reads a member or a mapping through it, as the language reference of
 | `sum(flow, over=connection, by=connection[bus])` | the flows of each bus, added over its connections          |
 | `at(flow, by=connection[unit, bus])`             | `flow` spread onto `unit` and `bus`, absent off the tuples |
 | `at(at(price, by=connection[zone]), by=connection[unit, bus])` | the price of each tuple's zone, gathered, then spread onto the members |
+| `at(fee, by=connection[zone])`, `fee` over `[bus, zone]` | the fee of each tuple's bus and zone, over `unit` and `bus`, absent off the tuples |
 
 A spread builds a grid over every combination of the members. A sum of a
 spread over a member, `sum(at(flow, by=connection[unit, bus]), over=unit)`, is
@@ -223,6 +224,13 @@ The members also read the dimension flat, over `unit` and `bus` with
 `sum(flow, over=[unit, bus], by=connection[zone])` over a flat `flow` and
 `sum(flow, over=connection, by=connection[zone])` over a keyed one build the
 same rows.
+
+An `at` that names only mappings, on an operand that carries a member it
+does not name, reads the flat view: it joins on that member and the mapping,
+and lands on the members, as the `fee` row shows. A tuple the dimension does
+not list, or a mapping under `missing: absent` gives no label, reads nothing,
+and the row goes with it. An operand that carries no member, as `price`
+above, needs the gather and the spread.
 
 **Aliases.** A dimension declared `from_region: {alias: region}` has the
 labels of `region` and takes no source; labels given under its key must equal

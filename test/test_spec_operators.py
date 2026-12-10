@@ -755,7 +755,7 @@ JOINS: dict[str, tuple[str, list[str], list[Any]]] = {
         [[10, 20], [20, 40], [80, 40], [160, 80]],
     ),
     "at-joining-on-a-member": (
-        "x * at(at(zk, by=zone_of[k, s]), by=zone_of[k, t])",
+        "x * at(zk, by=zone_of[s])",
         ["t", "k"],
         [[1, 4], [2, 8], [12, 8], [24, 16]],
     ),

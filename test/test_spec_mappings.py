@@ -166,3 +166,106 @@ def test_a_gather_then_a_spread_reads_each_listed_tuple_at_its_mapped_label() ->
     spread = evaluate(TWINS, m, "demand_at_link")["demand_at_link"]
     expected = [[2.0, np.nan], [2.0, 3.0], [3.0, 3.0]]
     np.testing.assert_array_equal(spread.transpose("bus", "carrier").values, expected)
+
+
+GENERATOR = pd.Index(["g1", "g2"], name="generator")
+SNAPSHOT = pd.Index([0, 1], name="snapshot")
+ZONED: dict[str, Any] = {
+    "dimensions": {
+        "generator": {},
+        "snapshot": {"dtype": "int"},
+        "zone": {},
+        "zoning": {"over": ["generator", "snapshot"], "missing": "absent"},
+    },
+    "mappings": {
+        "zoning": {
+            "zone": {"dim": "zone"},
+            "area": {"dim": "zone", "missing": "absent"},
+        }
+    },
+    "parameters": {"zone_cap": {"dims": ["snapshot", "zone"]}},
+    "variables": {
+        "x": {"dims": ["generator", "snapshot"], "bounds": {"lower": 0, "upper": 9}}
+    },
+    "objective": {"sense": "maximize", "expression": "sum(x)"},
+}
+ZONED_DATA: dict[str, Any] = {
+    "generator": GENERATOR,
+    "snapshot": SNAPSHOT,
+    "zone": ["n", "s"],
+    "zoning": pd.DataFrame(
+        {
+            "generator": ["g1", "g1", "g2"],
+            "snapshot": [0, 1, 0],
+            "zone": ["n", "n", "s"],
+            "area": ["n", None, "s"],
+        }
+    ),
+    "zone_cap": xr.DataArray(
+        [[1.0, 2.0], [3.0, 4.0]], coords=[SNAPSHOT, pd.Index(["n", "s"], name="zone")]
+    ),
+}
+
+
+def zoned(**sections: Any) -> dict[str, Any]:
+    """:data:`ZONED` with the declarations *sections* adds."""
+    return {**ZONED, **sections}
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        pytest.param(
+            "at(zone_cap, by=zoning[zone])",
+            [[1.0, 3.0], [2.0, np.nan]],
+            id="flat",
+        ),
+        pytest.param(
+            "at(at(zone_cap, by=zoning[snapshot, zone]), by=zoning[generator, snapshot])",
+            [[1.0, 3.0], [2.0, np.nan]],
+            id="gather-then-spread",
+        ),
+        pytest.param(
+            "at(zone_cap, by=zoning[area])",
+            [[1.0, np.nan], [2.0, np.nan]],
+            id="flat-through-an-absent-mapping",
+        ),
+    ],
+)
+def test_a_flat_lookup_reads_each_listed_pair_at_its_mapped_label(
+    expression: str, expected: list[list[float]]
+) -> None:
+    named = {"dims": ["generator", "snapshot"], "expression": expression}
+    spec = zoned(expressions={"cap": named})
+    m = Model.from_spec(spec, ZONED_DATA, store=True)
+    cap = evaluate(spec, m, "cap")["cap"].transpose("generator", "snapshot")
+    np.testing.assert_array_equal(cap.values, expected)
+
+
+@pytest.mark.parametrize(
+    ("row", "built"),
+    [
+        pytest.param(
+            {"expression": "x <= at(zone_cap, by=zoning[zone])"},
+            [[True, True], [True, False]],
+            id="an-unlisted-pair-builds-no-row",
+        ),
+        pytest.param(
+            {"expression": "x <= at(zone_cap, by=zoning[area])"},
+            [[True, False], [True, False]],
+            id="a-pair-an-absent-mapping-leaves-out-builds-no-row",
+        ),
+        pytest.param(
+            {"where": "at(zone_cap, by=zoning[zone]) > 1", "expression": "x <= 5"},
+            [[False, True], [True, False]],
+            id="in-a-where",
+        ),
+    ],
+)
+def test_a_flat_lookup_builds_the_rows_its_pairs_reach(
+    row: dict[str, Any], built: list[list[bool]]
+) -> None:
+    constraint = {"dims": ["generator", "snapshot"], **row}
+    m = Model.from_spec(zoned(constraints={"cap": constraint}), ZONED_DATA)
+    labels = m.constraints["cap"].labels.transpose("generator", "snapshot")
+    assert (labels != -1).values.tolist() == built

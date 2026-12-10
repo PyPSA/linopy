@@ -1053,7 +1053,7 @@ def test_a_where_does_not_guard_a_shift_summed_over_an_empty_dimension() -> None
         pytest.param(
             "x <= shift(a / b, along=t, offset=1, edge=0)", [0.0, 0.5, 0.5], id="shift"
         ),
-        pytest.param("x <= at(a / b, by=t[u])", [0.5, 0.5, 0.5], id="lookup"),
+        pytest.param("x <= at(a / b, by=lag[u])", [0.5, 0.5, 0.5], id="lookup"),
     ],
 )
 def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
@@ -1063,16 +1063,18 @@ def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
     row = {"dims": ["t", "s"], "where": "b > 0", "expression": expression}
     spec = with_(
         quotient(""),
-        dimensions={"s": {"dtype": "str"}},
-        mappings={"t": {"u": {"dim": "t"}}},
+        dimensions={"s": {"dtype": "str"}, "lag": {"over": ["t", "s"]}},
+        mappings={"lag": {"u": {"dim": "t"}}},
         parameters={"a": {"dims": ["t", "s"]}, "b": {"dims": ["t", "s"]}},
         variables={"x": {"dims": ["t", "s"], "bounds": {"lower": 0, "upper": 10}}},
         constraints={"row": row},
         objective={"sense": "minimize", "expression": "sum(x, over=[t, s])"},
     )
+    lag = {"t": [0, 0, 1, 1, 2, 2], "s": ["p", "q"] * 3, "u": [0, 0, 0, 0, 1, 1]}
     data = {
-        "t": pd.DataFrame({"t": T, "u": [0, 0, 1]}),
+        "t": T,
         "s": GROUPS,
+        "lag": pd.DataFrame(lag),
         "a": xr.DataArray(np.ones((3, 2)), coords=[T, GROUPS]),
         "b": xr.DataArray([[0.0, 2.0]] * 3, coords=[T, GROUPS]),
     }
