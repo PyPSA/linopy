@@ -814,6 +814,37 @@ def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() 
         Model.from_spec(spec, ZERO_AT_0)
 
 
+PER_UNIT = {
+    "per_unit": {
+        "dims": ["t"],
+        "cases": {"rated": {"when": "a > 0", "expression": "x / a"}},
+        "otherwise": 0,
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        pytest.param(quotient("x / a <= 1", where="a > 0"), id="where"),
+        pytest.param(with_(quotient("per_unit <= 1"), expressions=PER_UNIT), id="case"),
+    ],
+)
+def test_a_term_over_a_zero_no_built_row_reads_is_not_refused(
+    spec: dict[str, Any],
+) -> None:
+    """``x / a`` read 0 / 0 at t=0 in the term's constant, a NaN core linopy refused though the guard left t=0 out."""
+    row = Model.from_spec(spec, ZERO_AT_0).constraints["row"]
+    assert row.coeffs.values.ravel().tolist()[1:] == [1.0, 1.0], (
+        "the rows the guard admits divide by a"
+    )
+
+
+def test_a_term_over_a_zero_is_refused_on_a_built_row() -> None:
+    with pytest.raises(ValueError, match="produced NaN"):
+        Model.from_spec(quotient("x / a <= 1"), ZERO_AT_0)
+
+
 SUCC = {"relations": {"succ": {"key": "t", "values": {"u": "t"}}}}
 SUCC_DATA = {**ZERO_AT_0, "succ": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
 

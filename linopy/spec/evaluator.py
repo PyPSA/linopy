@@ -297,6 +297,8 @@ def _combine(node: _Binary, ctx: Context) -> Value:
     kind = type(node).__name__.lower()
     if isinstance(left, Term) or isinstance(right, Term):
         left, right = _off_rows(left, ctx), _off_rows(right, ctx)
+        if isinstance(node, ms.Divide):
+            right = _off_rows(right, ctx, divisor=True)
         if isinstance(node, ms.Add):
             a, b = constant_of(left), constant_of(right)
             refuse_made(kind, (node,), op, a, b, ctx)
@@ -331,24 +333,29 @@ def _without_dead_terms(made: Value) -> Value:
     return LinearExpression.from_constant(made.model, data.const)
 
 
-def _off_rows(value: Value, ctx: Context) -> Value:
-    """*value* with an infinity no built row reads set to zero, so a term's zero there does not make a NaN that core linopy refuses."""
+def _off_rows(value: Value, ctx: Context, divisor: bool = False) -> Value:
+    """
+    *value* with an infinity no built row reads set to zero, so a term's zero there does not make a NaN that core linopy refuses.
+
+    A *divisor* has its zeros no built row reads set to one instead, as the
+    ``where`` that guards a quotient leaves them out.
+    """
     if (
         ctx.rows is None
         or not isinstance(value, xr.DataArray)
         or value.dtype.kind not in "fc"
     ):
         return value
-    infinite = np.isinf(value)
-    if not bool(infinite.any()):
+    refused = value == 0 if divisor else np.isinf(value)
+    if not bool(refused.any()):
         return value
     other = [d for d in ctx.rows.dims if d not in value.dims]
     read = ctx.rows.any(other) if other else ctx.rows
-    off = infinite & ~read
+    off = refused & ~read
     if not bool(off.any()):
         return value
     ctx.memo.masked += 1
-    return value.where(~off, 0.0)
+    return value.where(~off, 1.0 if divisor else 0.0)
 
 
 def _paired(left: Value, right: Value) -> tuple[Value, Value]:
