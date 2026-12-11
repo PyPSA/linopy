@@ -523,7 +523,7 @@ def merged_grid(stores: Sequence[Store]) -> Grid:
     The grid of the first store carrying the auxiliary coordinates of all,
     earlier stores taking precedence; conflicting ones raise (§11).
     """
-    enforce_aux_conflict([s.grid.to_dataset() for s in stores])
+    enforce_aux_conflict([Dataset(coords=s.grid.aux) for s in stores])
     aux: AuxCoords = {}
     for store in reversed(stores):
         aux |= store.grid.aux

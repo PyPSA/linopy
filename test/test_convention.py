@@ -1660,11 +1660,12 @@ class TestDimensionMeetsAuxCoord:
 
     MSG = (
         "Dimension 'week' of one operand clashes with auxiliary coordinate "
-        "'week' on dimension 'day' of the other. xarray would broadcast over "
+        "'week' on dimension 'day' of another. xarray would broadcast over "
         "both and replace the coordinate; linopy does not project implicitly. "
         "Map the operand with dimension 'week' through the coordinate, e.g. "
         "`a.sel(week=b.coords['week'])` where `b` carries the coordinate, or "
-        "remove it with `.drop_vars('week')` to broadcast."
+        "drop the coordinate to broadcast: `b.drop_vars('week')`, "
+        "`(1 * b).drop_vars('week')` on a Variable."
     )
 
     @pytest.fixture
@@ -1718,11 +1719,79 @@ class TestDimensionMeetsAuxCoord:
         with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
             m.add_constraints(x <= peak, name="peak_bound")
 
-    def test_merge_raises(self, x: Variable, peak: Variable) -> None:
+    @pytest.fixture
+    def cday(self) -> xr.DataArray:
+        """A constant on ``day`` carrying ``week`` as an aux coord."""
+        return xr.DataArray(
+            np.arange(1.0, 7.0), coords={"day": range(6)}
+        ).assign_coords(week=("day", self.WEEKS))
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(lambda p, c: p + c, id="var_plus_constant"),
+            pytest.param(lambda p, c: (1 * p) + c, id="expr_plus_constant"),
+            pytest.param(lambda p, c: p * c, id="var_times_constant"),
+            pytest.param(lambda p, c: p <= c, id="var_le_constant"),
+            pytest.param(lambda p, c: c <= p, id="constant_le_var"),
+            pytest.param(lambda p, c: (1 * p) == c, id="expr_eq_constant"),
+        ],
+    )
+    def test_aux_coord_on_the_constant_raises(
+        self, peak: Variable, cday: xr.DataArray, build: Any
+    ) -> None:
+        """The constant carries the coord and the expression has the dim."""
+        with pytest.raises(ValueError) as exc:
+            build(peak, cday)
+        assert str(exc.value) == self.MSG
+
+    @pytest.mark.parametrize("dim", [None, "day", "week"])
+    def test_merge_raises(self, x: Variable, peak: Variable, dim: str | None) -> None:
         import linopy
 
         with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
-            linopy.merge([1 * x, 1 * peak])
+            linopy.merge([1 * x, 1 * peak], dim=dim)
+
+    def test_aux_coord_spanning_two_dims_raises(self, m: Model, peak: Variable) -> None:
+        if m._sparse:
+            pytest.xfail("a sparse grid keeps 0-d and 1-d aux coords only")
+        z = m.add_variables(
+            coords={"day": range(3), "site": ["a", "b"]}, name="z"
+        ).assign_coords(week=(("day", "site"), [["w1", "w2"]] * 3))
+        with pytest.raises(ValueError) as exc:
+            (1 * z) + peak
+        assert "on dimensions 'day', 'site' of another" in str(exc.value)
+
+    @pytest.mark.parametrize("as_expr", [False, True], ids=["var", "expr"])
+    def test_matmul_contracting_the_host_dim_does_not_raise(
+        self, x: Variable, as_expr: bool
+    ) -> None:
+        """
+        An aux coord on a contracted dim vanishes with it: `x @ incidence`
+        aggregates days into weeks with no ambiguity left.
+        """
+        incidence = xr.DataArray(
+            np.eye(2)[[0, 0, 0, 1, 1, 1]],
+            coords={"day": range(6), "week": ["week1", "week2"]},
+        )
+        expr = ((1 * x) if as_expr else x) @ incidence
+        assert dict(expr.sizes) == {"week": 2, "_term": 3}
+
+    def test_matmul_contracting_the_constants_host_dim_does_not_raise(
+        self, m: Model, cday: xr.DataArray
+    ) -> None:
+        y = m.add_variables(
+            coords={"day": range(6), "week": ["week1", "week2"]}, name="y"
+        )
+        assert dict((y @ cday).sizes) == {"week": 2, "_term": 6}
+
+    def test_matmul_clash_off_the_contracted_dims_raises(self, m: Model) -> None:
+        xs = m.add_variables(coords={"day": range(6), "site": ["a", "b"]}, name="xs")
+        matrix = xr.DataArray(
+            np.ones((6, 2)), coords={"day": range(6), "k": [0, 1]}
+        ).assign_coords(site=("k", ["a", "b"]))
+        with pytest.raises(ValueError, match="Dimension 'site' of one operand"):
+            xs @ matrix
 
     def test_other_operand_also_on_host_dim_raises(self, m: Model, x: Variable) -> None:
         """Broadcast and projection (the diagonal) would both be guesses."""
@@ -1766,6 +1835,17 @@ class TestDimensionMeetsAuxCoord:
         s = m.add_variables(coords={"t": range(4)}, name="s")
         con = s.isel(t=0) <= s
         assert dict(con.sizes) == {"t": 4, "_term": 2}
+
+    def test_scalar_aux_leftover_meeting_dimension_broadcasts(
+        self, x: Variable, peak: Variable
+    ) -> None:
+        """
+        The exemption covers a scalar *aux* leftover too: day 4 (week2) is
+        bounded by the peak of every week, not only its own.
+        """
+        con = x.isel(day=4) <= peak
+        assert dict(con.sizes) == {"week": 2, "_term": 2}
+        assert con.data.coords["week"].values.tolist() == ["week1", "week2"]
 
     def test_groupby_onto_dimension_is_unaffected(
         self, x: Variable, peak: Variable

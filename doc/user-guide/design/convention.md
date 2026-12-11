@@ -263,11 +263,20 @@ raises, and the caller says which one is meant:
     (1 * x).drop_vars("week") <= peak      # broadcast: one row per (day, week)
 
 The rule holds for every binary operation (arithmetic, comparisons,
-`add_constraints`, `linopy.merge`) with variables, expressions and constants
-on either side, including when the other operand also has the coord's
-dimension, where both a broadcast and a projection would be guesses. A
-*scalar* coord meeting a dimension of the same name is not a mapping and
-broadcasts (§9): `x.isel(time=0) <= x` bounds every step by the first.
+`add_constraints`, `linopy.merge`, `@`) with variables, expressions and
+constants on either side, including when the other operand also has the
+coord's dimension, where both a broadcast and a projection would be guesses.
+Two cases are exempt:
+
+- `@` sums over the dimensions it contracts, and an aux coord lying solely
+    on them vanishes with them, so it clashes with nothing:
+    `x @ incidence`, with `incidence` on `day` × `week`, aggregates days into
+    weeks.
+- A *scalar* coord meeting a dimension of the same name broadcasts (§9), so
+    `x.isel(time=0) <= x` bounds every step by the first. This includes a
+    scalar *aux* coord: `x.isel(day=4) <= peak` bounds day 4 by the peak of
+    every week, not only its own. Select the week explicitly to mean the
+    latter.
 
 **Concatenation exempts the coords it concatenates.** In a merge along a
 dimension (`linopy.merge(exprs, dim=...)`), an aux coord that lies solely
@@ -295,6 +304,11 @@ flat index, not a `MultiIndex`). Map the per-`period` input onto
     # w: DataArray indexed by `period`; expr: indexed by `snapshot`
     weighted = w.sel(period=expr.coords["period"]) * expr
     # one term per snapshot, weighted by its period
+
+A `pd.Series` indexed by `period` maps the same way after
+`xr.DataArray(series)`. Indexing the series itself,
+`series.loc[expr.coords["period"].values]`, keeps an index named `period`,
+which meets the `period` coord as a dimension and raises.
 
 An input on a first-class `pd.MultiIndex` dimension, a constant operand or
 `Model.parameters` included, is rejected with the same `reset_index` hint.

@@ -14,7 +14,7 @@ from __future__ import annotations
 import operator
 import os
 import sys
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
 from typing import Any, NoReturn, TypeAlias
 from warnings import warn
 
@@ -90,15 +90,19 @@ def _dim_aux_clash_message(name: str, on: tuple[Hashable, ...]) -> str:
     Error text for a dimension of one operand meeting an aux coord of the
     same name on another (§11): names both and shows the explicit mapping.
     """
-    host = ", ".join(repr(str(d)) for d in on)
+    host = (
+        f"dimension {str(on[0])!r}"
+        if len(on) == 1
+        else "dimensions " + ", ".join(repr(str(d)) for d in on)
+    )
     return (
         f"Dimension {name!r} of one operand clashes with auxiliary coordinate "
-        f"{name!r} on dimension {host} of the other. xarray would broadcast "
-        "over both and replace the coordinate; linopy does not project "
-        f"implicitly. Map the operand with dimension {name!r} through the "
-        f"coordinate, e.g. `a.sel({name}=b.coords[{name!r}])` where `b` "
-        f"carries the coordinate, or remove it with `.drop_vars({name!r})` "
-        "to broadcast."
+        f"{name!r} on {host} of another. xarray would broadcast over both "
+        "and replace the coordinate; linopy does not project implicitly. Map "
+        f"the operand with dimension {name!r} through the coordinate, e.g. "
+        f"`a.sel({name}=b.coords[{name!r}])` where `b` carries the coordinate, "
+        f"or drop the coordinate to broadcast: `b.drop_vars({name!r})`, "
+        f"`(1 * b).drop_vars({name!r})` on a Variable."
     )
 
 
@@ -415,7 +419,10 @@ def enforce_merge_dims(
 
 
 def enforce_aux_conflict(
-    datasets: Sequence[Any], *, concat_dim: str | None = None
+    datasets: Sequence[Any],
+    *,
+    concat_dim: str | None = None,
+    contracted: Collection[Hashable] = (),
 ) -> None:
     """
     Enforce §11 across the operands: raise on an auxiliary (non-dim) coord
@@ -435,7 +442,9 @@ def enforce_aux_conflict(
     of another raises too: xarray would broadcast over the dimension and
     replace the aux coord, and linopy does not project one onto the other
     implicitly. A scalar coord meeting a dimension of the same name, as
-    ``x.isel(t=0) <= x`` leaves, broadcasts (§9).
+    ``x.isel(t=0) <= x`` leaves, broadcasts (§9). ``contracted`` names the
+    dimensions a ``@`` sums over: an aux coord lying solely on them vanishes
+    with them, so it clashes with nothing.
     """
     all_names: set[str] = set()
     for d in datasets:
@@ -444,10 +453,9 @@ def enforce_aux_conflict(
         carriers = [d for d in datasets if name in d.coords and name not in d.dims]
         if any(name in d.dims for d in datasets):
             for d in carriers:
-                if d.coords[name].ndim:
-                    raise ValueError(
-                        _dim_aux_clash_message(str(name), d.coords[name].dims)
-                    )
+                on = d.coords[name].dims
+                if on and not set(on) <= set(contracted):
+                    raise ValueError(_dim_aux_clash_message(str(name), on))
         if concat_dim is not None and all(
             d.coords[name].dims == (concat_dim,) for d in carriers
         ):
