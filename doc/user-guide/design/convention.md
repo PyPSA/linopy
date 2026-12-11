@@ -249,6 +249,35 @@ A common source is a *scalar* coordinate left behind by positional indexing:
 `x.isel(time=0) == x.isel(time=-1)` conflicts on `time` (first vs last). Drop
 it at the source with `.isel(..., drop=True)` / `.sel(..., drop=True)`.
 
+**A dimension meeting an aux coord of the same name raises.** When one
+operand has a *dimension* named like an aux coord of the other — a per-`week`
+`peak` meeting a `day`-indexed `x` carrying `week` as an aux coord on `day` —
+the coordinate could be read as a mapping from `day` to `week`, so `x <= peak`
+could mean one row per day against its own week's peak. linopy does not make
+that reading: aux coords never enter the math, so alignment never depends on
+metadata the caller may not know is there. Nor does it broadcast, as xarray
+would, over `day` × `week` while replacing `x`'s `week` labels. The operation
+raises, and the caller says which one is meant:
+
+    x <= peak.sel(week=x.coords["week"])   # map through the coord: one row per day
+    x.drop_vars("week") <= peak            # broadcast: one row per (day, week)
+
+The rule holds for every binary operation (arithmetic, comparisons,
+`add_constraints`, `linopy.merge`, `@`) with variables, expressions and
+constants on either side, including when the other operand also has the
+coord's dimension, where both a broadcast and a projection would be guesses.
+Two cases are exempt:
+
+- `@` sums over the dimensions it contracts, and an aux coord lying solely
+    on them vanishes with them, so it clashes with nothing:
+    `x @ incidence`, with `incidence` on `day` × `week`, aggregates days into
+    weeks.
+- A *scalar* coord meeting a dimension of the same name broadcasts (§9), so
+    `x.isel(time=0) <= x` bounds every step by the first. This includes a
+    scalar *aux* coord: `x.isel(day=4) <= peak` bounds day 4 by the peak of
+    every week, not only its own. Select the week explicitly to mean the
+    latter.
+
 **Concatenation exempts the coords it concatenates.** In a merge along a
 dimension (`linopy.merge(exprs, dim=...)`), an aux coord that lies solely
 along that dimension is concatenated with it, one segment per operand, so
@@ -270,14 +299,16 @@ section. There is no implicit projection. `snapshot` is a flat dimension
 carrying `period` and `timestep` as auxiliary coordinates (a first-class
 `pd.MultiIndex` dimension is rejected, so `expr.indexes["snapshot"]` is a
 flat index, not a `MultiIndex`). Map the per-`period` input onto
-`snapshot` through that coordinate — a plain array of one weight per
-position — then use it in the operation:
+`snapshot` through that coordinate, then use it in the operation:
 
-    # weights: pd.Series indexed by `period`; expr: indexed by `snapshot`
-    w = xr.DataArray(
-        weights.loc[expr.coords["period"].values].to_numpy(), dims="snapshot"
-    )
-    weighted = expr * w   # one constraint/term per snapshot, weighted by period
+    # w: DataArray indexed by `period`; expr: indexed by `snapshot`
+    weighted = w.sel(period=expr.coords["period"]) * expr
+    # one term per snapshot, weighted by its period
+
+A `pd.Series` indexed by `period` maps the same way after
+`xr.DataArray(series)`. Indexing the series itself,
+`series.loc[expr.coords["period"].values]`, keeps an index named `period`,
+which meets the `period` coord as a dimension and raises.
 
 An input on a first-class `pd.MultiIndex` dimension, a constant operand or
 `Model.parameters` included, is rejected with the same `reset_index` hint.
