@@ -142,6 +142,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - On a sparse model, `isel` of one position keeps the label as on a dense model: tuple labels, e.g. `(period, timestep)` snapshots, no longer raise a `ValueError`, and time-zone-aware labels keep their dense dtype. ([\#1205](https://github.com/PyPSA/linopy/pull/1205))
 - `add_piecewise_formulation` no longer raises on a dimension labelled by tuples, e.g. `(period, timestep)` snapshots. ([\#1140](https://github.com/PyPSA/linopy/pull/1140))
 - The repr of a long expression shows the last terms of a `QuadraticExpression` after the `...` and prints the constant once. ([\#1023](https://github.com/PyPSA/linopy/pull/1023))
+- Reprs no longer hide which position a row is when a dimension carries auxiliary coordinates with repeated values, e.g. the `week` that `peak.sel(week=day_to_week)` leaves along `day`. They printed `[week1]` on every row of that week; they now print the dimension's own label followed by the auxiliary values, `[0 (week1)]`, and name them in the header, `day (aux: week): 14`. Auxiliary coordinates that identify each position, as the levels of a decomposed `MultiIndex` do, still label the dimension on their own, e.g. `[(a, 1)]`.
 - Expression methods that wrap xarray, e.g. `rename`, `assign_coords`, `sel` and `where`, keep the expression's name, like `Variable` methods. ([\#1213](https://github.com/PyPSA/linopy/pull/1213))
 
 *I/O*
