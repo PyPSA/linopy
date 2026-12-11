@@ -1749,8 +1749,9 @@ class TestDimensionMeetsAuxCoord:
     def test_merge_raises(self, x: Variable, peak: Variable, dim: str | None) -> None:
         import linopy
 
+        exprs = [1 * x, 1 * peak]
         with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
-            linopy.merge([1 * x, 1 * peak], dim=dim)
+            linopy.merge(exprs) if dim is None else linopy.merge(exprs, dim=dim)
 
     def test_aux_coord_spanning_two_dims_raises(self, m: Model, peak: Variable) -> None:
         if m._sparse:
