@@ -149,8 +149,8 @@ def _sum(
     node: ms.Sum, ctx: Context, of: Callable[[ms.Expression], Array] | None = None
 ) -> Array:
     """
-    A sum over its axes: the join axes a relation opens are closed by grouping
-    the operand through the relation, the plain ones by summing them away.
+    A sum over its axes: the join axes a table opens are closed by grouping
+    the operand through the table, the plain ones by summing them away.
     *of* evaluates an operand, :func:`evaluate` when not given.
     """
     node, inner = through_spread(node, ctx)
@@ -172,7 +172,7 @@ def _sum(
 def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
     """
     *node* and *ctx* for its operand, a sum over members of an operand spread
-    onto them read as the sum through the relation of the dimension that it
+    onto them read as the sum through the table of the dimension that it
     equals: each tuple adds to the group of the members the sum keeps, so no
     grid over every combination of the members is built.
     """
@@ -198,8 +198,8 @@ def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
 
 
 def _through(array: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
-    """*array* summed through the rows of the relation *columns* name, joined and grouped as the call says."""
-    table = ctx.relations[columns.name]
+    """*array* summed through the rows of the table *columns* names, joined and grouped as the call says."""
+    table = ctx.joined(columns)
     joined = {columns.dim(r): table.labels(r) for r in columns.joined}
     grouped = {columns.dim(r): table.labels(r) for r in columns.grouped}
     onto = {d: ctx.coords[d] for d in grouped}
@@ -475,7 +475,7 @@ def _amount(amount: int | str, ctx: Context) -> operators.Amount:
     declared = ctx.program.parameters[amount]
     if "refused" not in declared.readings:
         return values
-    return values.where(present | ~reading(declared, ctx.relations).refused, 0)
+    return values.where(present | ~reading(declared, ctx.tables).refused, 0)
 
 
 def _moved(
@@ -498,7 +498,7 @@ def _amount_of(node: ms.Translate | ms.WindowSum) -> int | str:
 
 
 def _partition(partition: ms.Partition | None, ctx: Context) -> xr.DataArray | None:
-    """The relation a windowed operator stays inside, named for the dimension its group column is over."""
+    """The groups a windowed operator stays inside, named for the dimension its group column is over."""
     return None if partition is None else groups_of(partition, ctx)
 
 
@@ -526,9 +526,7 @@ def refuse_holes(
         declared = ctx.program.parameters[name]
         if "refused" not in declared.readings or bool(present.all()):
             continue
-        holes = (
-            ~present & admitted(name, ctx) & reading(declared, ctx.relations).refused
-        )
+        holes = ~present & admitted(name, ctx) & reading(declared, ctx.tables).refused
         found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
         if bool(found.any()):
             raise SpecDataError(
@@ -651,7 +649,7 @@ def _parameter_marks(
     if "absent" not in declared.readings and declared.where is None:
         return _zeros(node, ctx)
     present = ctx.parameter(node.name).present
-    absent = reading(declared, ctx.relations).absent
+    absent = reading(declared, ctx.tables).absent
     exists = admitted(node.name, ctx) & (present | ~absent)
     return xr.zeros_like(present, dtype=float).where(exists)
 

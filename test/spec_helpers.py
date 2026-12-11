@@ -74,6 +74,11 @@ def table(series: pd.Series, column: str) -> pd.DataFrame:
     return series.rename(column).reset_index()
 
 
+def mapped(index: pd.Index, **mappings: Any) -> pd.DataFrame:
+    """The table of the dimension *index* labels: its labels, and the label each mapping gives each of them."""
+    return pd.DataFrame({index.name: index, **mappings})
+
+
 def eager(spec: Any, sources: Any, **kwargs: Any) -> Model:
     """*spec* built with the eager evaluator alone, the reference the term path is held to."""
     with terms.eager_only():
@@ -107,9 +112,8 @@ WHERE_SPEC: dict[str, Any] = {
         "s": {"dtype": "str"},
         "d": {"dtype": "datetime", "ordered": True},
     },
-    "relations": {
-        "season_of": {"key": "t", "values": "s", "missing": "absent"},
-        "other_of": {"key": "t", "values": "s"},
+    "mappings": {
+        "t": {"s": {"dim": "s", "missing": "absent"}, "other": {"dim": "s"}},
     },
     "parameters": {
         "flag": {"dims": ["t"], "dtype": "bool", "missing": "absent"},
@@ -125,11 +129,9 @@ WHERE_SPEC: dict[str, Any] = {
     "objective": {"sense": "minimize", "expression": "sum(x) + sum(y)"},
 }
 WHERE_DATA: dict[str, Any] = {
-    "t": TT,
+    "t": mapped(TT, s=["a", "a", "b", None], other=["a", "b", "b", "a"]),
     "s": S,
     "d": DAYS,
-    "season_of": pd.DataFrame({"t": TT[:3], "s": ["a", "a", "b"]}),
-    "other_of": pd.DataFrame({"t": TT, "s": ["a", "b", "b", "a"]}),
     "flag": pd.DataFrame({"t": TT[:2], "flag": [True, False]}),
     "cost": pd.DataFrame({"t": TT[:3], "cost": [1.0, float("inf"), 3.0]}),
     "label": pd.DataFrame({"t": TT[1:3], "label": ["u", "v"]}),

@@ -2,7 +2,7 @@
 What evaluating a node reads beyond the node, and what it evaluates to.
 
 A :class:`Context` holds the model, the program, the coordinates, the
-relations and ``parameter``, which gives a parameter by name as an
+tables and ``parameter``, which gives a parameter by name as an
 :class:`~linopy.spec.attach.Parameter`: its values filled the way its
 ``missing:`` says beside where the data has a row. What a node evaluates
 to is a :data:`Value`: a number, an array or a linopy term.
@@ -144,7 +144,7 @@ class Context:
     model: Model
     program: ms.Program
     coords: Mapping[str, pd.Index]
-    relations: Mapping[str, Table]
+    tables: Mapping[str, Table]
     parameter: Callable[[str], Parameter]
     solved: bool = False
     rows: xr.DataArray | None = None
@@ -155,8 +155,13 @@ class Context:
 
     @property
     def tuples(self) -> dict[str, Table]:
-        """The relation each dimension with members implies, by its name."""
-        return member_tables(self.program, self.relations)
+        """The table of each dimension with members, by its name."""
+        return member_tables(self.program, self.tables)
+
+    def joined(self, columns: ms.JoinColumns) -> Table:
+        """The rows of the table *columns* names, in the view the call reads, that have a label in every column it reads."""
+        table = self.tables[columns.name].view(columns.table.key)
+        return table.held((*columns.joined, *columns.grouped))
 
     def frame(self, dims: tuple[str, ...]) -> tuple[str, ...]:
         """*dims* of an entry, those ``dim_order`` names first, in its order, the rest after in name order, as mathspec states them."""
