@@ -1786,6 +1786,34 @@ class TestDimensionMeetsAuxCoord:
         )
         assert dict((y @ cday).sizes) == {"week": 2, "_term": 6}
 
+    def test_matmul_dense_fallback_drops_contracted_aux(self, m: Model) -> None:
+        """
+        A 2-D coord the sparse grid cannot hold sends `@` down the dense
+        `(expr * other).sum()` fallback, which must apply the same exemption.
+        """
+        z = (
+            1 * m.add_variables(coords={"day": range(6), "site": ["a", "b"]}, name="z")
+        ).assign_coords(
+            week=("day", self.WEEKS),
+            tag=(("day", "site"), np.zeros((6, 2))),
+        )
+        incidence = xr.DataArray(
+            np.eye(2)[[0, 0, 0, 1, 1, 1]],
+            coords={"day": range(6), "week": ["week1", "week2"]},
+        )
+        assert dict((z @ incidence).sizes) == {"site": 2, "week": 2, "_term": 3}
+
+        cday = xr.DataArray(
+            np.ones((6, 2)), coords={"day": range(6), "site": ["a", "b"]}
+        ).assign_coords(week=("day", self.WEEKS))
+        y = (
+            1
+            * m.add_variables(
+                coords={"day": range(6), "week": ["week1", "week2"]}, name="y"
+            )
+        ).assign_coords(tag=(("day", "week"), np.zeros((6, 2))))
+        assert dict((y @ cday).sizes) == {"week": 2, "site": 2, "_term": 6}
+
     def test_matmul_clash_off_the_contracted_dims_raises(self, m: Model) -> None:
         xs = m.add_variables(coords={"day": range(6), "site": ["a", "b"]}, name="xs")
         matrix = xr.DataArray(
