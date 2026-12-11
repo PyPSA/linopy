@@ -430,6 +430,7 @@ class Variable:
         labels = self.labels
         if isinstance(coefficient, DataArray):
             enforce_no_multiindex(coefficient, context="The constant")
+            enforce_aux_conflict([labels, coefficient])
             extra = [d for d in coefficient.dims if d not in labels.dims]
             if any(d not in coefficient.indexes for d in extra):
                 return None

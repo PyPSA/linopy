@@ -1649,6 +1649,131 @@ class TestAuxCoordConflict:
         assert str(exc.value) == self.AUX_VALUE_MSG
 
 
+class TestDimensionMeetsAuxCoord:
+    """
+    Per §11, a *dimension* of one operand named like an auxiliary coord of
+    the other raises: xarray would broadcast over both and replace the aux
+    coord, and linopy does not project implicitly (#1235).
+    """
+
+    WEEKS = ["week1"] * 3 + ["week2"] * 3
+
+    MSG = (
+        "Dimension 'week' of one operand clashes with auxiliary coordinate "
+        "'week' on dimension 'day' of the other. xarray would broadcast over "
+        "both and replace the coordinate; linopy does not project implicitly. "
+        "Map the operand with dimension 'week' through the coordinate, e.g. "
+        "`a.sel(week=b.coords['week'])` where `b` carries the coordinate, or "
+        "remove it with `.drop_vars('week')` to broadcast."
+    )
+
+    @pytest.fixture
+    def m(self, backend: Model) -> Model:
+        return backend
+
+    @pytest.fixture
+    def x(self, m: Model) -> Variable:
+        return m.add_variables(coords={"day": range(6)}, name="x").assign_coords(
+            week=("day", self.WEEKS)
+        )
+
+    @pytest.fixture
+    def peak(self, m: Model) -> Variable:
+        return m.add_variables(coords={"week": ["week1", "week2"]}, name="peak")
+
+    @pytest.fixture
+    def cost(self) -> xr.DataArray:
+        return xr.DataArray([1.0, 2.0], coords={"week": ["week1", "week2"]})
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(lambda x, p, c: x <= p, id="var_le_var"),
+            pytest.param(lambda x, p, c: p >= x, id="var_ge_var_swapped"),
+            pytest.param(lambda x, p, c: x + p, id="var_plus_var"),
+            pytest.param(lambda x, p, c: 2 * x - p, id="expr_minus_var"),
+            pytest.param(lambda x, p, c: x * p, id="quadratic"),
+            pytest.param(lambda x, p, c: c * x, id="constant_times_var"),
+            pytest.param(lambda x, p, c: x * c, id="var_times_constant"),
+            pytest.param(lambda x, p, c: (2 * x) * c, id="expr_times_constant"),
+            pytest.param(lambda x, p, c: x / c, id="var_div_constant"),
+            pytest.param(lambda x, p, c: c + x, id="constant_plus_var"),
+            pytest.param(lambda x, p, c: x <= c, id="var_le_constant"),
+            pytest.param(lambda x, p, c: x * c.to_series(), id="pandas_constant"),
+            pytest.param(lambda x, p, c: x.mul(c, join="outer"), id="mul_join"),
+            pytest.param(lambda x, p, c: x.add(p, join="outer"), id="add_join"),
+            pytest.param(lambda x, p, c: x.le(c, join="override"), id="le_override"),
+        ],
+    )
+    def test_dimension_meeting_aux_coord_raises(
+        self, x: Variable, peak: Variable, cost: xr.DataArray, build: Any
+    ) -> None:
+        with pytest.raises(ValueError) as exc:
+            build(x, peak, cost)
+        assert str(exc.value) == self.MSG
+
+    def test_add_constraints_raises(
+        self, m: Model, x: Variable, peak: Variable
+    ) -> None:
+        with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
+            m.add_constraints(x <= peak, name="peak_bound")
+
+    def test_merge_raises(self, x: Variable, peak: Variable) -> None:
+        import linopy
+
+        with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
+            linopy.merge([1 * x, 1 * peak])
+
+    def test_other_operand_also_on_host_dim_raises(self, m: Model, x: Variable) -> None:
+        """Broadcast and projection (the diagonal) would both be guesses."""
+        y = m.add_variables(
+            coords={"day": range(6), "week": ["week1", "week2"]}, name="y"
+        )
+        with pytest.raises(ValueError, match="clashes with auxiliary coordinate"):
+            y + x
+
+    def test_stacked_dimension_level_raises(self, m: Model) -> None:
+        """The §11 `snapshot` / `period` case."""
+        s = m.add_variables(coords={"snapshot": range(4)}, name="s").assign_coords(
+            period=("snapshot", [2030, 2030, 2040, 2040]),
+            timestep=("snapshot", [0, 1, 0, 1]),
+        )
+        w = xr.DataArray([1.0, 2.0], coords={"period": [2030, 2040]})
+        with pytest.raises(ValueError, match="Dimension 'period' of one operand"):
+            w * s
+        with pytest.raises(ValueError, match="Dimension 'period' of one operand"):
+            s * w
+
+    def test_explicit_mapping_through_coordinate(
+        self, m: Model, x: Variable, peak: Variable, cost: xr.DataArray
+    ) -> None:
+        con = m.add_constraints(x <= peak.sel(week=x.coords["week"]), name="ok")
+        assert dict(con.sizes) == {"day": 6, "_term": 2}
+        assert con.data.coords["week"].values.tolist() == self.WEEKS
+
+        expr = cost.sel(week=x.coords["week"]) * x
+        assert dict(expr.sizes) == {"day": 6, "_term": 1}
+        assert expr.coeffs.squeeze("_term").values.tolist() == [1, 1, 1, 2, 2, 2]
+
+    def test_dropping_the_coordinate_broadcasts(
+        self, x: Variable, peak: Variable
+    ) -> None:
+        expr = (1 * x).drop_vars("week") + peak
+        assert dict(expr.sizes) == {"day": 6, "week": 2, "_term": 2}
+
+    def test_scalar_coordinate_meeting_dimension_broadcasts(self, m: Model) -> None:
+        """A scalar coord left by a scalar isel broadcasts over the dimension (§9)."""
+        s = m.add_variables(coords={"t": range(4)}, name="s")
+        con = s.isel(t=0) <= s
+        assert dict(con.sizes) == {"t": 4, "_term": 2}
+
+    def test_groupby_onto_dimension_is_unaffected(
+        self, x: Variable, peak: Variable
+    ) -> None:
+        con = x.groupby("week").sum() <= peak
+        assert dict(con.sizes)["week"] == 2
+
+
 class TestAuxCoordPropagation:
     """
     Non-conflicting aux coords must propagate through arithmetic and

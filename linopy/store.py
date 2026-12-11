@@ -523,7 +523,7 @@ def merged_grid(stores: Sequence[Store]) -> Grid:
     The grid of the first store carrying the auxiliary coordinates of all,
     earlier stores taking precedence; conflicting ones raise (§11).
     """
-    enforce_aux_conflict([Dataset(coords=s.grid.aux) for s in stores])
+    enforce_aux_conflict([s.grid.to_dataset() for s in stores])
     aux: AuxCoords = {}
     for store in reversed(stores):
         aux |= store.grid.aux
@@ -1336,7 +1336,7 @@ def _merged_sparse(
         ]
         return concat_stores(reordered, dim, join)
     if not all(csrs[0].same_grid(p) for p in csrs[1:]):
-        enforce_aux_conflict([Dataset(coords=p.grid.aux) for p in csrs])
+        enforce_aux_conflict([p.grid.to_dataset() for p in csrs])
         aligned = align_stores(csrs, grid_dims, join, fill)
         if isinstance(aligned, str):
             return aligned
