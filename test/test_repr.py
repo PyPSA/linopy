@@ -238,7 +238,7 @@ def test_repr_with_transposed_dataset_dim_order() -> None:
     repr(expr >= 0)
 
 
-def test_repr_labels_rows_by_index_not_annotating_aux_coord() -> None:
+def test_repr_shows_annotating_aux_coord_next_to_index() -> None:
     # vectorised selection leaves a non-unique ``week`` aux coord along ``day``
     m = Model()
     x = m.add_variables(name="x", coords={"day": range(14)})
@@ -253,12 +253,21 @@ def test_repr_labels_rows_by_index_not_annotating_aux_coord() -> None:
     con = m.add_constraints(x <= peak_of_day, name="c")
     for obj in (peak_of_day, x - peak_of_day, con):
         lines = repr(obj).splitlines()
-        assert "[day: 14]" in lines[0] or "(day: 14)" in lines[0]
-        assert "week" not in lines[0]
-        assert lines[2].startswith("[0]:")
-        assert lines[-1].startswith("[13]:")
+        assert "day (aux: week): 14" in lines[0]
+        assert lines[2].startswith("[0 (week1)]:")
+        assert lines[-1].startswith("[13 (week2)]:")
     assert "x[13]" in repr(con).splitlines()[-1]
     assert "peak[week2]" in repr(con).splitlines()[-1]
+
+
+def test_repr_shows_annotating_aux_coord_beside_other_dims() -> None:
+    m = Model()
+    x = m.add_variables(
+        name="x", coords={"day": range(2), "node": ["n1", "n2"]}
+    ).assign_coords(week=("day", ["w1", "w1"]))
+    lines = repr(x).splitlines()
+    assert lines[0] == "Variable (day (aux: week): 2, node: 2)"
+    assert lines[2].startswith("[0 (w1), n1]: x[0, n1]")
 
 
 def test_repr_term_labels_ignore_non_unique_aux_coord() -> None:

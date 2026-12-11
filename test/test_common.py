@@ -208,16 +208,29 @@ def test_get_printout_labels() -> None:
     single = flat.drop_vars("tech").assign_coords(region=("node", list("abcd")))
     assert list(get_printout_labels(single, ["node"])[0]) == ["a", "b", "c", "d"]
 
-    # aux coords with repeated values do not identify the dim, its index does
+    # aux coords with repeated values do not identify the dim: its index
+    # labels it and they are shown next to it
     annotated = xr.Dataset(coords={"day": [10, 11, 12, 13]}).assign_coords(
-        week=("day", ["w1", "w1", "w2", "w2"])
+        week=("day", ["w1", "w1", "w2", "w2"]), month=("day", ["jan"] * 4)
     )
-    assert list(get_printout_labels(annotated, ["day"])[0]) == [10, 11, 12, 13]
-    assert get_dims_with_index_levels(annotated) == ["day"]
+    day_labels = get_printout_labels(annotated, ["day"])[0]
+    assert list(day_labels) == [
+        "10 (w1, jan)",
+        "11 (w1, jan)",
+        "12 (w2, jan)",
+        "13 (w2, jan)",
+    ]
+    assert day_labels[1:3] == ["11 (w1, jan)", "12 (w2, jan)"]
+    assert get_dims_with_index_levels(annotated) == ["day (aux: week, month)"]
 
     # without an index the positions label the dim
     non_unique = flat.drop_vars("tech")
-    assert list(get_printout_labels(non_unique, ["node"])[0]) == [0, 1, 2, 3]
+    assert list(get_printout_labels(non_unique, ["node"])[0]) == [
+        "0 (a)",
+        "1 (a)",
+        "2 (b)",
+        "3 (b)",
+    ]
 
 
 def test_label_coord() -> None:
