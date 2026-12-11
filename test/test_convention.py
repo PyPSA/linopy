@@ -1664,8 +1664,7 @@ class TestDimensionMeetsAuxCoord:
         "both and replace the coordinate; linopy does not project implicitly. "
         "Map the operand with dimension 'week' through the coordinate, e.g. "
         "`a.sel(week=b.coords['week'])` where `b` carries the coordinate, or "
-        "drop the coordinate to broadcast: `b.drop_vars('week')`, "
-        "`(1 * b).drop_vars('week')` on a Variable."
+        "drop the coordinate to broadcast: `b.drop_vars('week')`."
     )
 
     @pytest.fixture
@@ -1858,6 +1857,8 @@ class TestDimensionMeetsAuxCoord:
     ) -> None:
         expr = (1 * x).drop_vars("week") + peak
         assert dict(expr.sizes) == {"day": 6, "week": 2, "_term": 2}
+        con = x.drop_vars("week") <= peak
+        assert dict(con.sizes) == {"day": 6, "week": 2, "_term": 2}
 
     def test_scalar_coordinate_meeting_dimension_broadcasts(self, m: Model) -> None:
         """A scalar coord left by a scalar isel broadcasts over the dimension (§9)."""

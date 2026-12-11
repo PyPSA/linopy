@@ -101,8 +101,7 @@ def _dim_aux_clash_message(name: str, on: tuple[Hashable, ...]) -> str:
         "and replace the coordinate; linopy does not project implicitly. Map "
         f"the operand with dimension {name!r} through the coordinate, e.g. "
         f"`a.sel({name}=b.coords[{name!r}])` where `b` carries the coordinate, "
-        f"or drop the coordinate to broadcast: `b.drop_vars({name!r})`, "
-        f"`(1 * b).drop_vars({name!r})` on a Variable."
+        f"or drop the coordinate to broadcast: `b.drop_vars({name!r})`."
     )
 
 

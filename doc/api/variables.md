@@ -68,6 +68,10 @@ decision variable.
     options:
       heading_level: 4
 
+::: linopy.variables.Variable.drop_vars
+    options:
+      heading_level: 4
+
 ### Conversion
 
 ::: linopy.variables.Variable.to_linexpr

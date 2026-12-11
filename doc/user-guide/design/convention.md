@@ -260,7 +260,7 @@ would, over `day` × `week` while replacing `x`'s `week` labels. The operation
 raises, and the caller says which one is meant:
 
     x <= peak.sel(week=x.coords["week"])   # map through the coord: one row per day
-    (1 * x).drop_vars("week") <= peak      # broadcast: one row per (day, week)
+    x.drop_vars("week") <= peak            # broadcast: one row per (day, week)
 
 The rule holds for every binary operation (arithmetic, comparisons,
 `add_constraints`, `linopy.merge`, `@`) with variables, expressions and
