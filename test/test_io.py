@@ -759,6 +759,41 @@ def test_to_file_mps_warns_on_unrepresentable_coefficient(
 
 
 @pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("quadratic", [False, True])
+def test_highs_build_raises_on_rejected_coefficients(quadratic: bool) -> None:
+    from linopy.solvers import Highs
+
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # Both the constraint matrix and the Hessian are subject to large_matrix_value.
+    if quadratic:
+        m.add_constraints(x + y >= 1)
+        m.add_objective(x + 1e16 * y * y)
+        match = "HiGHS rejected the Hessian"
+    else:
+        m.add_constraints(x + 1e16 * y >= 1)
+        m.add_objective(x + y)
+        match = "HiGHS rejected the model"
+
+    with pytest.raises(ValueError, match=match):
+        Highs._build_solver_model(m.matrices, names=None, sos=[])
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_direct_accepts_matrix_warning() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # HiGHS warns and drops the tiny coefficient, but accepts the model.
+    m.add_constraints(x + 1e-10 * y >= 1)
+    m.add_objective(x + y)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("ok", "optimal")
+    assert m.objective.value == pytest.approx(1)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
 def test_highs_build_raises_on_rejected_option() -> None:
     from linopy.solvers import Highs
 

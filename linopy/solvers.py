@@ -2003,7 +2003,7 @@ class Highs(Solver[None]):
         for k, v in (options or {}).items():
             if h.setOptionValue(k, v) != highspy.HighsStatus.kOk:
                 raise ValueError(f"HiGHS rejected the option {k}={v!r}.")
-        h.passModel(
+        status = h.passModel(
             A.shape[1],
             A.shape[0],
             A.nnz,
@@ -2020,6 +2020,10 @@ class Highs(Solver[None]):
             A.data,
             integrality,
         )
+        if status == highspy.HighsStatus.kError:
+            raise ValueError(
+                "HiGHS rejected the model. Check the HiGHS log for details."
+            )
 
         if names is not None:
             print_variables, print_constraints = names
@@ -2027,13 +2031,20 @@ class Highs(Solver[None]):
             mdl.lp_.col_names_ = print_variables(M.vlabels)
             if len(M.clabels):
                 mdl.lp_.row_names_ = print_constraints(M.clabels)
-            h.passModel(mdl)
+            if h.passModel(mdl) == highspy.HighsStatus.kError:
+                raise ValueError(
+                    "HiGHS rejected the model with names. Check the HiGHS log for details."
+                )
 
         Q = M.Q
         if Q is not None:
             Q = triu(Q).tocsr()
             num_vars = Q.shape[0]
-            h.passHessian(num_vars, Q.nnz, 1, Q.indptr, Q.indices, Q.data)
+            status = h.passHessian(num_vars, Q.nnz, 1, Q.indptr, Q.indices, Q.data)
+            if status == highspy.HighsStatus.kError:
+                raise ValueError(
+                    "HiGHS rejected the Hessian. Check the HiGHS log for details."
+                )
 
         return h
 
