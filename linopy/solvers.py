@@ -1965,7 +1965,13 @@ class Highs(Solver[None]):
                 "The HiGHS solver ignores quadratic terms / integrality if the solver is set to 'simplex', 'ipm' or 'pdlp'. "
                 "Drop the solver option or use 'choose' to enable quadratic terms / integrality."
             )
-        h = self._build_solver_model(M, names=names, sos=sos)
+        # HiGHS checks and drops matrix entries during passModel, before solve.
+        matrix_limits: dict[str, Any] = {
+            key: self.solver_options[key]
+            for key in ("small_matrix_value", "large_matrix_value")
+            if key in self.solver_options
+        }
+        h = self._build_solver_model(M, names=names, sos=sos, options=matrix_limits)
         self._set_solver_params(h, log_fn)
         return h
 
