@@ -152,6 +152,22 @@ def test_solve_without_objective_raises() -> None:
         m.solve()
 
 
+def test_reset_solution_clears_previous_optimum() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_objective(1.0 * x)
+    m.solve(mock_solve=True)
+    assert m.status == "ok"
+    assert m.termination_condition == "optimal"
+    assert m.objective.value == 0
+
+    m.reset_solution()
+
+    assert m.status == "initialized"
+    assert m.termination_condition == ""
+    assert m.objective.value is None
+
+
 def test_remove_variable() -> None:
     m: Model = Model()
 
