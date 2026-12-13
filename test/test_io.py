@@ -799,7 +799,7 @@ def test_highs_direct_accepts_matrix_warning() -> None:
     [(2e15, {"large_matrix_value": 1e16}), (1e-10, {"small_matrix_value": 1e-12})],
 )
 def test_highs_direct_applies_matrix_limits_before_loading(
-    coefficient: float, options: dict[str, float]
+    coefficient: float, options: dict[str, Any]
 ) -> None:
     m = Model()
     x = m.add_variables(lower=0, name="x")
