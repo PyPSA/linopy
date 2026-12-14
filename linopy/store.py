@@ -812,7 +812,7 @@ class DenseStore(Store):
 
     def moved(self, rhs: float | np.ndarray) -> tuple[DenseStore, DataArray]:
         store = self.absorbed()
-        const = store.ds.variables["const"]
+        const = transposed(store.ds.variables["const"], self.ds.variables["const"].dims)
         with np.errstate(all="ignore"):
             moved = rhs - const.values
         check_arithmetic_nan(moved, operator.sub, rhs, const.values)
