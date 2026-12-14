@@ -34,7 +34,7 @@ DIMENSIONS: dict[str, Any] = {
     "snapshot": {"dtype": "int", "ordered": True},
     "zone": {},
 }
-RELATIONS: dict[str, Any] = {"zone_of": {"key": "bus", "values": "zone"}}
+MAPPINGS: dict[str, Any] = {"bus": {"zone": {"dim": "zone"}}}
 PARAMETERS: dict[str, Any] = {
     "capacity": {"dims": ["unit"]},
     "load": {"dims": ["bus", "snapshot"]},
@@ -45,7 +45,7 @@ SPREAD = "by=connection[bus, unit]"
 GUARD = "count({listed}, over=unit) >= 1"
 MULTI: dict[str, Any] = {
     "dimensions": {**DIMENSIONS, "connection": {"over": ["unit", "bus"]}},
-    "relations": RELATIONS,
+    "mappings": MAPPINGS,
     "parameters": {
         **PARAMETERS,
         "efficiency": {"dims": ["connection", "snapshot"], "missing": 1},
@@ -83,7 +83,7 @@ MULTI: dict[str, Any] = {
         },
         "zonal": {
             "dims": ["snapshot", "zone"],
-            "expression": f"sum(at(flow, {SPREAD}), over=[unit, bus], by=zone_of[zone]) <= zone_cap",
+            "expression": f"sum(at(flow, {SPREAD}), over=[unit, bus], by=bus[zone]) <= zone_cap",
         },
         "spill_cap": {
             "dims": ["snapshot"],
@@ -101,29 +101,26 @@ MULTI: dict[str, Any] = {
     },
 }
 FLAT: dict[str, Any] = {
-    "dimensions": DIMENSIONS,
-    "relations": {
-        **RELATIONS,
-        "connection": {"key": ["unit", "bus"], "missing": "absent"},
-    },
+    "dimensions": MULTI["dimensions"],
+    "mappings": MAPPINGS,
     "parameters": {
         **PARAMETERS,
         "efficiency": {
             "dims": ["bus", "snapshot", "unit"],
             "missing": 1,
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "output": {"dims": ["bus", "unit"], "dtype": "bool", "missing": False},
     },
     "variables": {
         "flow": {
             "dims": ["bus", "snapshot", "unit"],
-            "where": "connection",
+            "where": "connection[bus, unit]",
             "bounds": {"lower": 0},
         },
         "spill": {
             **MULTI["variables"]["spill"],
-            "where": "connection AND NOT output",
+            "where": "connection[bus, unit] AND NOT output",
         },
     },
     "constraints": {
@@ -135,7 +132,7 @@ FLAT: dict[str, Any] = {
         "cap": {
             "dims": ["bus", "snapshot", "unit"],
             "expression": "flow <= capacity",
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "total": {
             "dims": ["snapshot", "unit"],
@@ -144,7 +141,7 @@ FLAT: dict[str, Any] = {
         "ramp": {
             "dims": ["bus", "snapshot", "unit"],
             "expression": "flow - shift(flow, along=snapshot, offset=1) <= 0.6 * capacity",
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "spilled": {
             "dims": ["bus", "snapshot", "unit"],
@@ -152,7 +149,7 @@ FLAT: dict[str, Any] = {
         },
         "zonal": {
             "dims": ["snapshot", "zone"],
-            "expression": "sum(flow, over=[unit, bus], by=zone_of[zone]) <= zone_cap",
+            "expression": "sum(flow, over=[unit, bus], by=bus[zone]) <= zone_cap",
         },
         "spill_cap": {
             "dims": ["snapshot"],
@@ -170,10 +167,10 @@ LISTED = [("b1", "u1"), ("b2", "u1"), ("b2", "u2")]
 SOURCES: dict[str, Any] = {
     "unit": UNIT,
     "bus": BUS,
+    "bus.zone": pd.DataFrame({"bus": BUS, "zone": ["z1", "z2", "z2"]}),
     "snapshot": [0, 1, 2],
     "connection": CONNECTION,
     "zone": ["z1", "z2"],
-    "zone_of": pd.DataFrame({"bus": BUS, "zone": ["z1", "z2", "z2"]}),
     "zone_cap": pd.DataFrame({"zone": ["z1", "z2"], "zone_cap": [20.0, 9.0]}),
     "capacity": pd.DataFrame({"unit": UNIT, "capacity": [10.0, 5.0]}),
     "cost": pd.DataFrame({"unit": UNIT, "cost": [1.0, 2.0]}),
@@ -509,7 +506,7 @@ def test_synthetic_sources_list_a_strict_subset_of_the_combinations() -> None:
 def test_a_dimension_without_its_source_is_refused(
     spec: dict[str, Any], dropped: str, fragment: str
 ) -> None:
-    sources = {k: v for k, v in SOURCES.items() if k != dropped}
+    sources = {k: v for k, v in {**SOURCES, "bus": BUS}.items() if k != dropped}
     with pytest.raises(SpecDataError, match=fragment):
         Model.from_spec(spec, sources)
 
@@ -545,8 +542,8 @@ dimensions:
   connection: {over: [unit, port]}
   assignment: {over: [unit, period]}
   feed: {over: [from_unit, unit]}
-relations:
-  connection_bus: {key: connection, values: bus}
+mappings:
+  connection: {bus: {dim: bus}}
 parameters:
   capacity: {dims: [unit]}
   load: {dims: [bus]}
@@ -560,7 +557,7 @@ variables:
 constraints:
   balance:
     dims: [bus]
-    expression: sum(sent, over=connection, by=connection_bus[bus]) == load
+    expression: sum(sent, over=connection, by=connection[bus]) == load
   carry:
     dims: [assignment]
     expression: busy >= at(shift(at(busy, by=assignment[unit, period]), along=period, offset=1), by=assignment[unit, period])
@@ -597,15 +594,15 @@ JOINED_SOURCES: dict[str, Any] = {
     "connection": pd.DataFrame(
         {"unit": ["u1", "u1", "u2"], "port": ["p1", "p2", "p1"]}
     ),
-    "assignment": pd.DataFrame({"unit": ["u1", "u1", "u2"], "period": [0, 1, 1]}),
-    "feed": pd.DataFrame({"from_unit": ["u1"], "unit": ["u2"]}),
-    "connection_bus": pd.DataFrame(
+    "connection.bus": pd.DataFrame(
         {
             "unit": ["u1", "u1", "u2"],
             "port": ["p1", "p2", "p1"],
             "bus": ["b1", "b2", "b2"],
         }
     ),
+    "assignment": pd.DataFrame({"unit": ["u1", "u1", "u2"], "period": [0, 1, 1]}),
+    "feed": pd.DataFrame({"from_unit": ["u1"], "unit": ["u2"]}),
     "capacity": pd.DataFrame({"unit": ["u1", "u2"], "capacity": [10.0, 5.0]}),
     "load": pd.DataFrame({"bus": ["b1", "b2"], "load": [1.0, 2.0]}),
     "big": pd.DataFrame(
@@ -646,9 +643,10 @@ def test_the_term_path_and_the_eager_path_build_the_same_joins() -> None:
     assert built == _problem(eager(JOINED, JOINED_SOURCES))
 
 
-def test_a_relation_keyed_by_a_multi_dimension_rebuilds_from_its_stored_data() -> None:
+def test_a_mapping_of_a_multi_dimension_rebuilds_from_its_stored_data() -> None:
     m = Model.from_spec(JOINED, JOINED_SOURCES, store=True)
-    assert set(m.parameters.data_vars) >= {"connection_bus", "share"}
+    assert "connection.bus" in m.parameters.coords
+    assert "share" in m.parameters.data_vars
     rebuilt = Model.from_spec(JOINED, m.parameters)
     assert _problem(rebuilt) == _problem(m)
 
@@ -659,14 +657,14 @@ dimensions:
   bus: {}
   zone: {}
   connection: {over: [unit, bus]}
-relations:
-  picked: {key: zone, values: connection}
+mappings:
+  zone: {connection: {dim: connection}}
 variables:
   flow: {dims: [connection], bounds: {lower: 0}}
 constraints:
   cap:
     dims: [zone]
-    expression: at(flow, by=picked[connection]) <= 1
+    expression: at(flow, by=zone[connection]) <= 1
 objective:
   expression: sum(flow)
 """
@@ -674,19 +672,26 @@ PICKED_SOURCES: dict[str, Any] = {
     "unit": UNIT,
     "bus": BUS,
     "zone": ["z1", "z2"],
-    "connection": CONNECTION,
-    "picked": pd.DataFrame(
+    "zone.connection": pd.DataFrame(
         {"zone": ["z1", "z2"], "unit": ["u2", "u1"], "bus": ["b2", "b1"]}
     ),
+    "connection": CONNECTION,
 }
 
 
-def test_a_relation_into_a_multi_dimension_picks_its_tuples_and_rebuilds() -> None:
-    m = Model.from_spec(PICKED, PICKED_SOURCES, store=True)
+@pytest.mark.parametrize("role", ["connection", "main"])
+def test_a_mapping_into_a_multi_dimension_picks_its_tuples_and_rebuilds(
+    role: str,
+) -> None:
+    spec = PICKED.replace("{connection: {dim", f"{{{role}: {{dim").replace(
+        "zone[connection]", f"zone[{role}]"
+    )
+    sources = {**PICKED_SOURCES, f"zone.{role}": PICKED_SOURCES["zone.connection"]}
+    m = Model.from_spec(spec, sources, store=True)
     rows = {at: terms for at, _, _, terms in _problem(m)}
     flow = ("flow", (("bus", "b2"), ("unit", "u2")))
     assert rows[("cap", (("zone", "z1"),))] == {(flow, 1.0)}
-    assert _problem(Model.from_spec(PICKED, m.parameters)) == _problem(m)
+    assert _problem(Model.from_spec(spec, m.parameters)) == _problem(m)
 
 
 @pytest.mark.parametrize(
@@ -715,12 +720,11 @@ def test_stored_data_without_the_member_coordinates_is_refused() -> None:
         Model.from_spec(MULTI, stored.drop_vars("connection.unit"))
 
 
-def test_synthetic_sources_give_an_alias_no_source_and_a_keyed_relation_member_columns() -> (
-    None
-):
+def test_synthetic_sources_give_an_alias_no_source_and_a_mapping_its_own() -> None:
     sources = synthetic_sources(JOINED, n=3)
     assert "from_unit" not in sources
-    assert list(sources["connection_bus"].columns) == ["bus", "port", "unit"]
+    assert list(sources["connection"].columns) == ["port", "unit"]
+    assert list(sources["connection.bus"].columns) == ["port", "unit", "bus"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         m = Model.from_spec(JOINED, sources)
@@ -746,22 +750,34 @@ def test_synthetic_sources_give_an_alias_no_source_and_a_keyed_relation_member_c
         ),
         pytest.param(
             JOINED,
-            {"connection_bus": JOINED_SOURCES["connection_bus"].replace("u2", "u1")},
-            "maps 1 'connection' label(s) more than once: ('p1', 'u1')",
-            id="a-tuple-keyed-twice",
+            {"connection": JOINED_SOURCES["connection"].replace("u2", "u1")},
+            "lists ('p1', 'u1') more than once",
+            id="a-tuple-twice",
         ),
         pytest.param(
             JOINED,
-            {"connection_bus": JOINED_SOURCES["connection_bus"].replace("p1", "p2")},
-            "that 'connection' does not list: port='p2', unit='u2'",
-            id="a-relation-row-off-the-listed-tuples",
+            {"connection.bus": JOINED_SOURCES["connection.bus"].replace("b2", "b9")},
+            "maps labels to value(s) in 'bus' that are not 'bus' labels: 'b9'",
+            id="a-mapping-label-its-dimension-lacks",
+        ),
+        pytest.param(
+            JOINED,
+            {"connection.bus": JOINED_SOURCES["connection.bus"].replace("p2", "p9")},
+            "has label(s) in member 'port' that are not coordinates of it: 'p9'",
+            id="a-mapping-row-at-a-label-its-subject-lacks",
+        ),
+        pytest.param(
+            JOINED,
+            {"connection.bus": JOINED_SOURCES["connection.bus"].iloc[[0, 1]]},
+            "gives no label to 1 label(s) of 'connection': connection=('p1', 'u2')",
+            id="a-tuple-the-mapping-leaves-out-under-missing-refused",
         ),
         pytest.param(
             "dimensions: {unit: {}, port: {}, connection: {over: [unit, port]}}\n"
-            "relations: {main: {key: connection, values: unit}}",
+            "mappings: {unit: {main: {dim: connection}}}",
             {},
-            "no other column has the name of a member",
-            id="a-relation-column-named-as-a-member",
+            "Two of them share a name",
+            id="a-mapping-into-a-multi-dimension-sharing-a-member-with-its-subject",
         ),
     ],
 )

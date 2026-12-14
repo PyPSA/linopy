@@ -1129,7 +1129,7 @@ CATEGORY_DIM_SUFFIX = "__category"
 
 def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     """
-    Write each object-dtype data variable as int32 codes into its own categories.
+    Write each object-dtype data variable and non-index coordinate as int32 codes into its own categories.
 
     A hole is ``-1``. A variable without any present value gets no categories
     variable, since netCDF3 holds one zero-length (unlimited) dimension only.
@@ -1140,7 +1140,7 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
         A variable mixes values of different types, e.g. ``str`` and ``int``.
     """
     encoded = ds.copy()
-    for name, arr in ds.data_vars.items():
+    for name, arr in _not_indexes(ds):
         if arr.dtype != object:
             continue
         codes, categories = pd.factorize(arr.to_numpy().ravel())
@@ -1149,10 +1149,9 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
             raise TypeError(
                 f"Cannot write object variable '{name}' holding mixed types ({inferred})."
             )
-        encoded[name] = xr.DataArray(
-            codes.astype(np.int32).reshape(arr.shape),
-            arr.coords,
+        encoded[name] = xr.Variable(
             arr.dims,
+            codes.astype(np.int32).reshape(arr.shape),
             attrs=arr.attrs | {CODED_ATTR: "object"},
         )
         if len(categories):
@@ -1164,9 +1163,9 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
 
 
 def _decode_objects(ds: xr.Dataset) -> xr.Dataset:
-    """Restore the object-dtype data variables :func:`_encode_objects` wrote, NaN at the holes."""
+    """Restore the object-dtype variables :func:`_encode_objects` wrote, NaN at the holes."""
     decoded = ds.copy()
-    for name, arr in ds.data_vars.items():
+    for name, arr in _not_indexes(ds):
         if arr.attrs.get(CODED_ATTR) != "object":
             continue
         table = f"{name}{CATEGORIES_SUFFIX}"
@@ -1177,8 +1176,14 @@ def _decode_objects(ds: xr.Dataset) -> xr.Dataset:
             values[codes >= 0] = categories[codes[codes >= 0]]
             decoded = decoded.drop_vars(table)
         attrs = {k: v for k, v in arr.attrs.items() if k != CODED_ATTR}
-        decoded[name] = xr.DataArray(values, arr.coords, arr.dims, attrs=attrs)
+        decoded[name] = xr.Variable(arr.dims, values, attrs=attrs)
     return decoded
+
+
+def _not_indexes(ds: xr.Dataset) -> list[tuple[Hashable, xr.DataArray]]:
+    """The data variables of *ds* and its coordinates that are no index, which netCDF holds alike."""
+    coords = [(n, c) for n, c in ds.coords.items() if n not in ds.indexes]
+    return [*ds.data_vars.items(), *coords]
 
 
 def with_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:

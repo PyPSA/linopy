@@ -202,9 +202,9 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
     every dimension, and a dimension with members lists every other
     combination of their labels, those whose positions add up to an even
     number, or every one under ``missing: refused``. An alias has no source,
-    and each relation holds a row for every key tuple, each value column
+    and each mapping gives every label or tuple of its subject a label,
     cycling through the labels it maps into on its own stride, so that a sum
-    grouping by several columns reaches every group.
+    grouping by several mappings reaches every group.
 
     Raises
     ------
@@ -212,7 +212,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
-    from linopy.spec.attach import attach, member_columns, member_coords
+    from linopy.spec.attach import attach, mapping_key, mapping_rows, member_coords
 
     program = normalize_spec(spec)
 
@@ -231,19 +231,21 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             sources[dim] = _tuples(decl, labels)
             labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
     tables = {dim: sources[dim] for dim, decl in declared.items() if decl.over}
-    for name, relation in program.relations.items():
-        if name in declared:
+    for dim, table in program.tables.items():
+        mapped = program.mappings_of(dim)
+        if not mapped:
             continue
-        key = [labels[relation.dim(role)] for role in relation.key]
-        grid = pd.MultiIndex.from_product(key, names=relation.key)
-        rows = pd.DataFrame(
-            dict(zip(relation.key, map(grid.get_level_values, relation.key)))
-        )
-        for j, role in enumerate(relation.values):
-            into = labels[relation.dim(role)].to_numpy()
-            turn = sum((1 + j * k) * np.asarray(c) for k, c in enumerate(grid.codes))
-            rows[role] = into[turn % len(into)]
-        sources[name] = member_columns(rows, tables)
+        rows = tables[dim] if dim in tables else labels[dim].to_frame(index=False)
+        over = declared[dim].over or (dim,)
+        codes = [pd.Index(labels[m]).get_indexer(rows[m]) for m in over]
+        for j, role in enumerate(mapped):
+            target = table.dim(role)
+            into = labels[target].to_numpy()
+            turn = sum((1 + j * k) * c for k, c in enumerate(codes))
+            values = into[turn % len(into)]
+            sources[mapping_key(dim, role)] = mapping_rows(
+                rows, role, target, values, tables
+            )
     tuples = attach(program, sources).tuples
     for name, parameter in program.parameters.items():
         aux = member_coords(tuples, parameter.dims)

@@ -6,14 +6,14 @@ expression. A table holds blocks of terms in long format, one entry per term:
 integer position columns, the variable label, and the factors its coefficient
 is still to be multiplied by. Beside the blocks sits one dense constant, NaN
 where the table is absent. ``+`` concatenates blocks, a sum drops the column
-of a dimension, a grouped sum gathers the group of each term through its
-relation, and a product with data appends a factor. A table becomes a CSR
+of a dimension, a grouped sum gathers the group of each term through a
+table, and a product with data appends a factor. A table becomes a CSR
 store once, when its declaration is added to the model.
 
 :class:`Unsupported` names what a table does not hold: a window sum or a
 power of a term, a product of two terms the data leaves standing, a division
 by a term or by zero, infinite data beside a term, a lookup of a term through
-an empty relation, and a variable, data or a relation row off the master
+an empty table, and a variable, data or a table row off the master
 coordinates. The builder takes every declaration from this path and builds
 one that raises it with :func:`linopy.spec.evaluator.evaluate` instead;
 :func:`eager_only` turns the path off.
@@ -235,9 +235,9 @@ def _is_zero(values: np.ndarray) -> bool:
     return not np.nan_to_num(values).any()
 
 
-def _positions(relation: attach.Table, roles: Mapping[str, str]) -> Positions:
-    """The position of each row of *relation* along each dimension of *roles*, as the relation holds it for the role that dimension names."""
-    return {d: relation.positions[r].to_numpy() for d, r in roles.items()}
+def _positions(table: attach.Table, roles: Mapping[str, str]) -> Positions:
+    """The position of each row of *table* along each dimension of *roles*, as the table holds it for the column that dimension names."""
+    return {d: table.positions[r].to_numpy() for d, r in roles.items()}
 
 
 def _key(cols: Sequence[np.ndarray], shape: Sequence[int], n: int) -> np.ndarray:
@@ -474,15 +474,15 @@ class Evaluator:
         return Table(_union(table.dims, dims), tuple(blocks), const, zero)
 
     def defers(self, join: ms.Join, ctx: Context) -> bool:
-        """Whether a lookup of data can be read per term: not kept already, through a relation with a row at every key, along value columns only."""
+        """Whether a lookup of data can be read per term: not kept already, through a table with a row at every key, along value columns only."""
         columns = join.columns
-        relation = ctx.relations[columns.name]
+        source = ctx.joined(columns)
         return (
             join not in ctx.memo.values
-            and len(relation) > 0
-            and not any(r in relation.declared.key for r in columns.joined)
-            and not set(join.operand.dims) & set(relation.key_dims)
-            and bool(relation.defined.all())
+            and len(source) > 0
+            and not any(r in source.declared.key for r in columns.joined)
+            and not set(join.operand.dims) & set(source.key_dims)
+            and bool(source.defined.all())
         )
 
     def joined(self, table: Table, join: ms.Join, ctx: Context) -> Table:
@@ -498,9 +498,9 @@ class Evaluator:
     def gathered(
         self, table: Table, data: Data, columns: ms.JoinColumns
     ) -> Table | None:
-        """*table* times *data* read through a relation: each term gathers the row its key reads, where the data is finite and present throughout."""
-        relation = self.ctx.relations[columns.name]
-        keys = dict(zip(relation.key_dims, relation.declared.key))
+        """*table* times *data* read through a table: each term gathers the row its key reads, where the data is finite and present throughout."""
+        source = self.ctx.joined(columns)
+        keys = dict(zip(source.key_dims, source.declared.key))
         read = {columns.dim(r): r for r in columns.joined}
         const_dims = () if table.const is None else table.const.dims
         if (
@@ -511,13 +511,13 @@ class Evaluator:
             or any(d in table.dims for d in read)
         ):
             return None
-        on, add = _positions(relation, keys), _positions(relation, read)
+        on, add = _positions(source, keys), _positions(source, read)
         blocks = tuple(self.matched(b, on, add) for b in table.blocks)
         lifted = replace(table, dims=_union(table.dims, read), blocks=blocks)
         return replace(self.times(lifted, data), pending=columns)
 
     def settled(self, table: Table) -> Table:
-        """*table* off the dims a pending lookup reads along: its constant read through the relation, each term at the key it was gathered for."""
+        """*table* off the dims a pending lookup reads along: its constant read through the table, each term at the key it was gathered for."""
         columns = table.pending
         if columns is None:
             return table
@@ -565,12 +565,12 @@ class Evaluator:
         return Table(dims, blocks, const, zero, pending)
 
     def through(self, table: Table, columns: ms.JoinColumns) -> Table:
-        """*table* summed through the rows of a relation: each term goes to the group of every row it joins."""
-        relation = self.ctx.relations[columns.name]
+        """*table* summed through the rows of a table: each term goes to the group of every row it joins."""
+        source = self.ctx.joined(columns)
         joined = {columns.dim(r): r for r in columns.joined}
         grouped = {columns.dim(r): r for r in columns.grouped}
         table = self.absorbed(table)
-        on, add = _positions(relation, joined), _positions(relation, grouped)
+        on, add = _positions(source, joined), _positions(source, grouped)
         blocks = tuple(self.matched(b, on, add, drop=on) for b in table.blocks)
         const = table.offset
         if const is not None:
@@ -580,21 +580,21 @@ class Evaluator:
         return Table(dims, blocks, const, const is not None and _is_zero(const.values))
 
     def looked_up(self, node: ms.Join, ctx: Context) -> Table:
-        """A lookup: each term goes to the key of every relation row that reads its cell."""
+        """A lookup: each term goes to the key of every table row that reads its cell."""
         table = self.table(node.operand, widened(node, ctx))
         columns = node.columns
-        relation = ctx.relations[columns.name]
-        if not len(relation):
-            raise Unsupported("a lookup through an empty relation")
-        on = _positions(relation, {columns.dim(r): r for r in columns.joined})
-        landed = columns.grouped if columns.spreads else relation.declared.key
-        add = _positions(relation, {columns.dim(r): r for r in landed})
+        source = ctx.joined(columns)
+        if not len(source):
+            raise Unsupported("a lookup through an empty table")
+        on = _positions(source, {columns.dim(r): r for r in columns.joined})
+        landed = columns.grouped if columns.spreads else source.declared.key
+        add = _positions(source, {columns.dim(r): r for r in landed})
         blocks = tuple(self.matched(b, on, add, drop=on) for b in table.blocks)
         const = table.const
         if const is not None:
             const = self.read(self.full(const, table.dims), columns)
         else:
-            held = relation.rows(landed) >= 0 if columns.spreads else relation.defined
+            held = source.rows(landed) >= 0 if columns.spreads else source.defined
             if not bool(held.all()):
                 const = xr.DataArray(0.0).where(held)
         dims = _union([d for d in table.dims if d not in on], add)
@@ -692,7 +692,7 @@ class Evaluator:
         return data
 
     def read(self, const: xr.DataArray, columns: ms.JoinColumns) -> xr.DataArray:
-        """*const* read through the relation *columns* name."""
+        """*const* read through the table *columns* names."""
         return self.aligned(cast(xr.DataArray, looked_up(const, columns, self.ctx)))
 
     def full(self, const: xr.DataArray, dims: Iterable[str]) -> xr.DataArray:

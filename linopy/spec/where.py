@@ -86,12 +86,12 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
     One condition node as a boolean array.
 
     A masked-out variable coordinate and a comparison at a missing row both
-    read as exclusion. A null relation value is excluded explicitly: numpy
-    answers ``None != 'north'`` with True, so a ``!=`` would otherwise keep
-    exactly the labels that map nowhere; a side of an expression comparison
+    read as exclusion. A label a mapping does not give is excluded explicitly:
+    numpy answers ``None != 'north'`` with True, so a ``!=`` would otherwise
+    keep exactly the labels that map nowhere; a side of an expression comparison
     that is absent is excluded the same way. A count is one number per
     coordinate the counted condition keeps, a translated condition is false
-    where the translation vacates, and a joined one where the relation has
+    where the translation vacates, and a joined one where the table has
     no row.
     """
     if isinstance(node, ms.BooleanLiteral):
@@ -124,14 +124,16 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
         return _compared(arr, node.op, node.value)
     if isinstance(node, ms.DimensionPosition):
         return _position(node, ctx)
-    if isinstance(node, ms.RelationComparison):
-        arr = ctx.relations[node.name].column(node.column)
+    if isinstance(node, ms.TableComparison):
+        arr = ctx.tables[node.name].view(node.dims).column(node.column)
         return _and(_compared(arr, node.op, node.value), arr.notnull())
-    if isinstance(node, ms.RelationPairComparison):
-        left = ctx.relations[node.name].column(node.column)
-        return _both(node.op, left, ctx.relations[node.other].column(node.other_column))
-    if isinstance(node, ms.RelationDefined):
-        return ctx.relations[node.name].defined
+    if isinstance(node, ms.TablePairComparison):
+        left = ctx.tables[node.name].view(node.dims).column(node.column)
+        right = ctx.tables[node.other].view(node.dims).column(node.other_column)
+        return _both(node.op, left, right)
+    if isinstance(node, ms.TableDefined):
+        table = ctx.tables[node.name].view(node.dims)
+        return table.held(() if node.column is None else (node.column,)).defined
     if isinstance(node, ms.Not):
         return ~_node(node.operand, ctx)
     if isinstance(node, ms.And):
@@ -145,14 +147,14 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
 
 def looked_up(arr: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
     """
-    *arr* read through the relation *columns* name, one value per key tuple.
+    *arr* read through the table *columns* names, one value per key tuple.
 
     *arr* is read along each dimension *columns* joins on: at the label a
     value column holds, and along a key column it carries at the key's own label.
     A call that spreads reads *arr* at the one row holding each combination
     of member labels, and is absent where no row holds it.
     """
-    table = ctx.relations[columns.name]
+    table = ctx.joined(columns)
     onto = columns.grouped_dims if columns.spreads else table.key_dims
     if not len(table):
         along = tuple(columns.dim(role) for role in columns.joined)
@@ -175,11 +177,12 @@ def groups_of(partition: ms.Partition, ctx: Context) -> xr.DataArray:
     if partition.joined or len(partition.grouped) != 1:
         raise SpecDataError(
             f"within={partition.name}[...] partitions by {list(partition.grouped)} and joins "
-            f"on the key column(s) {list(partition.joined)}, and linopy partitions by one "
-            f"value column of a relation keyed by the stepped dimension alone."
+            f"on the member(s) {list(partition.joined)}, and linopy partitions by one "
+            f"mapping of the stepped dimension."
         )
     role = partition.grouped[0]
-    return ctx.relations[partition.name].column(role).rename(partition.dim(role))
+    table = ctx.tables[partition.name].view(partition.table.key)
+    return table.column(role).rename(partition.dim(role))
 
 
 def _defined(name: str, ctx: Context) -> xr.DataArray:

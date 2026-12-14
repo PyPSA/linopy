@@ -112,14 +112,14 @@ def grouped_sum(
     onto: Mapping[str, pd.Index],
 ) -> Array:
     """
-    Sum *array* through the rows of a relation: join, then group by.
+    Sum *array* through the rows of a table: join, then group by.
 
-    Row *i* of the relation reads *array* where each dimension of *joined*
+    Row *i* of the table reads *array* where each dimension of *joined*
     holds its label ``joined[d][i]``, and adds it to the group at the labels
     ``grouped[d][i]``. The result is put onto every label of *onto*, the
     grouped dimensions: a group no row reaches holds the empty sum, which is
-    0 and not an absence. A row lands in as many groups as the relation lists
-    it, so a bare relation sums as a keyed one does.
+    0 and not an absence. A row lands in as many groups as the table lists
+    it, so a flat view sums as a keyed one does.
     """
     rows = pd.RangeIndex(len(next(iter(joined.values()))), name=_ROW)
     if not len(rows):
@@ -243,7 +243,7 @@ def at(
     Read *array* at *positions*: the adjoint of :func:`grouped_sum`.
 
     *positions* holds, for each dimension *array* is read along, the position
-    to read over the relation's key. A key tuple *present* leaves out reads
+    to read over the table's key. A key tuple *present* leaves out reads
     nothing, and its row keeps the operand's own absence rather than a zero.
     """
     expression = as_expression(array)
@@ -274,7 +274,7 @@ def at(
 def nothing_read(
     array: Array, along: tuple[str, ...], onto: Mapping[str, pd.Index]
 ) -> Array:
-    """:func:`at` of *array* read *along* dimensions through a relation keyed *onto* that has no row: absent throughout."""
+    """:func:`at` of *array* read *along* dimensions through a table keyed *onto* that has no row: absent throughout."""
     return _zeros(as_expression(array), along, onto).where(xr.DataArray(False))
 
 
@@ -328,7 +328,7 @@ def positions_of(labels: xr.DataArray, index: pd.Index) -> xr.DataArray:
 
 @dataclass(frozen=True)
 class Groups:
-    """How a relation partitions an axis: the shape every group-wise operator reads."""
+    """How a mapping partitions an axis: the shape every group-wise operator reads."""
 
     labels: np.ndarray
     grouped: xr.DataArray
@@ -342,9 +342,9 @@ class Groups:
 
 def grouped(over: str, labels: np.ndarray, groups: xr.DataArray) -> Groups:
     """
-    How the relation *groups* partitions the axis *over*, groups in order of first appearance.
+    How the mapping *groups* partitions the axis *over*, groups in order of first appearance.
 
-    A coordinate the relation sends nowhere belongs to no group: its ``within``
+    A coordinate the mapping sends nowhere belongs to no group: its ``within``
     is 0, its ``size`` 1 and its ``grouped`` False.
     """
     codes, names = pd.factorize(groups.sel({over: labels}).to_numpy())
@@ -384,7 +384,7 @@ def shift(
 
     *wrap* is cyclic and vacates nothing, *fill* is what the vacated
     positions contribute, and neither leaves them absent. An *offset* that
-    is an array differs per entity and is a gather. *by* is the relation
+    is an array differs per entity and is a gather. *by* is the mapping
     whose groups the translation stays inside.
     """
     offset, partition = _grouping(array, over, offset, by)
@@ -465,7 +465,7 @@ def _merged(values: list[Array]) -> Array:
 def _grouping(
     array: Array, over: str, amount: Amount, by: xr.DataArray | None
 ) -> tuple[Amount, Groups | None]:
-    """*amount* read per group, beside how *by* partitions *over*; no relation keeps the axis whole."""
+    """*amount* read per group, beside how *by* partitions *over*; no mapping keeps the axis whole."""
     if by is None:
         return amount, None
     return per_group(amount, by), grouped(over, np.asarray(array.indexes[over]), by)

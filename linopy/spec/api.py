@@ -3,8 +3,8 @@ Build a model from a spec, and read a spec-built model's results.
 
 A spec-built model is a plain linopy model. The build reads its data from
 the sources it is given and, asked to ``store`` it, writes the spec's
-parameters, unfilled with a missing row a NaN hole, and its relations into
-``model.parameters``, the data a model is rebuilt from. What a spec adds
+parameters, unfilled with a missing row a NaN hole, and the tables of its
+dimensions into ``model.parameters``, the data a model is rebuilt from. What a spec adds
 beyond the model is read as a function of the spec, the model and the data:
 :func:`evaluate` folds named expressions over the solution.
 """
@@ -30,9 +30,9 @@ from linopy.spec.attach import (
     Parameter,
     attach,
     fill,
-    member_coords,
     reached_dimensions,
     refuse_taken_aux_names,
+    stored_coords,
 )
 from linopy.spec.builder import build
 from linopy.spec.context import Context, Memo, uses_of
@@ -80,8 +80,7 @@ def build_into(
         variable term where that row does not hold. A parameter
         is read and checked when a built declaration first reads it, so the
         data of one that none reads is not checked, only its key. With
-        *store*, every parameter is read, and a relation ``model.parameters``
-        cannot hold is refused before anything is stored.
+        *store*, every parameter is read.
     NotImplementedError
         A constraint multiplies two variable-carrying operands.
     KeyError, ValueError
@@ -115,14 +114,12 @@ def _build(
     """
     named = _renamer(program, rename)
     attached = attach(program, sources)
-    relations = _storable(attached) if store else {}
     attached.require(program.parameters)
     raw = functools.cache(attached.read)
     if store:
         unfilled = {name: raw(name).values for name in program.parameters}
-        aux = member_coords(attached.tuples, attached.coords)
-        coords = {**attached.coords, **aux}
-        model.parameters = xr.Dataset(unfilled | relations, coords=coords)
+        aux = stored_coords(program, attached.tables)
+        model.parameters = xr.Dataset(unfilled, coords={**attached.coords, **aux})
     ctx = _context(
         attached, uses, model, raw, solved=False, rename=named, dim_order=dim_order
     )
@@ -202,36 +199,6 @@ def _mapped(program: ms.Program, rename: Mapping[str, str]) -> Callable[[str], s
     return named
 
 
-def _storable(attached: Attached) -> dict[str, xr.DataArray]:
-    """
-    Each relation as ``model.parameters`` stores it: its value column over its key.
-
-    Raises
-    ------
-    SpecDataError
-        A relation of more than one key or value column, or a bare one,
-        which no array over a key holds.
-    """
-    stored = {}
-    for name, table in attached.relations.items():
-        rel = table.declared
-        if name in attached.program.dimensions:
-            continue
-        if not _is_storable(rel):
-            raise SpecDataError(
-                f"relation '{name}' has the key column(s) {list(rel.key)} and the value "
-                f"column(s) {list(rel.values)}, and model.parameters stores a relation as "
-                f"one array over its one key column, holding its one value column. Build "
-                f"with store=False and keep the sources to rebuild from."
-            )
-        stored[name] = table.column(rel.values[0]).rename(name)
-    return stored
-
-
-def _is_storable(relation: ms.Relation) -> bool:
-    return len(relation.key) == 1 and len(relation.values) == 1
-
-
 def evaluate(
     spec: SpecLike,
     model: Model,
@@ -255,7 +222,7 @@ def evaluate(
     ------
     KeyError
         *spec* declares no expression of one of *names*, or no *sources* are
-        given and ``model.parameters`` lacks a parameter, relation or dimension
+        given and ``model.parameters`` lacks a parameter or dimension
         index *spec* needs.
     AttributeError
         The model is not solved: a body reads a variable the model holds no
@@ -303,21 +270,8 @@ def _folded(
 
 def _stored(program: ms.Program, model: Model) -> xr.Dataset:
     lacking = [
-        name
-        for name in (*program.parameters, *program.relations)
-        if name not in model.parameters and name not in program.dimensions
+        name for name in program.parameters if name not in model.parameters
     ] + sorted(reached_dimensions(program) - set(model.parameters.indexes))
-    unstorable = [
-        n
-        for n in lacking
-        if n in program.relations and not _is_storable(program.relations[n])
-    ]
-    if unstorable:
-        raise KeyError(
-            f"model.parameters holds no {shown(unstorable)}, and store=True stores no "
-            f"bare, multi-key or multi-value relation: pass the data as "
-            f"evaluate(spec, model, sources=...)"
-        )
     if lacking:
         raise KeyError(
             f"model.parameters holds no {shown(lacking)} that the spec declares: pass the "
@@ -338,13 +292,13 @@ def _context(
     dim_order: tuple[str, ...],
 ) -> Context:
     program = attached.program
-    tables = (model, program, attached.coords, attached.relations)
+    tables = (model, program, attached.coords, attached.tables)
 
     @functools.cache
     def unmasked(name: str) -> Parameter:
         parameter = raw(name)
         return Parameter(
-            fill(program, name, parameter, attached.relations), parameter.present
+            fill(program, name, parameter, attached.tables), parameter.present
         )
 
     conditions = Context(
@@ -356,7 +310,7 @@ def _context(
             return unmasked(name)
         parameter = raw(name)
         inside = admitted(name, conditions)
-        filled = fill(program, name, parameter, attached.relations, inside)
+        filled = fill(program, name, parameter, attached.tables, inside)
         return Parameter(filled, (parameter.present & inside).transpose(*filled.dims))
 
     return Context(
