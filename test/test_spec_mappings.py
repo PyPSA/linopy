@@ -110,7 +110,7 @@ TWINS: dict[str, Any] = {
     "mappings": {"link": {"zone": {"dim": "zone"}}},
     "parameters": {"cost": {"dims": ["bus", "carrier"]}, "demand": {"dims": ["zone"]}},
     "variables": {
-        "flat": {"dims": ["bus", "carrier"], "where": "link", "bounds": {"lower": 0}},
+        "flat": {"dims": ["bus", "carrier"], "where": "link[bus, carrier]", "bounds": {"lower": 0}},
         "keyed": {"dims": ["link"], "bounds": {"lower": 0}},
     },
     "constraints": {

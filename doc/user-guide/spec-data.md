@@ -220,7 +220,7 @@ spread over a member, `sum(at(flow, by=connection[unit, bus]), over=unit)`, is
 built as the sum through the table that it equals and takes no such grid.
 
 The members also read the dimension flat, over `unit` and `bus` with
-`where: connection`, and one model may use both readings:
+`where: "connection[unit, bus]"`, and one model may use both readings:
 `sum(flow, over=[unit, bus], by=connection[zone])` over a flat `flow` and
 `sum(flow, over=connection, by=connection[zone])` over a keyed one build the
 same rows.

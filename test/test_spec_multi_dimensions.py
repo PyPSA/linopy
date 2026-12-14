@@ -108,19 +108,19 @@ FLAT: dict[str, Any] = {
         "efficiency": {
             "dims": ["bus", "snapshot", "unit"],
             "missing": 1,
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "output": {"dims": ["bus", "unit"], "dtype": "bool", "missing": False},
     },
     "variables": {
         "flow": {
             "dims": ["bus", "snapshot", "unit"],
-            "where": "connection",
+            "where": "connection[bus, unit]",
             "bounds": {"lower": 0},
         },
         "spill": {
             **MULTI["variables"]["spill"],
-            "where": "connection AND NOT output",
+            "where": "connection[bus, unit] AND NOT output",
         },
     },
     "constraints": {
@@ -132,7 +132,7 @@ FLAT: dict[str, Any] = {
         "cap": {
             "dims": ["bus", "snapshot", "unit"],
             "expression": "flow <= capacity",
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "total": {
             "dims": ["snapshot", "unit"],
@@ -141,7 +141,7 @@ FLAT: dict[str, Any] = {
         "ramp": {
             "dims": ["bus", "snapshot", "unit"],
             "expression": "flow - shift(flow, along=snapshot, offset=1) <= 0.6 * capacity",
-            "where": "connection",
+            "where": "connection[bus, unit]",
         },
         "spilled": {
             "dims": ["bus", "snapshot", "unit"],
