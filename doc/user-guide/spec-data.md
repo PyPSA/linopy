@@ -51,7 +51,8 @@ Model.from_spec(Path("dispatch.yaml"), sources)  # reads the file
 declares, or an `xarray.Dataset` laid out the way `store=True` writes
 `m.parameters`: its indexes are dimension sources, its data variables
 parameters, and the coordinate `<dimension>.<column>` along a dimension holds
-a member or a mapping of that dimension.
+a member or a mapping of that dimension. linopy reads each mapping off its
+coordinate into a source of its own, a `NaN` a row left out.
 
 Each kind of data takes exactly one shape for tables and one for grids, and
 anything else is refused with `SpecDataError` naming the shape to pass,
@@ -82,10 +83,8 @@ sources["bus"] = generators["bus"].unique(maintain_order=True)  # polars
 ```
 
 A dimension is never derived from a mapping or a parameter: without a source
-under its name, it is refused.
-
-A dimension that declares mappings takes a table instead, as
-*Mappings* describes below.
+under its name, it is refused. Declaring a mapping on a dimension leaves the
+shape of its source as it is.
 
 **Parameters.** A parameter source is read for values, aligned onto the
 dimension members. A parameter over dimensions is
@@ -110,34 +109,36 @@ further column is refused; pass `frame.reset_index()` or select the
 columns.
 
 **Mappings.** A mapping gives each label of a dimension one label of another
-dimension. The dimension that declares it takes one source, its table: a
-column under the dimension's name with one row per label, and one column per
-mapping, named after the mapping. Both readings of the dimension, keyed and
-flat, come from this one table:
+dimension. It takes a source of its own, as a parameter does, keyed as an
+expression reads it: `<dimension>[<mapping>]`. The source is a table with a
+column under the dimension's name and the label each row maps to in a column
+named after the mapping. The dimension's own source stays its labels:
 
 ```python
 # mappings: {line: {bus0: {dim: bus}, bus1: {dim: bus}}}
-sources["line"] = pd.DataFrame(
-    {"line": ["l0", "l1"], "bus0": ["b0", "b1"], "bus1": ["b1", "b2"]}
-)
+sources["line"] = ["l0", "l1"]
+sources["line[bus0]"] = pd.DataFrame({"line": ["l0", "l1"], "bus0": ["b0", "b1"]})
+sources["line[bus1]"] = pd.DataFrame({"line": ["l0", "l1"], "bus1": ["b1", "b2"]})
 ```
 
-Every label in a mapping column must be a label of the target dimension, and
-each label of the dimension takes one row. A null in a mapping column means
-the label maps to nothing. Under `missing: refused` (the default of a
-mapping) a null is refused; declare `missing: absent` on that mapping to
-allow it:
+| Source key       | Shape                                                                    | Refused                                                                                     |
+| ---------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `line`           | the labels, as for any dimension                                         | a table carrying a mapping column beside the labels, with the key to pass it under instead |
+| `line[bus0]`     | a table with exactly the columns `line` and `bus0`, one row per label    | a missing source; a label twice; a label `line` lacks; a value `bus` lacks; a null          |
+
+As in a parameter table, the absence of a value is the absence of the row: a
+label without a row maps to nothing. Under `missing: refused` (the default of
+a mapping) such a label is refused; declare `missing: absent` on the mapping
+to leave labels out. A mapping without a source is refused under either:
 
 ```python
 # mappings: {generator: {carrier: {dim: carrier, missing: absent}}}
-sources["generator"] = pd.DataFrame(
-    {"generator": ["g1", "g2"], "carrier": ["gas", None]}
-)
+sources["generator"] = ["g1", "g2"]
+sources["generator[carrier]"] = pd.DataFrame({"generator": ["g1"], "carrier": ["gas"]})
 ```
 
-A dimension with mappings and no other column, a list or an index, is refused
-with the table to pass. linopy holds a mapping as one position per row and
-never lays it out as a grid. A `sum(..., by=...)` through it joins and groups
+linopy holds a mapping as one position per label and never lays it out as a
+grid. A `sum(..., by=...)` through it joins and groups
 row by row, with mathspec's semantics: `by=` may name a list of columns.
 `within=` partitions by one mapping of the stepped dimension.
 
@@ -162,21 +163,21 @@ sources["efficiency"] = pd.DataFrame(
 )
 ```
 
-A multi-dimension with mappings carries them as further columns of the same
-table, one value per tuple:
+The source of a mapping of a multi-dimension carries the member columns in
+place of the dimension's own, one row per tuple:
 
 ```python
 # mappings: {connection: {zone: {dim: zone}}}
-sources["connection"] = pd.DataFrame(
+sources["connection[zone]"] = pd.DataFrame(
     {"unit": ["u1", "u1"], "bus": ["b1", "b2"], "zone": ["z1", "z1"]}
 )
 ```
 
 A parameter table over a multi-dimension carries the member columns in its
-place, and a row at a tuple the dimension does not list is refused. A mapping
-into a multi-dimension has the name of that dimension, and its table carries
-the target's member columns in its place, so no other column may have the
-name of a member. A grid is a `DataArray` stacked over the members with
+place too, and a row at a tuple the dimension does not list is refused. The
+source of a mapping into a multi-dimension carries the target's member
+columns in place of the mapping's own, so a member of the target may not
+share a name with a member, or the label column, of the dimension that maps. A grid is a `DataArray` stacked over the members with
 `DataArray.stack(connection=["unit", "bus"])`, or one over `connection` that
 carries the coordinates `connection.unit` and `connection.bus`, as every
 result of a built model does. linopy reads such a grid by its member labels,
