@@ -543,11 +543,11 @@ def _matmul_operand_to_matrix(
         has_nan = np.isnan(coo.fill_value) or np.isnan(coo.data).any()
     if has_nan:
         check_user_nan()
-    reference = Dataset(coords={d: indexes[d] for d in contracted} | dict(aux_coords))
+    reference = Dataset(coords=dict(indexes) | dict(aux_coords))
     mismatch = first_mismatched_dim(reference, other)
     if mismatch is not None:
         raise ValueError(_shared_dim_mismatch_message(*mismatch))
-    enforce_aux_conflict([reference, other])
+    enforce_aux_conflict([reference, other], contracted=contracted)
     other = other.transpose(*contracted, *new_dims)
     n_contracted = int(np.prod([len(indexes[d]) for d in contracted], dtype=np.int64))
     n_new = int(np.prod([other.sizes[d] for d in new_dims], dtype=np.int64))
