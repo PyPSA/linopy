@@ -195,7 +195,7 @@ def test_an_empty_dimension_reads_an_empty_table(wrap: Callable[[Any], Any]) -> 
     empty = pl.Series([], dtype=pl.String)
     labels = wrap(pl.DataFrame({"c": empty}))
     rows = wrap(pl.DataFrame({"c": empty, "e": empty}))
-    attached = attach(lower(spec), {"e": ["a"], "c": labels, "c[e]": rows})
+    attached = attach(lower(spec), {"e": ["a"], "c": labels, "c.e": rows})
     assert attached.coords["c"].empty
     assert attached.tables["c"].column("e").size == 0
 
@@ -249,7 +249,7 @@ MAPPING_SPEC: dict[str, Any] = {
 MAPPING_GOOD: dict[str, Any] = {
     "p_max": pd.DataFrame({"g": G, "p_max": [5.0, 5.0, 5.0]}),
     "g": G,
-    "g[b]": G_TABLE,
+    "g.b": G_TABLE,
     "b": ["n", "e"],
 }
 PARTIAL_SPEC = with_(
@@ -259,7 +259,7 @@ PARTIAL_SPEC = with_(
 
 def mapping(program: Any, rows: Any) -> xr.DataArray:
     """The mapping 'b' of the dimension 'g' as *rows* gives it."""
-    return attach(program, {**MAPPING_GOOD, "g[b]": rows}).tables["g"].column("b")
+    return attach(program, {**MAPPING_GOOD, "g.b": rows}).tables["g"].column("b")
 
 
 @pytest.mark.parametrize("missing", ["absent", "refused"])
@@ -270,7 +270,7 @@ def test_a_label_without_a_row_reads_as_its_missing_says(missing: str) -> None:
     if missing == "refused":
         with pytest.raises(
             SpecDataError,
-            match=r"mapping 'g\[b\]' gives no label to 1 label\(s\) of 'g': g='s'",
+            match=r"mapping 'g\.b' gives no label to 1 label\(s\) of 'g': g='s'",
         ):
             mapping(lower(spec), rows)
         return
@@ -291,7 +291,7 @@ MAPPING_SHAPES = {
 
 @pytest.mark.parametrize("rows", MAPPING_SHAPES.values(), ids=MAPPING_SHAPES.keys())
 def test_mapping_shapes_attach_alike(rows: Any) -> None:
-    attached = attach(lower(MAPPING_SPEC), {**MAPPING_GOOD, "g[b]": rows})
+    attached = attach(lower(MAPPING_SPEC), {**MAPPING_GOOD, "g.b": rows})
     assert attached.coords["g"].tolist() == G
     assert attached.tables["g"].column("b").values.tolist() == ["n", "e", "n"]
 
@@ -801,7 +801,7 @@ def test_a_mapping_in_a_dataset_reads_off_the_coordinate_along_its_subject() -> 
     b = np.array(["n", np.nan, "n"], dtype=object)
     dataset = xr.Dataset(coords={"g": G, "g.b": ("g", b), "b": ["n", "e"]})
     from_dataset = attach(lower(PARTIAL_SPEC), dataset).tables["g"]
-    rows = {**MAPPING_GOOD, "g[b]": G_TABLE.drop(index=1)}
+    rows = {**MAPPING_GOOD, "g.b": G_TABLE.drop(index=1)}
     from_table = attach(lower(PARTIAL_SPEC), rows)
     xr.testing.assert_identical(
         from_dataset.column("b"), from_table.tables["g"].column("b")
@@ -941,15 +941,15 @@ MAPPING_REFUSALS = [
         id="no-labels",
     ),
     pytest.param(
-        {"g[b]": None},
-        r"no data provided for mapping 'g\[b\]': pass it under key 'g\[b\]' as a "
+        {"g.b": None},
+        r"no data provided for mapping 'g\.b': pass it under key 'g\.b' as a "
         r"pandas or polars DataFrame with exactly the columns \['g', 'b'\]",
         id="no-mapping-source",
     ),
     *(
         pytest.param(
-            {"g[b]": shape},
-            rf"mapping 'g\[b\]': cannot read {type(shape).__name__} as the label each "
+            {"g.b": shape},
+            rf"mapping 'g\.b': cannot read {type(shape).__name__} as the label each "
             rf"label of 'g' maps to; pass a pandas or polars DataFrame with exactly "
             rf"the columns \['g', 'b'\]",
             id=f"mapping-as-{type(shape).__name__}",
@@ -964,7 +964,7 @@ MAPPING_REFUSALS = [
     pytest.param(
         {"g": G_TABLE},
         r"dimension 'g' arrived as a table carrying the mapping\(s\) \['b'\] beside "
-        r"its labels.*as sources\['g\[b\]'\]: a table with the columns \['g', 'b'\]",
+        r"its labels.*as sources\['g\.b'\]: a table with the columns \['g', 'b'\]",
         id="a-mapping-column-beside-the-labels",
     ),
     pytest.param(
@@ -978,63 +978,63 @@ MAPPING_REFUSALS = [
         id="labels-with-another-column",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.assign(b=["n", "e", "zz"])},
-        r"mapping 'g\[b\]' maps labels to value\(s\) in 'b' that are not 'b' labels: "
+        {"g.b": G_TABLE.assign(b=["n", "e", "zz"])},
+        r"mapping 'g\.b' maps labels to value\(s\) in 'b' that are not 'b' labels: "
         r"'zz'",
         id="a-stray-value",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.assign(g=["w", "s", "zz"])},
-        r"mapping 'g\[b\]' has label\(s\) in dimension 'g' that are not coordinates "
+        {"g.b": G_TABLE.assign(g=["w", "s", "zz"])},
+        r"mapping 'g\.b' has label\(s\) in dimension 'g' that are not coordinates "
         r"of it: 'zz'",
         id="a-row-at-a-label-its-subject-lacks",
     ),
     pytest.param(
-        {"g[b]": pd.DataFrame({"g": ["w", "w", "s", "h"], "b": ["n", "e", "e", "n"]})},
-        r"mapping 'g\[b\]' has more than one row for a coordinate: g='w' \(2 rows\)",
+        {"g.b": pd.DataFrame({"g": ["w", "w", "s", "h"], "b": ["n", "e", "e", "n"]})},
+        r"mapping 'g\.b' has more than one row for a coordinate: g='w' \(2 rows\)",
         id="two-values-for-one-label",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.assign(b=[None, "e", "n"])},
-        r"mapping 'g\[b\]' carries 1 row\(s\) with no value, null or NaN: g='w'.*"
+        {"g.b": G_TABLE.assign(b=[None, "e", "n"])},
+        r"mapping 'g\.b' carries 1 row\(s\) with no value, null or NaN: g='w'.*"
         r"Drop those rows",
         id="a-null-value",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.assign(g=["w", None, "h"])},
-        r"mapping 'g\[b\]' carries 1 row\(s\) with a null label in 'g'",
+        {"g.b": G_TABLE.assign(g=["w", None, "h"])},
+        r"mapping 'g\.b' carries 1 row\(s\) with a null label in 'g'",
         id="a-null-label",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.iloc[1:]},
-        r"mapping 'g\[b\]' gives no label to 1 label\(s\) of 'g': g='w'.*missing: "
+        {"g.b": G_TABLE.iloc[1:]},
+        r"mapping 'g\.b' gives no label to 1 label\(s\) of 'g': g='w'.*missing: "
         r"refused.*\{g: \{b: \{dim: b, missing: absent\}\}\}",
         id="a-label-left-out",
     ),
     pytest.param(
-        {"g[b]": pl.DataFrame({"g": G, "b": [["n"], ["e"], ["n"]]})},
-        r"mapping 'g\[b\]' has label\(s\) of dtype List\(String\) in dimension 'b'",
+        {"g.b": pl.DataFrame({"g": G, "b": [["n"], ["e"], ["n"]]})},
+        r"mapping 'g\.b' has label\(s\) of dtype List\(String\) in dimension 'b'",
         id="list-label",
     ),
     pytest.param(
-        {"g[b]": pd.DataFrame({"g": G, "bus": ["n", "e", "n"]})},
-        rf"mapping 'g\[b\]' arrived as a DataFrame with the columns \['g', 'bus'\], "
+        {"g.b": pd.DataFrame({"g": G, "bus": ["n", "e", "n"]})},
+        rf"mapping 'g\.b' arrived as a DataFrame with the columns \['g', 'bus'\], "
         rf"and {EXACT_COLUMNS} \['g', 'b'\]",
         id="table-without-a-mapping-column",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.assign(note="x")},
-        rf"mapping 'g\[b\]'.*{EXACT_COLUMNS} \['g', 'b'\]",
+        {"g.b": G_TABLE.assign(note="x")},
+        rf"mapping 'g\.b'.*{EXACT_COLUMNS} \['g', 'b'\]",
         id="table-extra-column",
     ),
     pytest.param(
-        {"g[b]": polars(G_TABLE.assign(note="x"))},
-        rf"mapping 'g\[b\]'.*{EXACT_COLUMNS} \['g', 'b'\]",
+        {"g.b": polars(G_TABLE.assign(note="x"))},
+        rf"mapping 'g\.b'.*{EXACT_COLUMNS} \['g', 'b'\]",
         id="polars-table-extra-column",
     ),
     pytest.param(
-        {"g[b]": G_TABLE.set_index("g")},
-        r"mapping 'g\[b\]' arrived as a DataFrame indexed by \['g'\].*never in its "
+        {"g.b": G_TABLE.set_index("g")},
+        r"mapping 'g\.b' arrived as a DataFrame indexed by \['g'\].*never in its "
         r"index",
         id="labels-in-the-index",
     ),
@@ -1052,8 +1052,8 @@ def test_a_mapping_without_a_source_is_refused_whatever_its_missing(
     missing: str,
 ) -> None:
     spec = with_(MAPPING_SPEC, mappings={"g": {"b": {"dim": "b", "missing": missing}}})
-    sources = sources_from(MAPPING_GOOD, {"g[b]": None})
-    with pytest.raises(SpecDataError, match=r"no data provided for mapping 'g\[b\]'"):
+    sources = sources_from(MAPPING_GOOD, {"g.b": None})
+    with pytest.raises(SpecDataError, match=r"no data provided for mapping 'g\.b'"):
         read_all(lower(spec), sources)
 
 
@@ -1131,7 +1131,7 @@ def test_a_table_label_of_its_dimensions_dtype_family_attaches(
     )
     frames = {
         "p": pd.DataFrame({"d": keys, "p": [3.0, 1.0, 2.0]}),
-        "h[d]": pd.DataFrame({"h": ["w", "u", "v"], "d": keys}),
+        "h.d": pd.DataFrame({"h": ["w", "u", "v"], "d": keys}),
     }
     convert = pl.from_pandas if lib == "polars" else (lambda f: f)
     sources = {"d": index, "h": ["w", "u", "v"]}
@@ -1175,7 +1175,7 @@ def test_polars_dates_attach_like_a_dimension_of_them(
     sources = {
         "snapshot": labels,
         "h": ["v", "u"],
-        "h[snapshot]": pl.DataFrame({"h": ["v", "u"], "snapshot": DAYS}),
+        "h.snapshot": pl.DataFrame({"h": ["v", "u"], "snapshot": DAYS}),
         "p": pl.DataFrame({"snapshot": DAYS, "p": [1.0, 2.0]}),
     }
     read = (
@@ -1232,7 +1232,7 @@ def test_a_table_label_of_a_mixed_type_dimension_matches_by_value(
 
 def test_a_stray_mapping_value_over_an_int_target_is_shown_as_written() -> None:
     program = lower({**MAPPING_SPEC, "dimensions": {"g": {}, "b": {"dtype": "int"}}})
-    numbered = {"b": [1, 2], "g[b]": G_TABLE.assign(b=[1, 99, 2])}
+    numbered = {"b": [1, 2], "g.b": G_TABLE.assign(b=[1, 99, 2])}
     sources = sources_from(MAPPING_GOOD, numbered)
     with pytest.raises(SpecDataError, match=r"not 'b' labels: 99\b") as error:
         read_all(program, sources)
@@ -1265,7 +1265,7 @@ def _stray_sources(
         parameter = pd.DataFrame({"d": labels, "p": [1.0, 2.0, 3.0]})
         h = pd.DataFrame({"h": ["u", "v", "w"], "d": column})
         message = f"not 'd' labels: {stray!r}. Every"
-    return {"d": labels, "p": parameter, "h": ["u", "v", "w"], "h[d]": h}, message
+    return {"d": labels, "p": parameter, "h": ["u", "v", "w"], "h.d": h}, message
 
 
 @pytest.mark.parametrize("into", ["parameter", "mapping"])

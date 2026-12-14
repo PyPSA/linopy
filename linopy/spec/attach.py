@@ -25,7 +25,7 @@ member, and its labels are the positions 0..n-1 of the tuples in the table's
 order, each member's labels carried beside them as the auxiliary coordinate
 :func:`aux_names` gives it; a table over it carries the member columns in its
 place. A mapping is read like a parameter, from a table of its own keyed
-``subject[mapping]``, with the label each label of its subject maps to under
+``subject.mapping``, with the label each label of its subject maps to under
 the mapping's name, and a label it maps to nothing a row left out. An alias
 has the labels of its dimension and reads none. The source of a dimension is
 its table in :attr:`mathspec.program.Program.tables`, read in both of its
@@ -348,8 +348,8 @@ def member_columns(
 
 
 def mapping_key(dim: str, role: str) -> str:
-    """The key of the source of the mapping *role* of *dim*, spelled as an expression reads it."""
-    return f"{dim}[{role}]"
+    """The key of the source of the mapping *role* of *dim*, its dimension and its name joined by a dot."""
+    return f"{dim}.{role}"
 
 
 def mapping_keys(program: ms.Program) -> dict[str, tuple[str, str]]:

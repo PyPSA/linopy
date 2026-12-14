@@ -109,22 +109,22 @@ further column is refused; pass `frame.reset_index()` or select the
 columns.
 
 **Mappings.** A mapping gives each label of a dimension one label of another
-dimension. It takes a source of its own, as a parameter does, keyed as an
-expression reads it: `<dimension>[<mapping>]`. The source is a table with a
+dimension. It takes a source of its own, as a parameter does, keyed by the
+dimension and the mapping joined by a dot: `<dimension>.<mapping>`. The source is a table with a
 column under the dimension's name and the label each row maps to in a column
 named after the mapping. The dimension's own source stays its labels:
 
 ```python
 # mappings: {line: {bus0: {dim: bus}, bus1: {dim: bus}}}
 sources["line"] = ["l0", "l1"]
-sources["line[bus0]"] = pd.DataFrame({"line": ["l0", "l1"], "bus0": ["b0", "b1"]})
-sources["line[bus1]"] = pd.DataFrame({"line": ["l0", "l1"], "bus1": ["b1", "b2"]})
+sources["line.bus0"] = pd.DataFrame({"line": ["l0", "l1"], "bus0": ["b0", "b1"]})
+sources["line.bus1"] = pd.DataFrame({"line": ["l0", "l1"], "bus1": ["b1", "b2"]})
 ```
 
 | Source key       | Shape                                                                    | Refused                                                                                     |
 | ---------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
 | `line`           | the labels, as for any dimension                                         | a table carrying a mapping column beside the labels, with the key to pass it under instead |
-| `line[bus0]`     | a table with exactly the columns `line` and `bus0`, one row per label    | a missing source; a label twice; a label `line` lacks; a value `bus` lacks; a null          |
+| `line.bus0`      | a table with exactly the columns `line` and `bus0`, one row per label    | a missing source; a label twice; a label `line` lacks; a value `bus` lacks; a null          |
 
 As in a parameter table, the absence of a value is the absence of the row: a
 label without a row maps to nothing. Under `missing: refused` (the default of
@@ -134,7 +134,7 @@ to leave labels out. A mapping without a source is refused under either:
 ```python
 # mappings: {generator: {carrier: {dim: carrier, missing: absent}}}
 sources["generator"] = ["g1", "g2"]
-sources["generator[carrier]"] = pd.DataFrame({"generator": ["g1"], "carrier": ["gas"]})
+sources["generator.carrier"] = pd.DataFrame({"generator": ["g1"], "carrier": ["gas"]})
 ```
 
 linopy holds a mapping as one position per label and never lays it out as a
@@ -168,7 +168,7 @@ place of the dimension's own, one row per tuple:
 
 ```python
 # mappings: {connection: {zone: {dim: zone}}}
-sources["connection[zone]"] = pd.DataFrame(
+sources["connection.zone"] = pd.DataFrame(
     {"unit": ["u1", "u1"], "bus": ["b1", "b2"], "zone": ["z1", "z1"]}
 )
 ```

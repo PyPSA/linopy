@@ -160,7 +160,7 @@ Q = xr.DataArray(
 DATA: dict[str, Any] = {
     "t": TT,
     "e": E,
-    "e[g]": pd.DataFrame({"e": E, "g": ["north", "north", "south"]}),
+    "e.g": pd.DataFrame({"e": E, "g": ["north", "north", "south"]}),
     "g": G,
     "p": xr.DataArray([2.0, 4.0, 8.0], coords=[E]),
     "q": Q,

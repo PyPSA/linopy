@@ -147,7 +147,7 @@ def test_a_join_checks_its_operand_rows_without_the_dims_it_adds(
     sources = {
         "t": t,
         "g": G,
-        "g[b]": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
+        "g.b": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
         "b": BUSES,
         "c": pd.DataFrame({"g": G, "c": 1.0}),
         "d": pd.DataFrame({"b": BUSES, "d": 1.0}),

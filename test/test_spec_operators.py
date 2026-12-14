@@ -618,7 +618,7 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             "t": TT,
             "e": E,
             "source_of": pd.DataFrame({"e": ["e1", "e1", "e3"], "t": [1, 3, 0]}),
-            "source_of[source]": pd.DataFrame(
+            "source_of.source": pd.DataFrame(
                 {"e": ["e1", "e1", "e3"], "t": [1, 3, 0], "source": [0, 2, 3]}
             ),
         },
@@ -717,7 +717,7 @@ TABLE_DATA: dict[str, Any] = {
     "k": K,
     "cover": pd.DataFrame({"start": [0, 0, 1, 1, 2, 3], "t": [0, 1, 1, 2, 2, 3]}),
     "zone_of": pd.MultiIndex.from_product([K, TT]).swaplevel().to_frame(index=False),
-    "zone_of[s]": table(
+    "zone_of.s": table(
         pd.Series(
             list("aabbbbaa"), index=pd.MultiIndex.from_product([K, TT]).swaplevel()
         ),
@@ -858,15 +858,15 @@ def test_a_where_reads_one_column_of_several(predicate: str, labels: list[int]) 
             id="a-member-label-its-dimension-lacks",
         ),
         pytest.param(
-            "t[to]",
+            "t.to",
             pd.DataFrame({"t": TT, "from": list("abab")}),
-            r"mapping 't\[to\]' arrived as a DataFrame with the columns \['t', 'from'\]",
+            r"mapping 't\.to' arrived as a DataFrame with the columns \['t', 'from'\]",
             id="a-table-lacking-its-mapping-column",
         ),
         pytest.param(
-            "t[to]",
+            "t.to",
             pd.Series(list("abab"), index=TT),
-            r"mapping 't\[to\]': cannot read Series",
+            r"mapping 't\.to': cannot read Series",
             id="a-mapping-as-a-series",
         ),
     ],

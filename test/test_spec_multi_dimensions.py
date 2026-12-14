@@ -167,7 +167,7 @@ LISTED = [("b1", "u1"), ("b2", "u1"), ("b2", "u2")]
 SOURCES: dict[str, Any] = {
     "unit": UNIT,
     "bus": BUS,
-    "bus[zone]": pd.DataFrame({"bus": BUS, "zone": ["z1", "z2", "z2"]}),
+    "bus.zone": pd.DataFrame({"bus": BUS, "zone": ["z1", "z2", "z2"]}),
     "snapshot": [0, 1, 2],
     "connection": CONNECTION,
     "zone": ["z1", "z2"],
@@ -594,7 +594,7 @@ JOINED_SOURCES: dict[str, Any] = {
     "connection": pd.DataFrame(
         {"unit": ["u1", "u1", "u2"], "port": ["p1", "p2", "p1"]}
     ),
-    "connection[bus]": pd.DataFrame(
+    "connection.bus": pd.DataFrame(
         {
             "unit": ["u1", "u1", "u2"],
             "port": ["p1", "p2", "p1"],
@@ -672,7 +672,7 @@ PICKED_SOURCES: dict[str, Any] = {
     "unit": UNIT,
     "bus": BUS,
     "zone": ["z1", "z2"],
-    "zone[connection]": pd.DataFrame(
+    "zone.connection": pd.DataFrame(
         {"zone": ["z1", "z2"], "unit": ["u2", "u1"], "bus": ["b2", "b1"]}
     ),
     "connection": CONNECTION,
@@ -686,7 +686,7 @@ def test_a_mapping_into_a_multi_dimension_picks_its_tuples_and_rebuilds(
     spec = PICKED.replace("{connection: {dim", f"{{{role}: {{dim").replace(
         "zone[connection]", f"zone[{role}]"
     )
-    sources = {**PICKED_SOURCES, f"zone[{role}]": PICKED_SOURCES["zone[connection]"]}
+    sources = {**PICKED_SOURCES, f"zone.{role}": PICKED_SOURCES["zone.connection"]}
     m = Model.from_spec(spec, sources, store=True)
     rows = {at: terms for at, _, _, terms in _problem(m)}
     flow = ("flow", (("bus", "b2"), ("unit", "u2")))
@@ -724,7 +724,7 @@ def test_synthetic_sources_give_an_alias_no_source_and_a_mapping_its_own() -> No
     sources = synthetic_sources(JOINED, n=3)
     assert "from_unit" not in sources
     assert list(sources["connection"].columns) == ["port", "unit"]
-    assert list(sources["connection[bus]"].columns) == ["port", "unit", "bus"]
+    assert list(sources["connection.bus"].columns) == ["port", "unit", "bus"]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         m = Model.from_spec(JOINED, sources)
@@ -756,19 +756,19 @@ def test_synthetic_sources_give_an_alias_no_source_and_a_mapping_its_own() -> No
         ),
         pytest.param(
             JOINED,
-            {"connection[bus]": JOINED_SOURCES["connection[bus]"].replace("b2", "b9")},
+            {"connection.bus": JOINED_SOURCES["connection.bus"].replace("b2", "b9")},
             "maps labels to value(s) in 'bus' that are not 'bus' labels: 'b9'",
             id="a-mapping-label-its-dimension-lacks",
         ),
         pytest.param(
             JOINED,
-            {"connection[bus]": JOINED_SOURCES["connection[bus]"].replace("p2", "p9")},
+            {"connection.bus": JOINED_SOURCES["connection.bus"].replace("p2", "p9")},
             "has label(s) in member 'port' that are not coordinates of it: 'p9'",
             id="a-mapping-row-at-a-label-its-subject-lacks",
         ),
         pytest.param(
             JOINED,
-            {"connection[bus]": JOINED_SOURCES["connection[bus]"].iloc[[0, 1]]},
+            {"connection.bus": JOINED_SOURCES["connection.bus"].iloc[[0, 1]]},
             "gives no label to 1 label(s) of 'connection': connection=('p1', 'u2')",
             id="a-tuple-the-mapping-leaves-out-under-missing-refused",
         ),

@@ -1,7 +1,7 @@
 """
 Mappings: a column of a dimension's table that gives each label a label of
 another dimension. Each is read from a source of its own, keyed
-``subject[mapping]``: the labels or tuples of its subject and the label each
+``subject.mapping``: the labels or tuples of its subject and the label each
 maps to. One table serves a model that reads the dimension keyed and flat.
 """
 
@@ -150,7 +150,7 @@ TWIN_DATA: dict[str, Any] = {
     "carrier": CARRIER,
     "zone": ["n", "s"],
     "link": LINK,
-    "link[zone]": LINK.assign(zone=["n", "n", "s", "s", "s"]),
+    "link.zone": LINK.assign(zone=["n", "n", "s", "s", "s"]),
     "cost": COST,
     "demand": pd.DataFrame({"zone": ["n", "s"], "demand": [2.0, 3.0]}),
 }
@@ -198,14 +198,14 @@ ZONED_DATA: dict[str, Any] = {
     "snapshot": SNAPSHOT,
     "zone": ["n", "s"],
     "zoning": pd.DataFrame({"generator": ["g1", "g1", "g2"], "snapshot": [0, 1, 0]}),
-    "zoning[zone]": pd.DataFrame(
+    "zoning.zone": pd.DataFrame(
         {
             "generator": ["g1", "g1", "g2"],
             "snapshot": [0, 1, 0],
             "zone": ["n", "n", "s"],
         }
     ),
-    "zoning[area]": pd.DataFrame(
+    "zoning.area": pd.DataFrame(
         {"generator": ["g1", "g2"], "snapshot": [0, 0], "area": ["n", "s"]}
     ),
     "zone_cap": xr.DataArray(
@@ -278,7 +278,7 @@ def test_a_flat_lookup_builds_the_rows_its_pairs_reach(
     assert (labels != -1).values.tolist() == built
 
 
-ZONING = ZONED_DATA["zoning[zone]"]
+ZONING = ZONED_DATA["zoning.zone"]
 
 
 @pytest.mark.parametrize(
@@ -287,7 +287,7 @@ ZONING = ZONED_DATA["zoning[zone]"]
         pytest.param(
             {"zoning": ZONING},
             r"dimension 'zoning' arrived as a table carrying the mapping\(s\) \['zone'\] "
-            r"beside its labels.*sources\['zoning\[zone\]'\]",
+            r"beside its labels.*sources\['zoning\.zone'\]",
             id="a-mapping-column-beside-the-tuples",
         ),
         pytest.param(
@@ -296,35 +296,35 @@ ZONING = ZONED_DATA["zoning[zone]"]
             id="a-mapping-level-beside-the-tuples-of-a-multiindex",
         ),
         pytest.param(
-            {"zoning[zone]": ZONING.iloc[[0, 0, 1, 2]]},
-            r"mapping 'zoning\[zone\]' has more than one row for a coordinate: "
+            {"zoning.zone": ZONING.iloc[[0, 0, 1, 2]]},
+            r"mapping 'zoning\.zone' has more than one row for a coordinate: "
             r"zoning=\('g1', 0\) \(2 rows\)",
             id="a-tuple-twice",
         ),
         pytest.param(
-            {"zoning[zone]": ZONING.assign(snapshot=[0, 1, 1])},
-            r"mapping 'zoning\[zone\]' has row\(s\) at tuples of \['generator', "
+            {"zoning.zone": ZONING.assign(snapshot=[0, 1, 1])},
+            r"mapping 'zoning\.zone' has row\(s\) at tuples of \['generator', "
             r"'snapshot'\] that 'zoning' does not list: generator='g2', snapshot=1",
             id="a-tuple-its-subject-does-not-list",
         ),
         pytest.param(
-            {"zoning[zone]": ZONING.assign(zone=["n", "n", "w"])},
-            r"mapping 'zoning\[zone\]' maps labels to value\(s\) in 'zone' that are not "
+            {"zoning.zone": ZONING.assign(zone=["n", "n", "w"])},
+            r"mapping 'zoning\.zone' maps labels to value\(s\) in 'zone' that are not "
             r"'zone' labels: 'w'",
             id="a-value-its-dimension-lacks",
         ),
         pytest.param(
             {
-                "zoning[area]": ZONING.rename(columns={"zone": "area"}).assign(
+                "zoning.area": ZONING.rename(columns={"zone": "area"}).assign(
                     area=["n", None, "s"]
                 )
             },
-            r"mapping 'zoning\[area\]' carries 1 row\(s\) with no value",
+            r"mapping 'zoning\.area' carries 1 row\(s\) with no value",
             id="a-null-under-missing-absent",
         ),
         pytest.param(
-            {"zoning[zone]": ZONING.iloc[[0, 2]]},
-            r"mapping 'zoning\[zone\]' gives no label to 1 label\(s\) of 'zoning': "
+            {"zoning.zone": ZONING.iloc[[0, 2]]},
+            r"mapping 'zoning\.zone' gives no label to 1 label\(s\) of 'zoning': "
             r"zoning=\('g1', 1\)",
             id="a-tuple-left-out-under-missing-refused",
         ),

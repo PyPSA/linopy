@@ -524,7 +524,7 @@ class Model:
             parameter is a pandas or polars ``DataFrame`` with exactly one
             column per dimension and its values under its own name, a
             ``DataArray`` over its dimensions, or one number if it has none.
-            A mapping is keyed ``<dimension>[<mapping>]`` and is a table with
+            A mapping is keyed ``<dimension>.<mapping>`` and is a table with
             the dimension's column and the label each row maps to under the
             mapping's name; a label without a row maps to nothing, which only
             ``missing: absent`` admits. A table exporting the Arrow stream

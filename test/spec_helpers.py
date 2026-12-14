@@ -80,7 +80,7 @@ def mapped(index: pd.Index, **mappings: Any) -> dict[str, Any]:
     out: dict[str, Any] = {dim: index}
     for role, values in mappings.items():
         rows = [(label, v) for label, v in zip(index, values) if v is not None]
-        out[f"{dim}[{role}]"] = pd.DataFrame(rows, columns=[dim, role])
+        out[f"{dim}.{role}"] = pd.DataFrame(rows, columns=[dim, role])
     return out
 
 

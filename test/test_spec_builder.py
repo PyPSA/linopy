@@ -160,7 +160,7 @@ def test_the_sparse_example_solves_to_its_plain_linopy_model() -> None:
         "bus": BUSES,
         "period": PERIOD,
         "connection": CONNECTION[["unit", "port"]],
-        "connection[bus]": CONNECTION,
+        "connection.bus": CONNECTION,
         "active": ACTIVE,
         "efficiency": HALF,
         "capacity": CAPACITY,
@@ -1077,7 +1077,7 @@ def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
         "t": T,
         "s": GROUPS,
         "lag": lag,
-        "lag[u]": lag.assign(u=[0, 0, 0, 0, 1, 1]),
+        "lag.u": lag.assign(u=[0, 0, 0, 0, 1, 1]),
         "a": xr.DataArray(np.ones((3, 2)), coords=[T, GROUPS]),
         "b": xr.DataArray([[0.0, 2.0]] * 3, coords=[T, GROUPS]),
     }
@@ -2048,8 +2048,8 @@ def zoned_sources(zone: str, convert: Any) -> dict[str, Any]:
     return {
         "g": ["w", "s", "v"],
         "b": ZONED,
-        "g[b]": convert(g),
-        "b[p]": convert(b),
+        "g.b": convert(g),
+        "b.p": convert(b),
         "p": ["e", "l"],
         "price": pd.DataFrame({"b": ZONED, "price": [1.0, 2.0, 3.0]}),
     }
