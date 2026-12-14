@@ -109,7 +109,7 @@ solvers = [
     "knitro>=15.1.0",
 ]
 spec = [
-    "mathspec @ git+https://github.com/energy-models/mathspec.git@067080f09ac69e4b1a88b1de2283eddfa1e2f7f9 ; python_version >= '3.12'",
+    "mathspec @ git+https://github.com/energy-models/mathspec.git@4a4caa24f431c71b8fc624953ef8f6058cefc74c ; python_version >= '3.12'",
     "pyarrow",
 ]
 # GPU-only solvers kept separate to avoid env clutter.
