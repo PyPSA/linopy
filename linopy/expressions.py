@@ -977,6 +977,30 @@ def _check_full_const(value: Any, like: DataArray) -> None:
     )
 
 
+def _without_contracted_aux(
+    expr: LinearExpression, other: DataArray, contracted: Sequence[Hashable]
+) -> tuple[LinearExpression, DataArray]:
+    """
+    ``expr`` and ``other`` without the aux coords that lie solely on the
+    ``contracted`` dims of a ``@`` and name a dim of the other operand: they
+    vanish with the contraction, so they are no §11 clash.
+    """
+
+    def clashing(a: Any, b: Any) -> list[Hashable]:
+        return [
+            n
+            for n, c in a.coords.items()
+            if n not in a.dims and c.ndim and set(c.dims) <= set(contracted)
+            if n in b.dims
+        ]
+
+    if names := clashing(expr, other):
+        expr = expr.drop_vars(names)
+    if names := clashing(other, expr):
+        other = other.drop_vars(names)
+    return expr, other
+
+
 def _densified_operand(other: DataArray, reason: str) -> DataArray:
     """
     ``other``, a pydata/sparse-backed operand, densified with a
@@ -1261,6 +1285,10 @@ class BaseExpression(ABC):
         """
         if is_nan_scalar(other):
             check_user_nan()
+        if isinstance(other, DataArray):
+            # §11 before the broadcast, which fails on a clash with xarray's text
+            enforce_no_multiindex(other, context="The constant")
+            enforce_aux_conflict([self.const, other])
         da = broadcast_to_coords(other, coords=self.coords, strict=False)
         if da.isnull().any():
             check_user_nan()
@@ -1894,6 +1922,10 @@ class BaseExpression(ABC):
 
     def _broadcast_rhs(self, rhs: ConstantLike) -> DataArray:
         """Broadcast a constant RHS onto the expression's coordinates."""
+        if isinstance(rhs, DataArray):
+            # §11 before the broadcast, which fails on a clash with xarray's text
+            enforce_no_multiindex(rhs, context="The constant")
+            enforce_aux_conflict([self.const, rhs])
         rhs = broadcast_to_coords(rhs, coords=self.coords, strict=False)
         _log_extra_rhs_dims(rhs, self.coord_dims)
         return rhs
@@ -2946,6 +2978,9 @@ class LinearExpression(BaseExpression):
                 other = _densified_operand(other, reason)
 
         common_dims = list(set(expr.coord_dims).intersection(other.dims))
+        if other_is_const:
+            enforce_aux_conflict([expr.const, other], contracted=common_dims)
+            expr, other = _without_contracted_aux(expr, other, common_dims)
         res = (expr * other).sum(dim=common_dims)
         if other_is_const and common_dims and bool((other == 0).any()):
             res = res.densify_terms()

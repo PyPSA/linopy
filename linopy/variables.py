@@ -7,13 +7,14 @@ This module contains variable related definitions of the package.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from types import NotImplementedType
 from typing import (
     TYPE_CHECKING,
     Any,
     Concatenate,
+    Literal,
     ParamSpec,
     Protocol,
     cast,
@@ -430,6 +431,7 @@ class Variable:
         labels = self.labels
         if isinstance(coefficient, DataArray):
             enforce_no_multiindex(coefficient, context="The constant")
+            enforce_aux_conflict([labels, coefficient])
             extra = [d for d in coefficient.dims if d not in labels.dims]
             if any(d not in coefficient.indexes for d in extra):
                 return None
@@ -1489,6 +1491,46 @@ class Variable:
     assign_attrs = varwrap(Dataset.assign_attrs)
 
     assign_coords = varwrap(assign_flat_coords)
+
+    def drop_vars(
+        self,
+        names: Hashable | Iterable[Hashable],
+        *,
+        errors: Literal["raise", "ignore"] = "raise",
+    ) -> Variable:
+        """
+        Drop auxiliary (non-dimension) coordinates, e.g. to resolve a §11
+        conflict or clash: ``x.drop_vars("week") <= peak`` broadcasts.
+
+        The labels, bounds and model are kept, so the result is the same
+        variable without the coordinates. A dimension or a data field such as
+        ``labels`` cannot be dropped and raises; ``errors="ignore"`` skips only
+        names that are not coordinates.
+
+        Parameters
+        ----------
+        names : hashable or iterable of hashable
+            The auxiliary coordinates to drop.
+        errors : {"raise", "ignore"}, default "raise"
+            Whether a name that is not a coordinate raises or is skipped.
+
+        Returns
+        -------
+        Variable
+        """
+        if isinstance(names, str) or not isinstance(names, Iterable):
+            names = [names]
+        names = list(names)
+        data = self.data
+        protected = [n for n in names if n in data.dims or n in data.data_vars]
+        if protected:
+            raise ValueError(
+                f"Variable.drop_vars drops auxiliary coordinates only; "
+                f"{protected} is a dimension or data field of the variable. "
+                "Select with `.sel(...)` / `.isel(...)` to remove a dimension."
+            )
+        data = data.drop_vars(names, errors=errors)
+        return self.__class__(data, self.model, self.name)
 
     assign = varwrap(assign_fields)  # type: ignore[arg-type]
 

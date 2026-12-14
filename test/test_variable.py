@@ -320,6 +320,30 @@ def test_variable_swap_dims(x: linopy.Variable) -> None:
     assert x.dims == ("second",)
 
 
+def test_variable_drop_vars(backend: Model) -> None:
+    x = backend.add_variables(coords={"d": range(4)}, name="x").assign_coords(
+        g=("d", [0, 0, 1, 1]), h=("d", [1, 2, 3, 4])
+    )
+    dropped = x.drop_vars("g")
+    assert isinstance(dropped, linopy.variables.Variable)
+    assert dropped.name == "x"
+    assert "g" not in dropped.coords and "h" in dropped.coords
+    assert_equal(dropped.labels.drop_vars("h"), x.labels.drop_vars(["g", "h"]))
+    assert "g" in x.coords  # the original is untouched
+
+    assert set(x.drop_vars(["g", "h"]).coords) == {"d"}
+    assert x.drop_vars("missing", errors="ignore").coords.keys() == x.coords.keys()
+    with pytest.raises(ValueError, match="missing"):
+        x.drop_vars("missing")
+
+
+@pytest.mark.parametrize("name", ["d", "labels", "lower"])
+def test_variable_drop_vars_refuses_dims_and_fields(backend: Model, name: str) -> None:
+    x = backend.add_variables(coords={"d": range(4)}, name="x")
+    with pytest.raises(ValueError, match="auxiliary coordinates only"):
+        x.drop_vars(name)
+
+
 def test_isnull(x: linopy.Variable) -> None:
     x = x.where([True] * 4 + [False] * 6)
     assert isinstance(x.isnull(), xr.DataArray)
