@@ -35,6 +35,7 @@ from spec_helpers import (  # noqa: E402
     solved,
     with_,
 )
+from spec_helpers import mapped as mapped_by  # noqa: E402
 
 from linopy import Model, read_netcdf  # noqa: E402
 from linopy.spec import evaluate  # noqa: E402
@@ -136,17 +137,11 @@ def mapping_sources(mapped: int) -> dict[str, Any]:
         "cost": pd.DataFrame({"s1": S1, "cost": [1.0, 2.0, 3.0]}),
     }
     for over in (S1, I1):
-        sources[over.name] = pd.DataFrame(
-            {
-                over.name: over,
-                **{
-                    into.name: [
-                        into[i % len(into)] if i < mapped else None for i in range(3)
-                    ]
-                    for into in (S2, I2)
-                },
-            }
-        )
+        given = {
+            into.name: [into[i % len(into)] if i < mapped else None for i in range(3)]
+            for into in (S2, I2)
+        }
+        sources.update(mapped_by(over, **given))
     return sources
 
 

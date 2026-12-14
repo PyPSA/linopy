@@ -202,9 +202,9 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
     every dimension, and a dimension with members lists every other
     combination of their labels, those whose positions add up to an even
     number, or every one under ``missing: refused``. An alias has no source,
-    and a dimension with mappings is a table of its labels or tuples, each
-    mapping cycling through the labels it maps into on its own stride, so
-    that a sum grouping by several mappings reaches every group.
+    and each mapping gives every label or tuple of its subject a label,
+    cycling through the labels it maps into on its own stride, so that a sum
+    grouping by several mappings reaches every group.
 
     Raises
     ------
@@ -212,7 +212,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
-    from linopy.spec.attach import attach, member_columns, member_coords
+    from linopy.spec.attach import attach, mapping_key, mapping_rows, member_coords
 
     program = normalize_spec(spec)
 
@@ -238,12 +238,14 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         rows = tables[dim] if dim in tables else labels[dim].to_frame(index=False)
         over = declared[dim].over or (dim,)
         codes = [pd.Index(labels[m]).get_indexer(rows[m]) for m in over]
-        columns = {}
         for j, role in enumerate(mapped):
-            into = labels[table.dim(role)].to_numpy()
+            target = table.dim(role)
+            into = labels[target].to_numpy()
             turn = sum((1 + j * k) * c for k, c in enumerate(codes))
-            columns[role] = into[turn % len(into)]
-        sources[dim] = member_columns(rows.assign(**columns), tables)
+            values = into[turn % len(into)]
+            sources[mapping_key(dim, role)] = mapping_rows(
+                rows, role, target, values, tables
+            )
     tuples = attach(program, sources).tuples
     for name, parameter in program.parameters.items():
         aux = member_coords(tuples, parameter.dims)

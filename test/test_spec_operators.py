@@ -121,7 +121,7 @@ def labels(data: dict[str, Any], dim: str) -> Any:
 
 
 OPERATOR_DATA: dict[str, Any] = {
-    "t": mapped(TT, s=["a", "a", "b", "b"]),
+    **mapped(TT, s=["a", "a", "b", "b"]),
     "s": S,
     "v": pd.DataFrame({"t": TT, "v": V}),
     "z": pd.DataFrame({"s": S, "z": [10.0, 20.0]}),
@@ -193,7 +193,7 @@ def test_a_shift_on_a_datetime_axis_matches_a_pandas_shift(
 ) -> None:
     within = ", within=t[s]" if grouped else ""
     sources = {
-        "t": HOURLY.s.rename_axis("t").reset_index(),
+        **mapped(HOURS, s=HOURLY.s),
         "s": ["a", "b", "c"],
         "v": HOURLY.v.rename_axis("t").reset_index(),
     }
@@ -234,7 +234,7 @@ def test_a_missing_shift_amount_is_refused_where_a_live_row_reads_it(
     t = pd.Index([0, 1, 2], name="t")
     g = pd.Index([0, 1], name="g")
     data = {
-        "t": mapped(t, g=[0, 0, 1]),
+        **mapped(t, g=[0, 0, 1]),
         "g": g,
         "v": pd.DataFrame({"t": t, "v": [0.0, 4.0, 5.0]}),
         "lag": pd.DataFrame({"g": g[:1], "lag": [1]}),
@@ -272,7 +272,7 @@ def test_an_absent_entity_offset_shifts_to_no_row(edge: str, within: str) -> Non
         "constraints": {"c": {"dims": ["t", "e"], "expression": f"x + {shifted} >= 0"}},
     }
     data = {
-        "t": mapped(TT, s=["a", "a", "b", "b"]),
+        **mapped(TT, s=["a", "a", "b", "b"]),
         "s": S,
         "e": e,
         "lag": pd.DataFrame({"e": ["a"], "lag": [1]}),
@@ -328,7 +328,7 @@ def test_a_trailing_sum_wider_than_its_axis_wraps_onto_the_whole_axis() -> None:
         ),
         pytest.param(
             "sum-back-in-groups",
-            {"t": mapped(TT, s=["a", "a", "b", None])},
+            {**mapped(TT, s=["a", "a", "b", None])},
             [1, 1, 0, np.nan],
             id="member-in-no-group-keeps-no-row",
         ),
@@ -389,7 +389,7 @@ GENS = pd.Index(["g1", "g2"], name="generator")
 def grouped_sources(capacity: pd.Series) -> dict[str, Any]:
     return {
         "bus": ["north", "south"],
-        "generator": mapped(GENS, bus=["north", "north"]),
+        **mapped(GENS, bus=["north", "north"]),
         "capacity": table(capacity, "capacity"),
     }
 
@@ -413,7 +413,7 @@ def test_a_mapping_that_gives_no_label_leaves_every_group_at_the_empty_sum() -> 
         expressions={"per_bus": "sum(out, over=generator, by=generator[bus])"},
     )
     sources = grouped_sources(pd.Series([3.0, 4.0], index=GENS))
-    sources["generator"] = mapped(GENS, bus=[None, None])
+    sources.update(mapped(GENS, bus=[None, None]))
     m = solved(spec, sources)
 
     assert m.objective.value == pytest.approx(0.0)
@@ -519,7 +519,7 @@ def test_a_mapping_into_its_own_dimension_joins_on_it(
 ) -> None:
     t = TT[:3]
     data = {
-        "t": mapped(t, next=[1, 2, 2]),
+        **mapped(t, next=[1, 2, 2]),
         "v": pd.DataFrame({"t": t, "v": V[:3]}),
     }
     m = Model.from_spec(SELF_MAP_SPEC, data)
@@ -539,7 +539,7 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         ),
         {
             **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
-            "generator": mapped(GENS, bus=["south", "south"]),
+            **mapped(GENS, bus=["south", "south"]),
         },
     ),
     "into-its-own-dim": (
@@ -549,7 +549,7 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             "expressions": {"summed": "sum(x, over=t, by=t[next])"},
         },
         {
-            "t": mapped(TT, next=[1, 2, 2, 0]),
+            **mapped(TT, next=[1, 2, 2, 0]),
             "v": pd.DataFrame({"t": TT, "v": V}),
         },
     ),
@@ -563,7 +563,7 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         ),
         {
             **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
-            "generator": mapped(GENS, bus=[None, None]),
+            **mapped(GENS, bus=[None, None]),
         },
     ),
     **{
@@ -582,7 +582,7 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
                 },
             },
             {
-                "t": mapped(TT, s=["a", "a", "b", "b"]),
+                **mapped(TT, s=["a", "a", "b", "b"]),
                 "s": S,
                 "e": E,
                 "lag": pd.DataFrame({"e": E, "lag": [0, 1, 1]}),
@@ -617,7 +617,8 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         {
             "t": TT,
             "e": E,
-            "source_of": pd.DataFrame(
+            "source_of": pd.DataFrame({"e": ["e1", "e1", "e3"], "t": [1, 3, 0]}),
+            "source_of[source]": pd.DataFrame(
                 {"e": ["e1", "e1", "e3"], "t": [1, 3, 0], "source": [0, 2, 3]}
             ),
         },
@@ -706,7 +707,7 @@ TABLES: dict[str, Any] = {
     },
 }
 TABLE_DATA: dict[str, Any] = {
-    "t": mapped(
+    **mapped(
         TT,
         **{"from": ["a", "b", "a", "b"], "to": ["b", "a", "a", "b"]},
         s=["a", "a", "b", "a"],
@@ -715,7 +716,8 @@ TABLE_DATA: dict[str, Any] = {
     "s": S,
     "k": K,
     "cover": pd.DataFrame({"start": [0, 0, 1, 1, 2, 3], "t": [0, 1, 1, 2, 2, 3]}),
-    "zone_of": table(
+    "zone_of": pd.MultiIndex.from_product([K, TT]).swaplevel().to_frame(index=False),
+    "zone_of[s]": table(
         pd.Series(
             list("aabbbbaa"), index=pd.MultiIndex.from_product([K, TT]).swaplevel()
         ),
@@ -856,16 +858,16 @@ def test_a_where_reads_one_column_of_several(predicate: str, labels: list[int]) 
             id="a-member-label-its-dimension-lacks",
         ),
         pytest.param(
-            "t",
+            "t[to]",
             pd.DataFrame({"t": TT, "from": list("abab")}),
-            r"arrived as a DataFrame with the columns \['t', 'from'\]",
-            id="a-table-lacking-a-mapping",
+            r"mapping 't\[to\]' arrived as a DataFrame with the columns \['t', 'from'\]",
+            id="a-table-lacking-its-mapping-column",
         ),
         pytest.param(
-            "t",
+            "t[to]",
             pd.Series(list("abab"), index=TT),
-            r"dimension 't' has the mappings .* and it arrived as Series",
-            id="mappings-as-a-series",
+            r"mapping 't\[to\]': cannot read Series",
+            id="a-mapping-as-a-series",
         ),
     ],
 )
@@ -983,7 +985,7 @@ PARTIAL_CASES: dict[str, list[float]] = {
 
 @pytest.mark.parametrize("key", PARTIAL_CASES)
 def test_a_label_a_mapping_gives_none_reaches_nothing(key: str) -> None:
-    data = {**OPERATOR_DATA, "t": mapped(TT, s=["a", "a", "b", None])}
+    data = {**OPERATOR_DATA, **mapped(TT, s=["a", "a", "b", None])}
     m = solved(operator_spec(), data)
     _, dims, _ = OPERATORS[key]
     name = key.replace("-", "_")
@@ -1008,7 +1010,7 @@ def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
 
 
 def test_a_window_width_no_member_carries_is_a_window_of_nothing() -> None:
-    data = {**OPERATOR_DATA, "t": mapped(TT, s=[None] * 4)}
+    data = {**OPERATOR_DATA, **mapped(TT, s=[None] * 4)}
     m = solved(operator_spec(), data)
     folded = evaluate(operator_spec(), m, "probe_sum_back_group_width")[
         "probe_sum_back_group_width"
@@ -1042,7 +1044,7 @@ def test_a_lookup_into_an_empty_dimension_reads_nothing() -> None:
         "constraints": {"cap": {"dims": ["outage"], "expression": "flow <= 1"}},
     }
     sources = {
-        "outage": pd.DataFrame({"outage": ["a"], "line": ["a"], "transformer": [None]}),
+        **mapped(pd.Index(["a"], name="outage"), line=["a"], transformer=[None]),
         "line": ["a"],
         "transformer": pd.Index([], dtype=object),
     }

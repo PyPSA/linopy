@@ -39,6 +39,7 @@ from spec_helpers import (  # noqa: E402
     UNITS,
     curve,
     eager,
+    mapped,
     needs_examples,
     solved,
     with_,
@@ -158,7 +159,8 @@ def test_the_sparse_example_solves_to_its_plain_linopy_model() -> None:
         "port": PORT,
         "bus": BUSES,
         "period": PERIOD,
-        "connection": CONNECTION,
+        "connection": CONNECTION[["unit", "port"]],
+        "connection[bus]": CONNECTION,
         "active": ACTIVE,
         "efficiency": HALF,
         "capacity": CAPACITY,
@@ -479,7 +481,7 @@ ABSENT_SPEC: dict[str, Any] = {
     "objective": {"sense": "maximize", "expression": "sum(x)"},
 }
 ABSENT_DATA: dict[str, Any] = {
-    "t": pd.DataFrame({"t": T, "s": ["p", "p", "q"]}),
+    **mapped(T, s=["p", "p", "q"]),
     "s": GROUPS,
     "a": xr.DataArray([2.0, 3.0], coords=[T[1:]]),
     "z": xr.DataArray([5.0], coords=[GROUPS[1:]]),
@@ -967,7 +969,7 @@ def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() 
 
 
 SUCC = {"mappings": {"t": {"u": {"dim": "t"}}}}
-SUCC_DATA = {**ZERO_AT_0, "t": pd.DataFrame({"t": T, "u": [1, 0, 1]})}
+SUCC_DATA = {**ZERO_AT_0, **mapped(T, u=[1, 0, 1])}
 
 
 @pytest.mark.parametrize(
@@ -1070,11 +1072,12 @@ def test_a_where_guards_a_reader_along_the_axes_it_does_not_move(
         constraints={"row": row},
         objective={"sense": "minimize", "expression": "sum(x, over=[t, s])"},
     )
-    lag = {"t": [0, 0, 1, 1, 2, 2], "s": ["p", "q"] * 3, "u": [0, 0, 0, 0, 1, 1]}
+    lag = pd.DataFrame({"t": [0, 0, 1, 1, 2, 2], "s": ["p", "q"] * 3})
     data = {
         "t": T,
         "s": GROUPS,
-        "lag": pd.DataFrame(lag),
+        "lag": lag,
+        "lag[u]": lag.assign(u=[0, 0, 0, 0, 1, 1]),
         "a": xr.DataArray(np.ones((3, 2)), coords=[T, GROUPS]),
         "b": xr.DataArray([[0.0, 2.0]] * 3, coords=[T, GROUPS]),
     }
@@ -1289,9 +1292,7 @@ PER_LABEL: dict[str, Any] = {
 }
 PER_LABEL_DATA: dict[str, Any] = {
     "kind": ["Gen", "Load", "Store"],
-    "e": pd.DataFrame(
-        {"e": ["g", "l", "s", "u"], "kind": ["Gen", "Load", "Store", None]}
-    ),
+    **mapped(pd.Index(list("glsu"), name="e"), kind=["Gen", "Load", "Store", None]),
     "step": pd.DataFrame({"e": ["g"], "step": [5]}),
 }
 
@@ -2045,8 +2046,10 @@ def zoned_sources(zone: str, convert: Any) -> dict[str, Any]:
     g = pd.DataFrame({"g": ["w", "s", "v"], "b": labels[[2, 0, 1]]})
     b = pd.DataFrame({"b": ZONED, "p": ["e", "e", "l"]})
     return {
-        "g": convert(g),
-        "b": convert(b),
+        "g": ["w", "s", "v"],
+        "b": ZONED,
+        "g[b]": convert(g),
+        "b[p]": convert(b),
         "p": ["e", "l"],
         "price": pd.DataFrame({"b": ZONED, "price": [1.0, 2.0, 3.0]}),
     }

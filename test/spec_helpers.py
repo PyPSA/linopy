@@ -74,9 +74,14 @@ def table(series: pd.Series, column: str) -> pd.DataFrame:
     return series.rename(column).reset_index()
 
 
-def mapped(index: pd.Index, **mappings: Any) -> pd.DataFrame:
-    """The table of the dimension *index* labels: its labels, and the label each mapping gives each of them."""
-    return pd.DataFrame({index.name: index, **mappings})
+def mapped(index: pd.Index, **mappings: Any) -> dict[str, Any]:
+    """The sources of the dimension *index* labels: its labels, and per mapping the label it gives each of them, a row left out for ``None``."""
+    dim = index.name
+    out: dict[str, Any] = {dim: index}
+    for role, values in mappings.items():
+        rows = [(label, v) for label, v in zip(index, values) if v is not None]
+        out[f"{dim}[{role}]"] = pd.DataFrame(rows, columns=[dim, role])
+    return out
 
 
 def eager(spec: Any, sources: Any, **kwargs: Any) -> Model:
@@ -129,7 +134,7 @@ WHERE_SPEC: dict[str, Any] = {
     "objective": {"sense": "minimize", "expression": "sum(x) + sum(y)"},
 }
 WHERE_DATA: dict[str, Any] = {
-    "t": mapped(TT, s=["a", "a", "b", None], other=["a", "b", "b", "a"]),
+    **mapped(TT, s=["a", "a", "b", None], other=["a", "b", "b", "a"]),
     "s": S,
     "d": DAYS,
     "flag": pd.DataFrame({"t": TT[:2], "flag": [True, False]}),

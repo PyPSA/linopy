@@ -1,8 +1,8 @@
 """
 Mappings: a column of a dimension's table that gives each label a label of
-another dimension. A plain dimension carries them beside its labels, a
-dimension with members beside its tuples, and one table serves a model that
-reads the dimension keyed and flat.
+another dimension. Each is read from a source of its own, keyed
+``subject[mapping]``: the labels or tuples of its subject and the label each
+maps to. One table serves a model that reads the dimension keyed and flat.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ pytest.importorskip("highspy")
 from spec_helpers import mapped, solved  # noqa: E402
 
 from linopy import Model  # noqa: E402
-from linopy.spec import evaluate  # noqa: E402
+from linopy.spec import SpecDataError, evaluate  # noqa: E402
 
 TT = pd.Index([0, 1, 2, 3], name="t")
 V = [1.0, 2.0, 4.0, 8.0]
@@ -64,7 +64,7 @@ def plain(mappings: dict[str, Any], by: str) -> dict[str, Any]:
             {"s": ["a", "a", "b", None], "zone": list("nssn")},
             "s",
             [3.0, 4.0],
-            id="an-absent-mapping-leaves-its-null-label-out",
+            id="an-absent-mapping-leaves-a-label-without-a-row-out",
         ),
         pytest.param(
             {"s": ABSENT_S, "zone": ZONE},
@@ -80,7 +80,7 @@ def test_a_plain_dimension_sums_through_each_of_its_mappings(
 ) -> None:
     spec = plain(mappings, by)
     data = {
-        "t": mapped(TT, **columns),
+        **mapped(TT, **columns),
         "s": ["a", "b"],
         "zone": ["n", "s"],
         "v": pd.DataFrame({"t": TT, "v": V}),
@@ -96,7 +96,6 @@ LINK = pd.DataFrame(
     {
         "bus": ["b1", "b2", "b2", "b3", "b3"],
         "carrier": ["gas", "gas", "wind", "gas", "wind"],
-        "zone": ["n", "n", "s", "s", "s"],
     }
 )
 COST = xr.DataArray([[1.0, 9.0], [2.0, 3.0], [9.0, 4.0]], coords=[BUS, CARRIER])
@@ -151,6 +150,7 @@ TWIN_DATA: dict[str, Any] = {
     "carrier": CARRIER,
     "zone": ["n", "s"],
     "link": LINK,
+    "link[zone]": LINK.assign(zone=["n", "n", "s", "s", "s"]),
     "cost": COST,
     "demand": pd.DataFrame({"zone": ["n", "s"], "demand": [2.0, 3.0]}),
 }
@@ -197,13 +197,16 @@ ZONED_DATA: dict[str, Any] = {
     "generator": GENERATOR,
     "snapshot": SNAPSHOT,
     "zone": ["n", "s"],
-    "zoning": pd.DataFrame(
+    "zoning": pd.DataFrame({"generator": ["g1", "g1", "g2"], "snapshot": [0, 1, 0]}),
+    "zoning[zone]": pd.DataFrame(
         {
             "generator": ["g1", "g1", "g2"],
             "snapshot": [0, 1, 0],
             "zone": ["n", "n", "s"],
-            "area": ["n", None, "s"],
         }
+    ),
+    "zoning[area]": pd.DataFrame(
+        {"generator": ["g1", "g2"], "snapshot": [0, 0], "area": ["n", "s"]}
     ),
     "zone_cap": xr.DataArray(
         [[1.0, 2.0], [3.0, 4.0]], coords=[SNAPSHOT, pd.Index(["n", "s"], name="zone")]
@@ -273,3 +276,62 @@ def test_a_flat_lookup_builds_the_rows_its_pairs_reach(
     m = Model.from_spec(zoned(constraints={"cap": constraint}), ZONED_DATA)
     labels = m.constraints["cap"].labels.transpose("generator", "snapshot")
     assert (labels != -1).values.tolist() == built
+
+
+ZONING = ZONED_DATA["zoning[zone]"]
+
+
+@pytest.mark.parametrize(
+    ("patch", "match"),
+    [
+        pytest.param(
+            {"zoning": ZONING},
+            r"dimension 'zoning' arrived as a table carrying the mapping\(s\) \['zone'\] "
+            r"beside its labels.*sources\['zoning\[zone\]'\]",
+            id="a-mapping-column-beside-the-tuples",
+        ),
+        pytest.param(
+            {"zoning": ZONING.set_index(list(ZONING.columns)).index},
+            r"dimension 'zoning' arrived as a table carrying the mapping\(s\) \['zone'\]",
+            id="a-mapping-level-beside-the-tuples-of-a-multiindex",
+        ),
+        pytest.param(
+            {"zoning[zone]": ZONING.iloc[[0, 0, 1, 2]]},
+            r"mapping 'zoning\[zone\]' has more than one row for a coordinate: "
+            r"zoning=\('g1', 0\) \(2 rows\)",
+            id="a-tuple-twice",
+        ),
+        pytest.param(
+            {"zoning[zone]": ZONING.assign(snapshot=[0, 1, 1])},
+            r"mapping 'zoning\[zone\]' has row\(s\) at tuples of \['generator', "
+            r"'snapshot'\] that 'zoning' does not list: generator='g2', snapshot=1",
+            id="a-tuple-its-subject-does-not-list",
+        ),
+        pytest.param(
+            {"zoning[zone]": ZONING.assign(zone=["n", "n", "w"])},
+            r"mapping 'zoning\[zone\]' maps labels to value\(s\) in 'zone' that are not "
+            r"'zone' labels: 'w'",
+            id="a-value-its-dimension-lacks",
+        ),
+        pytest.param(
+            {
+                "zoning[area]": ZONING.rename(columns={"zone": "area"}).assign(
+                    area=["n", None, "s"]
+                )
+            },
+            r"mapping 'zoning\[area\]' carries 1 row\(s\) with no value",
+            id="a-null-under-missing-absent",
+        ),
+        pytest.param(
+            {"zoning[zone]": ZONING.iloc[[0, 2]]},
+            r"mapping 'zoning\[zone\]' gives no label to 1 label\(s\) of 'zoning': "
+            r"zoning=\('g1', 1\)",
+            id="a-tuple-left-out-under-missing-refused",
+        ),
+    ],
+)
+def test_a_mapping_source_of_a_dimension_with_members_is_checked(
+    patch: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(SpecDataError, match=match):
+        Model.from_spec(ZONED, {**ZONED_DATA, **patch})
