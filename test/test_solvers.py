@@ -126,6 +126,97 @@ def test_from_name_applies_solver_options(simple_model: Model) -> None:
 @pytest.mark.skipif(
     "scip" not in set(solvers.licensed_solvers), reason="SCIP is not installed"
 )
+@pytest.mark.parametrize("integer", [False, True], ids=["lp", "milp"])
+@pytest.mark.parametrize("timeout", [False, True], ids=["optimal", "timeout"])
+def test_scip_solution_availability(
+    integer: bool, timeout: bool, tmp_path: Path
+) -> None:
+    """Only extract or write SCIP solutions when an incumbent exists."""
+    m = Model()
+
+    if integer:
+        x = m.add_variables(binary=True, coords=[range(20)], name="x")
+    else:
+        x = m.add_variables(lower=0, upper=1, coords=[range(20)], name="x")
+
+    m.add_constraints(x.sum() >= 10)
+    m.add_objective(x.sum())
+
+    solution_fn = tmp_path / "scip.sol"
+    options: dict[str, Any] = {"display/verblevel": 0}
+    if timeout:
+        options["limits/time"] = 0.0
+
+    status, condition = m.solve(
+        solver_name="scip",
+        io_api="lp",
+        problem_fn=tmp_path / "scip.lp",
+        solution_fn=solution_fn,
+        keep_files=True,
+        **options,
+    )
+
+    assert status == "ok"
+    assert m.solver_model is not None
+
+    if timeout:
+        assert condition == "time_limit"
+        assert m.solver_model.getNSols() == 0
+        objective = m.objective.value
+        assert objective is not None
+        assert np.isnan(objective)
+        assert not solution_fn.exists()
+    else:
+        assert condition == "optimal"
+        assert m.solver_model.getNSols() > 0
+        assert m.objective.value == pytest.approx(10.0)
+        assert solution_fn.exists()
+
+
+@pytest.mark.skipif(
+    "scip" not in set(solvers.licensed_solvers), reason="SCIP is not installed"
+)
+def test_scip_solution_limit_preserves_feasible_incumbent(tmp_path: Path) -> None:
+    """Preserve a feasible SCIP incumbent when a solution limit is reached."""
+    m = Model()
+
+    x = m.add_variables(binary=True, coords=[range(50)], name="x")
+    m.add_constraints(x.sum() >= 25)
+    m.add_objective(x.sum())
+
+    solution_fn = tmp_path / "scip.sol"
+
+    options: dict[str, Any] = {
+        "limits/solutions": 1,
+        "presolving/maxrounds": 0,
+        "display/verblevel": 0,
+    }
+
+    status, condition = m.solve(
+        solver_name="scip",
+        io_api="lp",
+        problem_fn=tmp_path / "scip.lp",
+        solution_fn=solution_fn,
+        keep_files=True,
+        **options,
+    )
+
+    assert status == "ok"
+    assert condition == "terminated_by_limit"
+    assert m.solver_model is not None
+    assert m.solver_model.getNSols() > 0
+
+    objective = m.objective.value
+    assert objective is not None
+    assert np.isfinite(objective)
+    assert objective >= 25
+
+    assert solution_fn.exists()
+
+
+@pytest.mark.skipif(
+    "scip" not in set(solvers.licensed_solvers), reason="SCIP is not installed"
+)
 def test_scip_quiet_model_solve(
     simple_model: Model, capfd: pytest.CaptureFixture[str]
 ) -> None:
