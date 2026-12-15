@@ -274,7 +274,7 @@ The parameter's `missing:` decides what a missing row means:
     missing row compares as false there.
 - `absent`: the row is absent, and the absence propagates through the
     arithmetic that reads it. A condition reads the row as false.
-- a value, such as `0`, `1`, `.inf` or `false`: the row takes that value
+- a value, such as `0`, `1` or `false`: the row takes that value
     wherever the parameter is read, a condition included.
 - a reading per label, `{by, fill, otherwise}`: the row takes the reading
     that `fill:` gives the label a mapping holds at its coordinate, and

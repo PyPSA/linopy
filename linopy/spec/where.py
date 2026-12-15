@@ -108,7 +108,7 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
     if isinstance(node, ms.ExpressionComparison):
         return _both(node.op, _side(node.left, ctx), _side(node.right, ctx))
     if isinstance(node, ms.CountComparison):
-        count = _node(node.condition.root, widened(node, ctx)).sum(node.over)
+        count = _node(node.condition.root, widened(node, ctx)).sum(list(node.over))
         return _COMPARISONS[node.op](count, node.value)
     if isinstance(node, ms.TranslatedCondition):
         inner = widened(node, ctx)
@@ -124,14 +124,14 @@ def _condition(node: ms.Condition, ctx: Context) -> xr.DataArray:
         return _compared(arr, node.op, node.value)
     if isinstance(node, ms.DimensionPosition):
         return _position(node, ctx)
-    if isinstance(node, ms.TableComparison):
+    if isinstance(node, ms.DimensionTableComparison):
         arr = ctx.tables[node.name].view(node.dims).column(node.column)
         return _and(_compared(arr, node.op, node.value), arr.notnull())
-    if isinstance(node, ms.TablePairComparison):
+    if isinstance(node, ms.DimensionTablePairComparison):
         left = ctx.tables[node.name].view(node.dims).column(node.column)
         right = ctx.tables[node.other].view(node.dims).column(node.other_column)
         return _both(node.op, left, right)
-    if isinstance(node, ms.TableDefined):
+    if isinstance(node, ms.DimensionTableDefined):
         table = ctx.tables[node.name].view(node.dims)
         return table.held(() if node.column is None else (node.column,)).defined
     if isinstance(node, ms.Not):

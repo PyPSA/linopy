@@ -193,7 +193,7 @@ def _moved_dims(node: ms.Expression | ms.Condition) -> tuple[str, ...]:
     if isinstance(node, ms.Sum):
         return tuple(axis.dimension for axis in node.over)
     if isinstance(node, ms.CountComparison):
-        return (node.over,)
+        return node.over
     if isinstance(node, ms.Translate | ms.WindowSum | ms.TranslatedCondition):
         return (node.along,)
     if isinstance(node, ms.Join | ms.JoinedCondition):

@@ -28,7 +28,7 @@ place. A mapping is read like a parameter, from a table of its own keyed
 ``subject.mapping``, with the label each label of its subject maps to under
 the mapping's name, and a label it maps to nothing a row left out. An alias
 has the labels of its dimension and reads none. The source of a dimension is
-its table in :attr:`mathspec.program.Program.tables`, read in both of its
+its dimension table in :attr:`mathspec.program.Program.dimension_tables`, read in both of its
 views.
 """
 
@@ -283,7 +283,9 @@ def _from_dataset(program: ms.Program, data: xr.Dataset) -> dict[str, Any]:
     the row out. A mapping into a dimension with members holds positions
     along it, read back into its member columns.
     """
-    stored = {d: c for d in program.tables if (c := _stored_columns(program, d))}
+    stored = {
+        d: c for d in program.dimension_tables if (c := _stored_columns(program, d))
+    }
     mapped = {
         name for d in stored for name in aux_names(d, program.mappings_of(d)).values()
     }
@@ -300,7 +302,7 @@ def _from_dataset(program: ms.Program, data: xr.Dataset) -> dict[str, Any]:
             out[dim] = keys.reset_index(drop=True)
         for role in program.mappings_of(dim):
             held = table[role].dropna()
-            target = program.tables[dim].dim(role)
+            target = program.dimension_tables[dim].dim(role)
             rows = mapping_rows(keys.loc[held.index], role, target, held, tuples)
             out[mapping_key(dim, role)] = rows.reset_index(drop=True)
     return out
@@ -356,7 +358,7 @@ def mapping_keys(program: ms.Program) -> dict[str, tuple[str, str]]:
     """The dimension and mapping each mapping source of *program* is keyed for, by its key."""
     return {
         mapping_key(dim, role): (dim, role)
-        for dim in program.tables
+        for dim in program.dimension_tables
         for role in program.mappings_of(dim)
     }
 
@@ -372,7 +374,7 @@ def mapping_columns(program: ms.Program, dim: str, role: str) -> list[str]:
     SpecDataError
         Two columns of one name.
     """
-    target = program.tables[dim].dim(role)
+    target = program.dimension_tables[dim].dim(role)
     columns = [
         *(program.dimensions[dim].over or (dim,)),
         *(program.dimensions[target].over or (role,)),
@@ -467,7 +469,7 @@ def members(program: ms.Program) -> dict[str, tuple[str, ...]]:
 
 def reached_dimensions(program: ms.Program) -> set[str]:
     p = program
-    sections = (p.parameters, p.variables, p.constraints, p.tables)
+    sections = (p.parameters, p.variables, p.constraints, p.dimension_tables)
     return {d for section in sections for decl in section.values() for d in decl.dims}
 
 
@@ -731,7 +733,7 @@ class Table:
     row no label, and :meth:`held` leaves such rows out of a read of it.
     """
 
-    declared: ms.Table
+    declared: ms.DimensionTable
     positions: Mapping[str, pl.Series] = field(compare=False, repr=False)
     coords: Mapping[str, pd.Index]
     at: pl.Series = field(compare=False, repr=False)
@@ -757,7 +759,7 @@ class Table:
 
     @functools.cached_property
     def flat(self) -> Table | None:
-        """The same rows keyed by the members of the dimension, as :attr:`mathspec.program.Table.flat` declares them, ``None`` without members."""
+        """The same rows keyed by the members of the dimension, as :attr:`mathspec.program.DimensionTable.flat` declares them, ``None`` without members."""
         view = self.declared.flat
         if view is None:
             return None
@@ -766,7 +768,7 @@ class Table:
         return Table(view, self.positions, self.coords, at)
 
     def view(self, dims: Iterable[str]) -> Table:
-        """The view a read at *dims* uses, as :meth:`mathspec.program.Table.view` picks it: this one where *dims* has its key, the flat one otherwise."""
+        """The view a read at *dims* uses, as :meth:`mathspec.program.DimensionTable.view` picks it: this one where *dims* has its key, the flat one otherwise."""
         if self.flat is None or set(self.declared.key) <= set(dims):
             return self
         return self.flat
@@ -849,7 +851,7 @@ def _tables(
     """The table of each dimension with an alias, members or mappings, read off its labels and, for each mapping, off the mapping's source."""
     out = {
         name: _implied(name, declared, program.dimensions[name], coords, placed)
-        for name, declared in program.tables.items()
+        for name, declared in program.dimension_tables.items()
     }
     tuples = member_tables(program, out)
     for name, table in out.items():
@@ -866,7 +868,7 @@ def _tables(
 
 def _implied(
     name: str,
-    declared: ms.Table,
+    declared: ms.DimensionTable,
     dimension: ms.Dimension,
     coords: Mapping[str, pd.Index],
     placed: Mapping[str, Mapping[str, pl.Series]],
@@ -909,7 +911,7 @@ def _mapping(
         without a row under ``missing: refused``.
     """
     key = mapping_key(dim, role)
-    declared = program.tables[dim]
+    declared = program.dimension_tables[dim]
     target = declared.dim(role)
     columns = mapping_columns(program, dim, role)
     shape = f"a pandas or polars DataFrame with exactly the columns {columns}"
