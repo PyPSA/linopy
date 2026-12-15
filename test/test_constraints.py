@@ -199,6 +199,19 @@ def test_constraint_zero_rhs_is_unsigned(
     assert not np.signbit(c.rhs.values).any()
 
 
+@pytest.mark.parametrize("n", [2, 3], ids=["square", "non-square"])
+def test_constraint_rhs_with_aux_coord_keeps_layout(backend: Model, n: int) -> None:
+    snapshot = pd.RangeIndex(2, name="snapshot")
+    name = pd.RangeIndex(n, name="name")
+    period = ("snapshot", [2020, 2030])
+    y = backend.add_variables(coords=[name], name="y")
+    coeff = xr.DataArray(np.ones((n, 2)), coords=[name, snapshot])
+    rhs = xr.DataArray(np.arange(2.0 * n).reshape(2, n), coords=[snapshot, name])
+    coeff, rhs = coeff.assign_coords(period=period), rhs.assign_coords(period=period)
+    c = backend.add_constraints(coeff * y >= rhs)
+    xr.testing.assert_equal(c.rhs.transpose(*rhs.dims), rhs)
+
+
 @pytest.mark.parametrize(
     "rhs_factory",
     [

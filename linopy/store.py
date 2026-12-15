@@ -812,11 +812,12 @@ class DenseStore(Store):
 
     def moved(self, rhs: float | np.ndarray) -> tuple[DenseStore, DataArray]:
         store = self.absorbed()
-        const = store.ds.variables["const"]
+        const = self.ds.variables["const"]
         with np.errstate(all="ignore"):
             moved = rhs - const.values
         check_arithmetic_nan(moved, operator.sub, rhs, const.values)
-        zero = xr.Variable(const.dims, np.broadcast_to(0.0, const.shape))
+        held = store.ds.variables["const"]
+        zero = xr.Variable(held.dims, np.broadcast_to(0.0, held.shape))
         kept = DataArray(xr.Variable(const.dims, moved), coords=store.ds.coords)
         return store._derived(store._own(const=zero)), kept
 
