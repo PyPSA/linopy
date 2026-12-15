@@ -168,6 +168,24 @@ def test_reset_solution_clears_previous_optimum() -> None:
     assert m.objective.value is None
 
 
+def test_failed_solver_setup_clears_previous_optimum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_objective(1.0 * x)
+    m.solve(mock_solve=True)
+    monkeypatch.setattr("linopy.model.available_solvers", [])
+
+    with pytest.raises(RuntimeError, match="No solver installed"):
+        m.solve()
+
+    assert m.status == "initialized"
+    assert m.termination_condition == ""
+    assert m.objective.value is None
+    assert "solution" not in x.data
+
+
 def test_remove_variable() -> None:
     m: Model = Model()
 
