@@ -576,6 +576,12 @@ constraints:
   sized:
     dims: [unit, port]
     expression: at(sent, by=connection[unit, port]) <= limit
+  metered:
+    dims: [unit, port]
+    expression: at(sent, by=connection[unit, port], missing=0) <= 1
+  capped:
+    dims: [unit]
+    expression: made <= sum(at(at(capacity, by=connection[unit]), by=connection[unit, port], missing=7), over=port)
 expressions:
   limit:
     dims: [unit, port]
@@ -630,10 +636,15 @@ def test_spreads_state_the_joins_of_dimensions_that_share_a_member(
         "left": 9,
         "fed": 2,
         "sized": 3,
+        "metered": 3,
+        "capped": 2,
     }
     assert m.variables["sent"].upper.values.tolist() == [10.0, 10.0, 5.0]
     sized = [rhs for (name, _), _, rhs, _ in _problem(m) if name == "sized"]
     assert sorted(sized) == [1.0, 10.0, 20.0]
+    capped = [rhs for (name, _), _, rhs, _ in _problem(m) if name == "capped"]
+    assert sorted(capped) == [12.0, 20.0]
+    assert int((m.constraints["metered"].labels != -1).sum()) == 4
     fed = m.constraints["fed"].sel(unit="u2")
     assert sorted(fed.coeffs.values[fed.vars.values >= 0].tolist()) == [-0.5, 1.0]
 

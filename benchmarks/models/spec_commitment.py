@@ -5,8 +5,8 @@ The subject is :meth:`linopy.Model.from_spec`: lowering a spec, attaching
 synthetic data to it and building every variable and constraint it declares.
 Two specs: mathspec's ``commitment.yaml`` example, which lives outside the
 wheel so its directory comes from ``MATHSPEC_EXAMPLES`` and the case skips
-without it, and an inline relation case shaped like ``operators/sum_by.yaml``,
-so the grouped sum through a relation is measured. A sweep value is the
+without it, and an inline mapping case shaped like ``operators/sum_by.yaml``,
+so the grouped sum through a mapping is measured. A sweep value is the
 number of labels per dimension.
 """
 
@@ -31,8 +31,9 @@ dimensions:
   snapshot: { dtype: int }
   generator: { dtype: str }
   bus: { dtype: str }
-relations:
-  gen_bus: { key: generator, values: bus }
+mappings:
+  generator:
+    bus: { dim: bus }
 parameters:
   limit: { dims: [snapshot, bus] }
 variables:
@@ -42,7 +43,7 @@ variables:
 constraints:
   bus_total:
     dims: [snapshot, bus]
-    expression: sum(p, over=generator, by=gen_bus[bus]) <= limit
+    expression: sum(p, over=generator, by=generator[bus]) <= limit
 objective: { sense: minimize, expression: sum(p) }
 """
 

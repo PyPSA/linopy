@@ -479,6 +479,7 @@ class Evaluator:
         source = ctx.joined(columns)
         return (
             join not in ctx.memo.values
+            and join.fill is None
             and len(source) > 0
             and not any(r in source.declared.key for r in columns.joined)
             and not set(join.operand.dims) & set(source.key_dims)
@@ -597,6 +598,8 @@ class Evaluator:
             held = source.rows(landed) >= 0 if columns.spreads else source.defined
             if not bool(held.all()):
                 const = xr.DataArray(0.0).where(held)
+        if const is not None and node.fill is not None:
+            const = const.fillna(node.fill)
         dims = _union([d for d in table.dims if d not in on], add)
         return Table(dims, blocks, const, table.homogeneous)
 

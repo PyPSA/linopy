@@ -76,6 +76,8 @@ OPERATORS: dict[str, tuple[str, list[str], list[float]]] = {
     ),
     "sum-by": ("sum(x, over=t, by=t[s])", ["s"], [3, 12]),
     "at": ("x * at(z, by=t[s])", ["t"], [10, 20, 80, 160]),
+    "at-filled": ("x * at(z, by=t[s], missing=5)", ["t"], [10, 20, 80, 160]),
+    "at-of-a-term-filled": ("at(w, by=t[s], missing=0) + 1", ["t"], [11, 11, 21, 21]),
     "cases": ("x_state", ["t"], [100, 1, 2, 4]),
 }
 
@@ -90,8 +92,14 @@ def operator_spec() -> dict[str, Any]:
             "lag": {"dims": ["s"], "dtype": "int"},
             "width": {"dims": ["s"], "dtype": "int"},
         },
-        "variables": {"x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}}},
-        "constraints": {"fix": {"dims": ["t"], "expression": "x == v"}},
+        "variables": {
+            "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
+            "w": {"dims": ["s"]},
+        },
+        "constraints": {
+            "fix": {"dims": ["t"], "expression": "x == v"},
+            "pin": {"dims": ["s"], "expression": "w == z"},
+        },
         "expressions": {
             "x_state": {
                 "dims": ["t"],
@@ -601,6 +609,19 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
         ),
         grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
     ),
+    "at-of-a-term-filled": (
+        with_(
+            GROUPED_SPEC,
+            variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
+            expressions={
+                "summed": "out + at(2 * imports, by=generator[bus], missing=0)"
+            },
+        ),
+        {
+            **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+            **mapped(GENS, bus=["south", None]),
+        },
+    ),
     "at-along-its-own-key": (
         {
             "dimensions": {
@@ -914,6 +935,11 @@ WHERE_CASES: dict[str, tuple[str, str, list[Any]]] = {
     "str-parameter": ("x", "label", [1, 2]),
     "parameter-comparison": ("x", "cost > 2", [2, 1]),
     "condition": ("x", "late", [2, 3]),
+    "count-over-a-list": (
+        "x",
+        "count(day_cost > 1 AND s != 'b' AND t < 2, over=[d, s]) == 3",
+        [0, 1],
+    ),
     "condition-in-a-conjunction": ("x", "late AND t < 3", [2]),
     "datetime-axis": ("y", "d >= '2030-01-03'", list(WHERE_DATA["d"][2:])),
 }
@@ -978,6 +1004,8 @@ def test_a_position_no_coordinate_holds_is_refused(predicate: str, match: str) -
 PARTIAL_CASES: dict[str, list[float]] = {
     "sum-by": [3.0, 4.0],
     "at": [10.0, 20.0, 80.0, np.nan],
+    "at-filled": [10.0, 20.0, 80.0, 40.0],
+    "at-of-a-term-filled": [11.0, 11.0, 21.0, 1.0],
     "shift-wrap-in-groups": [2.0, 1.0, 4.0, np.nan],
     "sum-back-in-groups": [1.0, 3.0, 4.0, np.nan],
 }
@@ -995,7 +1023,37 @@ def test_a_label_a_mapping_gives_none_reaches_nothing(key: str) -> None:
     )
     xr.testing.assert_allclose(folded, want.rename(folded.name))
     if dims == ["t"]:
-        assert int(m.constraints[f"link_{name}"].labels.sel(t=3)) == -1
+        built = int(m.constraints[f"link_{name}"].labels.sel(t=3)) != -1
+        assert built == bool(want.sel(t=3).notnull())
+
+
+@pytest.mark.parametrize(
+    ("fill", "refused"), [("", False), (", missing=0", True)], ids=["bare", "filled"]
+)
+def test_a_lookup_that_reads_nothing_reads_a_hole_beside_it_only_when_filled(
+    fill: str, refused: bool
+) -> None:
+    """At t=3 the bare lookup is absent and takes the row with it; filled, the row stays and reads the hole of ``u``."""
+    spec = with_(
+        operator_spec(),
+        parameters={"u": {"dims": ["t"]}},
+        constraints={
+            "k": {"dims": ["t"], "expression": f"x <= u + at(z, by=t[s]{fill})"}
+        },
+    )
+    data = {
+        **OPERATOR_DATA,
+        **mapped(TT, s=["a", "a", "b", None]),
+        "u": pd.DataFrame({"t": TT[:3], "u": V[:3]}),
+    }
+    if refused:
+        with pytest.raises(
+            SpecDataError, match="constraint 'k' reads parameter 'u' at t=3, where"
+        ):
+            Model.from_spec(spec, data)
+    else:
+        built = Model.from_spec(spec, data).constraints["k"].labels != -1
+        assert built.values.tolist() == [True, True, True, False]
 
 
 def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:

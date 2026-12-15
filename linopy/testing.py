@@ -231,7 +231,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             sources[dim] = _tuples(decl, labels)
             labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
     tables = {dim: sources[dim] for dim, decl in declared.items() if decl.over}
-    for dim, table in program.tables.items():
+    for dim, table in program.dimension_tables.items():
         mapped = program.mappings_of(dim)
         if not mapped:
             continue

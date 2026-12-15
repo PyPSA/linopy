@@ -27,6 +27,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - A declaration the data leaves without a row builds no row and reads no data. A constraint row without a variable term stays where it holds, e.g. `0 <= 5`, and raises a `SpecDataError` naming the row where it does not, e.g. `0 >= 5`; mathspec skips such a row ([\#993](https://github.com/PyPSA/linopy/issues/993)). Built objects follow the name order of their dimensions, as mathspec sorts every `dims:` list.
 - Options: `store=True` keeps the parameters in `model.parameters` and each member and mapping as the coordinate `<dimension>.<column>`, so the model rebuilds from a netcdf file. `rename=` builds each variable and constraint under the name a mapping or function gives, e.g. `Generator-p` for `Generator_p`. `dim_order=` puts the named dimensions first on every built object. `expressions=False` leaves the named expressions out of `model.expressions`. ([\#1160](https://github.com/PyPSA/linopy/pull/1160), [\#1179](https://github.com/PyPSA/linopy/pull/1179))
 - `linopy.spec.evaluate(spec, model, *names)` evaluates named expressions over the solution; pass it the same `rename` and `dim_order`. `linopy.testing.synthetic_sources` makes test data for a spec.
+- `at(x, by=…, missing=v)` reads `v` where the lookup reads nothing, and `count(…, over=[a, b])` counts over several dimensions. ([\#1240](https://github.com/PyPSA/linopy/pull/1240))
 - Limits: a product of two variables in a constraint is accepted only where the data leaves it no live row.
 
 **Other features**

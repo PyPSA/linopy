@@ -818,8 +818,8 @@ def guarded(row: str, cases: dict[str, Any], otherwise: Any) -> dict[str, Any]:
     return with_(quotient(row), expressions={"used": used})
 
 
-UNRATED = {"unrated": {"when": "a == inf", "expression": 1}}
-RATED = {"rated": {"when": "a < inf", "expression": "a * b"}}
+UNRATED = {"unrated": {"when": "a > 1", "expression": 1}}
+RATED = {"rated": {"when": "a <= 1", "expression": "a * b"}}
 
 
 @pytest.mark.parametrize(
@@ -844,7 +844,7 @@ def test_a_case_value_is_not_refused_where_another_case_applies(
 
 def test_a_case_term_is_not_refused_where_another_case_applies() -> None:
     spec = guarded(
-        "used <= 3", {"unrated": {"when": "a == inf", "expression": "x"}}, "a * b * x"
+        "used <= 3", {"unrated": {"when": "a > 1", "expression": "x"}}, "a * b * x"
     )
     row = Model.from_spec(spec, INF_AT_0).constraints["row"]
     assert row.coeffs.where(row.vars != -1).sum(TERM_DIM).values.tolist() == [1, 4, 5]
@@ -921,7 +921,7 @@ def test_a_case_value_over_an_empty_dimension_is_read_within_its_region() -> Non
         expressions={
             "used": {
                 "dims": ["t", "s"],
-                "cases": {"unrated": {"when": "a == inf", "expression": "y"}},
+                "cases": {"unrated": {"when": "a > 1", "expression": "y"}},
                 "otherwise": "a * b * y",
             }
         },
