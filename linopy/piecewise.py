@@ -1151,6 +1151,10 @@ def add_piecewise_formulation(
         ``active=0``, all auxiliary variables are forced to zero.
         Not supported with ``method="lp"``.
 
+        A continuous gate in ``[0, 1]`` (e.g. a relaxed commitment status)
+        scales the curve with the share that is on: the tuples lie on
+        ``active * f(x / active)``.
+
         ``active`` must cover the formulation's full coordinate.  A
         *partial* gate — one defined over only a subset of the coordinate's
         labels, or carrying masked entries — is rejected.  Pad it
@@ -1774,8 +1778,11 @@ def _add_incremental(
         binary_hi = binary_var.isel(
             {piece_dim: slice(1, None)}, drop=True
         ).assign_coords({piece_dim: delta_lo.coords[piece_dim]})
+        # Piece k+1 opens only once piece k is filled up to the gate, so a
+        # fractional ``active`` scales the whole curve (#1211).
+        filled = delta_lo if active is None else delta_lo + (1 - active)
         model.add_constraints(
-            binary_hi <= delta_lo, name=f"{name}{PWL_BINARY_ORDER_SUFFIX}"
+            binary_hi <= filled, name=f"{name}{PWL_BINARY_ORDER_SUFFIX}"
         )
 
     def weighted(bp: DataArray) -> LinearExpression:

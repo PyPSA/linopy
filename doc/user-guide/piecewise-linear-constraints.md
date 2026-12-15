@@ -480,6 +480,10 @@ m.add_piecewise_formulation(
 - `commit=1`: power operates in \[30, 100\], fuel = f(power)
 - `commit=0`: power = 0, fuel = 0
 
+A continuous gate in \[0, 1\], e.g. a relaxed commitment status, scales
+the curve with the share that is on: at `commit=0.5` power operates in
+\[15, 50\] and fuel = 0.5 · f(power / 0.5).
+
 Not supported with `method="lp"` (gating needs a binary). Use
 `method="auto"`, or *Chord expressions as a building block* for
 manual gating.
