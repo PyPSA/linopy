@@ -2179,10 +2179,14 @@ class Highs(Solver[None]):
             h.writeSolution(path_to_string(solution_fn), 0)
 
         def get_solver_solution() -> Solution:
-            objective = h.getObjectiveValue()
             solution = h.getSolution()
-            if not solution.value_valid:
+            if (
+                not solution.value_valid
+                or h.getInfo().primal_solution_status
+                != highspy.SolutionStatus.kSolutionStatusFeasible
+            ):
                 return Solution()
+            objective = h.getObjectiveValue()
             sol = np.asarray(solution.col_value, dtype=float)
             dual = np.asarray(solution.row_dual, dtype=float)
             if from_file:
