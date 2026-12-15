@@ -328,6 +328,8 @@ class Evaluator:
         if isinstance(node, ms.Sum):
             return self.summed(node, ctx)
         if isinstance(node, ms.Join):
+            if node.fill is not None:
+                raise Unsupported("a lookup that fills where it reads nothing")
             return self.looked_up(node, ctx)
         if isinstance(node, ms.Translate):
             return self.moved(node, ctx)
@@ -478,7 +480,8 @@ class Evaluator:
         columns = join.columns
         source = ctx.joined(columns)
         return (
-            join not in ctx.memo.values
+            join.fill is None
+            and join not in ctx.memo.values
             and len(source) > 0
             and not any(r in source.declared.key for r in columns.joined)
             and not set(join.operand.dims) & set(source.key_dims)

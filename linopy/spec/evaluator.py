@@ -92,7 +92,8 @@ def _evaluated(node: ms.Expression, ctx: Context) -> Value:
     if isinstance(node, ms.Sum):
         return _sum(node, ctx)
     if isinstance(node, ms.Join):
-        return looked_up(_operand(node.operand, widened(node, ctx)), node.columns, ctx)
+        read = looked_up(_operand(node.operand, widened(node, ctx)), node.columns, ctx)
+        return read if node.fill is None else read.fillna(node.fill)
     if isinstance(node, ms.Translate):
         return _moved(node, _operand(node.operand, widened(node, ctx)), ctx, node.fill)
     if isinstance(node, ms.WindowSum):
@@ -621,7 +622,8 @@ def _marks(
     if isinstance(node, ms.Sum):
         return cast(xr.DataArray, _sum(node, ctx, lambda o: of(o).fillna(0.0)))
     if isinstance(node, ms.Join):
-        return cast(xr.DataArray, looked_up(of(node.operand), node.columns, ctx))
+        read = cast(xr.DataArray, looked_up(of(node.operand), node.columns, ctx))
+        return read if node.fill is None else read.fillna(0.0)
     if isinstance(node, ms.Translate | ms.WindowSum):
         operand = of(node.operand)
         if isinstance(node, ms.WindowSum):
