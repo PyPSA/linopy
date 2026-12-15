@@ -675,6 +675,28 @@ REFUSALS = [
         id="null-in-a-polars-table",
     ),
     pytest.param(
+        {"cost": pd.DataFrame({"f": F, "cost": [1.0, np.inf, 2.0]})},
+        r"parameter 'cost' carries 1 row\(s\) with an infinite value: f='a'\..*"
+        r"Drop those rows and declare 'cost' \{missing: absent\}",
+        id="infinite-row",
+    ),
+    pytest.param(
+        {"cost": pl.DataFrame({"f": list(F), "cost": [-np.inf, 1.0, np.inf]})},
+        r"parameter 'cost' carries 2 row\(s\) with an infinite value: f='b'; f='c'",
+        id="infinite-rows-in-a-polars-table",
+    ),
+    pytest.param(
+        {"cap": CAP.where(CAP != 4, -np.inf)},
+        r"parameter 'cap' holds 1 infinite value\(s\): f='a', t=1\..*"
+        r"Set those cells to NaN.*declare 'cap' \{missing: absent\}",
+        id="infinite-cell",
+    ),
+    pytest.param(
+        {"rate": float("inf")},
+        r"parameter 'rate' is one value and that value is infinite",
+        id="infinite-scalar",
+    ),
+    pytest.param(
         {"cost": [1.0, np.nan, 2.0]},
         r"parameter 'cost': cannot read list",
         id="sequence",

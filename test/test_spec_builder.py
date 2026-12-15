@@ -762,14 +762,8 @@ def quotient(expression: str, where: str | None = None) -> dict[str, Any]:
 
 
 ZERO_AT_0 = {"t": T, "a": xr.DataArray([0.0, 1.0, 1.0], coords=[T]), "b": FULL_C}
-INF_AT_0 = {
-    "t": T,
-    "a": xr.DataArray([float("inf"), 1.0, 1.0], coords=[T]),
-    "b": FULL_C,
-}
-
-
-SHIFTED_TERM = "shift(a, along=t, offset=1, edge=0)"
+QUOTIENT = "b * b / b"
+"""``b`` wherever it is not zero, and 0 / 0 on ``t=0`` of :data:`ZERO_AT_0`."""
 
 
 @pytest.mark.parametrize(
@@ -778,26 +772,6 @@ SHIFTED_TERM = "shift(a, along=t, offset=1, edge=0)"
         pytest.param("x + a / b >= 1", ZERO_AT_0, "t=0", id="added"),
         pytest.param("x * (a / b) >= 1", ZERO_AT_0, "t=0", id="coefficient-right"),
         pytest.param("a / b * x >= 1", ZERO_AT_0, "t=0", id="coefficient-left"),
-        pytest.param("x + (a - a) >= 1", INF_AT_0, "t=0", id="inf-minus-inf"),
-        pytest.param("x + a - a >= 1", INF_AT_0, "t=0", id="beside-a-term"),
-        pytest.param("a - x - a >= 1", INF_AT_0, "t=0", id="across-a-term"),
-        pytest.param("x + a >= a", INF_AT_0, "t=0", id="across-sides"),
-        pytest.param("(x + a) * 2 - 2 * a >= 1", INF_AT_0, "t=0", id="scaled-term"),
-        pytest.param("2 * (x + a) - 2 * a >= 1", INF_AT_0, "t=0", id="scaled-left"),
-        pytest.param("(x + a) / 2 - a / 2 >= 1", INF_AT_0, "t=0", id="divided-term"),
-        pytest.param("(x + a) * 2 >= 2 * a", INF_AT_0, "t=0", id="scaled-across-sides"),
-        pytest.param(
-            "x + sum(a, over=t) - sum(a, over=t) >= 1",
-            INF_AT_0,
-            "t=0",
-            id="sums-beside-a-term",
-        ),
-        pytest.param(
-            f"x + {SHIFTED_TERM} - {SHIFTED_TERM} >= 1",
-            INF_AT_0,
-            "t=1",
-            id="shifts-beside-a-term",
-        ),
     ],
 )
 def test_arithmetic_that_makes_data_non_finite_is_refused(
@@ -812,68 +786,101 @@ def test_arithmetic_is_not_refused_on_a_row_masked_out() -> None:
     assert int(m.constraints["row"].labels.sel(t=0)) == -1
 
 
+def limited(**cap: Any) -> dict[str, Any]:
+    """A variable over ``t`` that exists where ``cap`` has a row and stays under it."""
+    bounds = {"lower": 0, "upper": "cap"}
+    return {
+        "dimensions": {"t": {"dtype": "int"}},
+        "parameters": {"cap": {"dims": ["t"], **cap}},
+        "variables": {"x": {"dims": ["t"], "bounds": bounds}},
+        "constraints": {"held": {"dims": ["t"], "expression": "x <= cap"}},
+        "objective": {"sense": "minimize", "expression": "sum(x, over=t)"},
+    }
+
+
+def test_an_infinite_parameter_value_is_refused_naming_the_rewrite() -> None:
+    """Mathspec has no infinite value: a coordinate without a limit has no row (#1241)."""
+    cap = pd.DataFrame({"t": T, "cap": [np.inf, 2.0, 3.0]})
+    with pytest.raises(
+        SpecDataError,
+        match=r"(?s)parameter 'cap' carries 1 row\(s\) with an infinite value: t=0\..*"
+        r"Drop those rows and declare 'cap' \{missing: absent\}",
+    ):
+        Model.from_spec(limited(), {"t": T, "cap": cap})
+
+
+def test_a_missing_absent_row_builds_what_an_infinite_value_would() -> None:
+    cap = pd.DataFrame({"t": T[1:], "cap": [2.0, 3.0]})
+    m = Model.from_spec(limited(missing="absent"), {"t": T, "cap": cap})
+    assert m.variables["x"].upper.values.tolist() == [np.inf, 2.0, 3.0]
+    assert m.constraints["held"].labels.values.tolist()[0] == -1
+    assert (m.constraints["held"].labels.values[1:] != -1).all()
+
+
 def guarded(row: str, cases: dict[str, Any], otherwise: Any) -> dict[str, Any]:
     """:func:`quotient` with a row reading the named expression ``used``, defined by *cases*."""
     used = {"dims": ["t"], "cases": cases, "otherwise": otherwise}
     return with_(quotient(row), expressions={"used": used})
 
 
-UNRATED = {"unrated": {"when": "a > 1", "expression": 1}}
-RATED = {"rated": {"when": "a <= 1", "expression": "a * b"}}
+UNRATED = {"unrated": {"when": "b == 0", "expression": 1}}
+RATED = {"rated": {"when": "b > 0", "expression": QUOTIENT}}
 
 
 @pytest.mark.parametrize(
     ("cases", "otherwise"),
     [
-        pytest.param(UNRATED, "a * b", id="otherwise"),
+        pytest.param(UNRATED, QUOTIENT, id="otherwise"),
         pytest.param(RATED, 1, id="case"),
     ],
 )
 def test_a_case_value_is_not_refused_where_another_case_applies(
     cases: dict[str, Any], otherwise: Any
 ) -> None:
-    """``a * b`` is inf * 0 on ``t=0``, which a case claims: a value is read only within its region (#1148)."""
+    """``b * b / b`` is 0 / 0 on ``t=0``, which a case claims: a value is read only within its region (#1148)."""
     spec = guarded("x <= used", cases, otherwise)
-    m = Model.from_spec(spec, INF_AT_0)
+    m = Model.from_spec(spec, ZERO_AT_0)
     row = m.constraints["row"]
     assert row.rhs.values.tolist() == [1.0, 4.0, 5.0]
     assert row.coeffs.squeeze().values.tolist() == [1.0, 1.0, 1.0]
-    folded = evaluate(spec, m, "used", sources=INF_AT_0)["used"]
+    folded = evaluate(spec, m, "used", sources=ZERO_AT_0)["used"]
     assert folded.values.tolist() == [1.0, 4.0, 5.0]
 
 
 def test_a_case_term_is_not_refused_where_another_case_applies() -> None:
     spec = guarded(
-        "used <= 3", {"unrated": {"when": "a > 1", "expression": "x"}}, "a * b * x"
+        "used <= 3",
+        {"unrated": {"when": "b == 0", "expression": "x"}},
+        f"{QUOTIENT} * x",
     )
-    row = Model.from_spec(spec, INF_AT_0).constraints["row"]
+    row = Model.from_spec(spec, ZERO_AT_0).constraints["row"]
     assert row.coeffs.where(row.vars != -1).sum(TERM_DIM).values.tolist() == [1, 4, 5]
     assert row.rhs.values.tolist() == [3.0, 3.0, 3.0]
 
 
-SHIFTED_PRODUCT = "shift(a * b, along=t, offset=1, edge=0)"
+SHIFTED_QUOTIENT = f"shift({QUOTIENT}, along=t, offset=1, edge=0)"
 
 
 @pytest.mark.parametrize(
     ("cases", "otherwise"),
     [
-        pytest.param({"high": {"when": "b > 4", "expression": 1}}, "a * b", id="own"),
+        pytest.param({"high": {"when": "b > 4", "expression": 1}}, QUOTIENT, id="own"),
         pytest.param(
-            {"pos": {"when": "b > 0", "expression": SHIFTED_PRODUCT}}, 0, id="shift"
+            {"pos": {"when": "b > 0", "expression": SHIFTED_QUOTIENT}}, 0, id="shift"
         ),
-        pytest.param(UNRATED, SHIFTED_PRODUCT, id="otherwise-shift"),
+        pytest.param(UNRATED, SHIFTED_QUOTIENT, id="otherwise-shift"),
         pytest.param(
-            UNRATED, "sum_back(a * b, along=t, window=2)", id="otherwise-window"
+            UNRATED, f"sum_back({QUOTIENT}, along=t, window=2)", id="otherwise-window"
         ),
     ],
 )
 def test_a_case_value_is_refused_where_it_is_read(
     cases: dict[str, Any], otherwise: Any
 ) -> None:
-    """``a * b`` is inf * 0 on ``t=0``, read there by the case that applies, or from ``t=1`` by a shift or window."""
+    """``b * b / b`` is 0 / 0 on ``t=0``, read there by the case that applies, or from ``t=1`` by a shift or window."""
     spec = guarded("x <= used", cases, otherwise)
     with pytest.raises(SpecDataError, match=r"constraint 'row'.*not finite at t=0"):
-        Model.from_spec(spec, INF_AT_0)
+        Model.from_spec(spec, ZERO_AT_0)
 
 
 @pytest.mark.parametrize(
@@ -908,7 +915,7 @@ def test_a_case_that_applies_nowhere_is_not_evaluated(
             }
         },
     )
-    built = build(spec, {**INF_AT_0, "s": GROUPS}).constraints["row"]
+    built = build(spec, {**ZERO_AT_0, "s": GROUPS}).constraints["row"]
     assert built.rhs.values.tolist() == rhs
 
 
@@ -921,12 +928,12 @@ def test_a_case_value_over_an_empty_dimension_is_read_within_its_region() -> Non
         expressions={
             "used": {
                 "dims": ["t", "s"],
-                "cases": {"unrated": {"when": "a > 1", "expression": "y"}},
-                "otherwise": "a * b * y",
+                "cases": {"unrated": {"when": "b == 0", "expression": "y"}},
+                "otherwise": f"{QUOTIENT} * y",
             }
         },
     )
-    data = {**INF_AT_0, "s": pd.Index([], dtype=int, name="s")}
+    data = {**ZERO_AT_0, "s": pd.Index([], dtype=int, name="s")}
     row = Model.from_spec(spec, data).constraints["row"]
     assert row.rhs.values.tolist() == [0.0, 0.0, 0.0]
 
@@ -935,7 +942,7 @@ GATED_ON = {
     "variables": {
         "on": {
             "dims": ["t"],
-            "where": "a < 2",
+            "where": "b > 0",
             "missing": 0,
             "bounds": {"lower": 0, "upper": 1},
         }
@@ -946,17 +953,17 @@ GATED_ON = {
 def test_an_infinity_times_a_term_absent_there_is_not_refused_on_a_row_masked_out() -> (
     None
 ):
-    """``a * on`` read 0 * inf at t=0, a NaN core linopy refused though no row built there."""
-    spec = with_(quotient("x <= a * on", where="a < 2"), **GATED_ON)
-    m = Model.from_spec(spec, INF_AT_0)
+    """``1 / b * on`` read inf * 0 at t=0, a NaN core linopy refused though no row built there."""
+    spec = with_(quotient("x <= 1 / b * on", where="b > 0"), **GATED_ON)
+    m = Model.from_spec(spec, ZERO_AT_0)
     assert m.constraints["row"].labels.values.tolist()[0] == -1, (
         "the row at t=0 is masked out"
     )
 
 
 def test_an_infinity_times_a_term_absent_there_is_refused_on_a_built_row() -> None:
-    with pytest.raises(ValueError, match="produced NaN"):
-        Model.from_spec(with_(quotient("x <= a * on"), **GATED_ON), INF_AT_0)
+    with pytest.raises(SpecDataError, match=r"constraint 'row'.*not finite at t=0"):
+        Model.from_spec(with_(quotient("x <= 1 / b * on"), **GATED_ON), ZERO_AT_0)
 
 
 def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() -> None:

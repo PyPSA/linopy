@@ -931,9 +931,9 @@ WHERE_CASES: dict[str, tuple[str, str, list[Any]]] = {
     "position": ("x", "position(t) == -1", [3]),
     "position-in-groups": ("x", "position(t, within=t[s]) == 0", [0, 2]),
     "bool-parameter": ("x", "flag", [0]),
-    "float-parameter-present-and-finite": ("x", "cost", [0, 2]),
+    "float-parameter-present": ("x", "cost", [0, 2]),
     "str-parameter": ("x", "label", [1, 2]),
-    "parameter-comparison": ("x", "cost > 2", [2, 1]),
+    "parameter-comparison": ("x", "cost > 2", [2]),
     "condition": ("x", "late", [2, 3]),
     "count-over-a-list": (
         "x",

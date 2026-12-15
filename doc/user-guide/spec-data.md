@@ -259,6 +259,20 @@ when every present value is whole, a `bool` when every present value is 0 or
 
 1. Without a hole, floats for an `int` or `bool` parameter are refused.
 
+An infinite value is refused in either shape, as mathspec has no infinite
+value. A coordinate without a limit has no row: drop the row from a table, or
+set the cell of a grid to `NaN`, and declare the parameter `missing: absent`.
+A bound then stays open there and a constraint row reading it is dropped, as
+with an infinite value in core linopy.
+
+```python
+cap = cap[np.isfinite(cap["cap"])]  # a table
+cap = cap.where(np.isfinite(cap))  # a DataArray
+```
+
+A condition reads a missing row as false, so `cap > 100` no longer holds where
+there is no cap. Write `NOT cap OR cap > 100` if it should.
+
 The parameter's `missing:` decides what a missing row means:
 
 - `refused` (the default): every row a declaration reads must be there, or

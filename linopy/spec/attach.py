@@ -75,6 +75,7 @@ from linopy.spec.errors import (
     Tuples,
     coordinate,
     coordinates_shown,
+    first_coordinates,
     shown,
     unknown,
 )
@@ -235,8 +236,8 @@ class Attached:
         SpecDataError
             No data, a shape no reader accepts, a rank other
             than declared, a label its dimension lacks, two rows for one
-            coordinate, a null value in a table row, values of another type
-            than declared.
+            coordinate, a null value in a table row, an infinite value,
+            values of another type than declared.
         """
         if name not in self.program.parameters:
             raise unknown("parameter", name, self.program.parameters)
@@ -1058,6 +1059,12 @@ def _as_array(
     )
 
 
+_NO_INFINITY = (
+    "A mathspec parameter has no infinite value: a coordinate without a limit has no row, "
+    "and {missing: absent} leaves a bound open and drops a constraint row there."
+)
+
+
 def _from_scalar(
     name: str, declared: ms.Parameter, obj: Any
 ) -> Callable[[], Parameter]:
@@ -1068,6 +1075,11 @@ def _from_scalar(
         )
     value = np.asarray(obj)
     _check_value_dtype(name, declared.dtype, value.dtype)
+    if value.dtype.kind == "f" and np.isinf(value):
+        raise SpecDataError(
+            f"parameter '{name}' is one value and that value is infinite. {_NO_INFINITY} "
+            f"Leave '{name}' out of the data and declare it {{missing: absent}}."
+        )
     if declared.dtype == "float":
         value = value.astype(float)
     arr = xr.DataArray(value, name=name)
@@ -1084,6 +1096,14 @@ def _from_dense(
 ) -> Callable[[], Parameter]:
     dims = declared.dims
     _check_dense_dtype(name, declared.dtype, arr)
+    if arr.dtype.kind == "f":
+        infinite = cast(xr.DataArray, np.isinf(arr))
+        if bool(infinite.any()):
+            raise SpecDataError(
+                f"parameter '{name}' holds {int(infinite.sum())} infinite value(s): "
+                f"{first_coordinates(infinite, 3, tuples)}. {_NO_INFINITY} Set those cells to NaN, "
+                f"which a grid reads as a missing row, and declare '{name}' {{missing: absent}}."
+            )
     if set(arr.dims) != set(dims):
         raise SpecDataError(
             f"parameter '{name}' arrived as a DataArray over {list(arr.dims)}, and '{name}' is over "
@@ -1178,6 +1198,15 @@ def _from_table(
     if not len(values):
         values = values.astype(_EMPTY_DTYPES[declared.dtype])
     _check_value_dtype(name, declared.dtype, values.dtype)
+    if values.dtype.kind == "f":
+        infinite = np.isinf(values)
+        if infinite.any():
+            labelled = _label_columns(dims, tuples)
+            raise SpecDataError(
+                f"parameter '{name}' carries {int(infinite.sum())} row(s) with an infinite value: "
+                f"{coordinates_shown(labelled, _rows_at(df, labelled, infinite)[:3], tuples)}. "
+                f"{_NO_INFINITY} Drop those rows and declare '{name}' {{missing: absent}}."
+            )
     onto = {d: coords[d] for d in dims}
     return functools.partial(_on_grid, at, values, onto)
 

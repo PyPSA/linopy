@@ -186,13 +186,11 @@ def groups_of(partition: ms.Partition, ctx: Context) -> xr.DataArray:
 
 
 def _defined(name: str, ctx: Context) -> xr.DataArray:
-    """Where a parameter is defined: a bool reads its value, a float has a row and a finite value, any other a row."""
+    """Where a parameter is defined: a bool reads its value, any other has a row."""
     filled, present = ctx.parameter(name)
     dtype = ctx.program.parameters[name].dtype
     if dtype == "bool":
         return _bool(filled)
-    if dtype == "float":
-        return _and(present, cast(xr.DataArray, np.isfinite(filled)))
     return present
 
 

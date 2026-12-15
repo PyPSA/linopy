@@ -377,8 +377,8 @@ def test_from_spec_stores_parameters_only_when_asked(store: bool) -> None:
 
 def test_from_spec_stores_raw_parameters_and_mappings() -> None:
     m = Model.from_spec(WHERE_SPEC, WHERE_DATA, store=True)
-    for stored in (m.parameters["cost"], m.parameters.coords["t.s"]):
-        assert stored.isnull().values.tolist() == [False] * 3 + [True]
+    assert m.parameters["cost"].isnull().values.tolist() == [False, True, False, True]
+    assert m.parameters.coords["t.s"].isnull().values.tolist() == [False] * 3 + [True]
 
 
 def test_a_missing_parameter_is_refused() -> None:

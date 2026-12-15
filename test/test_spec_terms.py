@@ -164,7 +164,7 @@ DATA: dict[str, Any] = {
     "g": G,
     "p": xr.DataArray([2.0, 4.0, 8.0], coords=[E]),
     "q": Q,
-    "r": Q.where(Q != 0, np.inf).fillna(1.0),
+    "r": xr.full_like(Q, 1e308),
     "lag": xr.DataArray([0, 1, 2], coords=[E]),
     "w": xr.DataArray([[1.0, 2.0, np.nan, 4.0], [5.0, 6.0, 7.0, 8.0]], coords=[G, TT]),
 }
@@ -280,7 +280,9 @@ def test_tz_aware_mapping_labels_build_on_the_term_path(
 
 EAGER: dict[str, dict[str, Any]] = {
     "a-window-sum": row(["e", "t"], "sum_back(y, along=t, window=2) + x <= 1"),
-    "infinite-data-beside-a-term": row(["e", "t"], "y + r * x <= 1"),
+    "a-sum-that-overflows-beside-a-term": row(
+        ["e", "t"], "y + sum(r, over=t) * x <= 1"
+    ),
     "a-product-of-two-terms": with_(
         row(["e"], "x <= 1"),
         objective={"sense": "minimize", "expression": "sum(x * x)"},

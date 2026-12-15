@@ -260,7 +260,7 @@ def test_a_hole_round_trips_and_is_compared(
     )
     p = roundtrip(m, tmp_path, engine)
     assert_model_equal(m, p)
-    assert p.parameters["cost"].isnull().values.tolist() == [False, False, False, True]
+    assert p.parameters["cost"].isnull().values.tolist() == [False, True, False, True]
 
     p.parameters["cost"].values[position] = value
     with pytest.raises(AssertionError):
