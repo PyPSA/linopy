@@ -1027,6 +1027,35 @@ def test_a_label_a_mapping_gives_none_reaches_nothing(key: str) -> None:
         assert built == bool(want.sel(t=3).notnull())
 
 
+@pytest.mark.parametrize(
+    ("fill", "refused"), [("", False), (", missing=0", True)], ids=["bare", "filled"]
+)
+def test_a_lookup_that_reads_nothing_reads_a_hole_beside_it_only_when_filled(
+    fill: str, refused: bool
+) -> None:
+    """At t=3 the bare lookup is absent and takes the row with it; filled, the row stays and reads the hole of ``u``."""
+    spec = with_(
+        operator_spec(),
+        parameters={"u": {"dims": ["t"]}},
+        constraints={
+            "k": {"dims": ["t"], "expression": f"x <= u + at(z, by=t[s]{fill})"}
+        },
+    )
+    data = {
+        **OPERATOR_DATA,
+        **mapped(TT, s=["a", "a", "b", None]),
+        "u": pd.DataFrame({"t": TT[:3], "u": V[:3]}),
+    }
+    if refused:
+        with pytest.raises(
+            SpecDataError, match="constraint 'k' reads parameter 'u' at t=3, where"
+        ):
+            Model.from_spec(spec, data)
+    else:
+        built = Model.from_spec(spec, data).constraints["k"].labels != -1
+        assert built.values.tolist() == [True, True, True, False]
+
+
 def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
     spec: dict[str, Any] = {
         "dimensions": {"t": {"dtype": "int", "ordered": True}, "s": {"dtype": "str"}},
