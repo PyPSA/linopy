@@ -135,13 +135,14 @@ def reformulate_sos2(
     """
     Reformulate SOS2 constraint as binary + linear constraints.
 
-    For the members x[0..m-1] of each set, in order, with upper bounds M[i]:
+    For the active members x[0..m-1] of each set, in order, with upper
+    bounds M[i]:
     - Add m-1 binary segment indicators z[i], one per pair of neighbours
     - x[i] <= M[i] * (z[i-1] + z[i]), without the missing z at either end
     - sum(z) <= 1
 
-    A masked slot is not a member, so its two neighbours are adjacent, as in
-    the solvers' native SOS2. A set with one member is unconstrained.
+    A masked slot is skipped: its active neighbours are adjacent, as in the
+    solvers' native SOS2. A set with one active member is unconstrained.
 
     Parameters
     ----------
@@ -162,7 +163,7 @@ def reformulate_sos2(
     Notes
     -----
     ``z`` is indexed by the first ``n-1`` labels of ``sos_dim``: ``z`` at a
-    label is the segment from the member there to the next member.
+    label is the segment from the active member there to the next one.
     """
     sos_dim = str(var.attrs[SOS_DIM_ATTR])
     name = var.name
@@ -178,9 +179,9 @@ def reformulate_sos2(
     upper_name = f"{prefix}{name}_upper"
     card_name = f"{prefix}{name}_card"
 
-    member = var.labels != -1
+    active = var.labels != -1
     position = xr.DataArray(np.arange(n), coords={sos_dim: var.indexes[sos_dim]})
-    starts_segment = member & (position < position.where(member).max(sos_dim))
+    starts_segment = active & (position < position.where(active).max(sos_dim))
 
     z_coords = [
         pd.Index(var.indexes[sos_dim][:-1], name=sos_dim)
@@ -200,7 +201,7 @@ def reformulate_sos2(
     model.add_constraints(
         var <= M * (z_left.fillna(0) + z_right.fillna(0)),
         name=upper_name,
-        mask=member & (member.sum(sos_dim) >= 2),
+        mask=active & (active.sum(sos_dim) >= 2),
     )
     card = z.sum(dim=sos_dim)
     model.add_constraints(card <= 1, name=card_name, mask=card.has_terms)

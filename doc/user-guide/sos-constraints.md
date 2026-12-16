@@ -321,8 +321,8 @@ $$
 where $M_i \geq \sup\{x_i\}$. Interpretation: $y_i = 1$ activates interval
 $[i, i+1]$, allowing $x_i$ and $x_{i+1}$ to be non-zero.
 
-A masked slot is not a member of its set: $x_1, \ldots, x_n$ are the unmasked
-members in order, so the two members on either side of a masked slot are
+A masked slot is skipped: $x_1, \ldots, x_n$ are the active (unmasked) members
+in order, so the active members on either side of a masked slot are
 consecutive, as in native SOS2.
 
 ## Common Patterns

@@ -195,7 +195,7 @@ class TestSOS2Reformulation:
         z = m.variables["_test_x_z"]
         assert z.sizes["i"] == 1
 
-    def test_sos2_upper_rows_link_each_member_to_its_segments(self) -> None:
+    def test_sos2_with_middle_constraints(self) -> None:
         m = Model()
         idx = pd.Index([0, 1, 2, 3], name="i")
         x = m.add_variables(lower=0, upper=1, coords=[idx], name="x")
@@ -217,11 +217,11 @@ class TestSOS2Reformulation:
     @pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
     def test_sos2_masked_slots_per_set(self) -> None:
         """
-        Members around masked slots are adjacent, set by set (#1242).
+        Active members around masked slots are adjacent, set by set (#1242).
 
         ``sos_dim`` is the second dimension. Set ``a`` keeps only its first
-        and last slot, which are then neighbours; set ``b`` keeps one slot,
-        which is free.
+        and last slot, which are then adjacent; set ``b`` keeps one active
+        slot, which is free.
         """
         m = Model()
         j = pd.Index(["a", "b"], name="j")

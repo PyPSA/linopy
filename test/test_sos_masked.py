@@ -353,8 +353,8 @@ def test_sos_reformulation_with_masked_variables(
     """
     The Big-M reformulation admits the same points as native SOS (#1242).
 
-    A masked slot is not a member of its set, so the two active members around
-    it are adjacent, as in ``addSOS``.
+    A masked slot is skipped, so the two active members around it are
+    adjacent, as in ``addSOS``.
     """
     m, expected_obj, expected_sol = sos_masked_model(
         sos_type=sos_type,
