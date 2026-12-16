@@ -146,16 +146,17 @@ row by row, with mathspec's semantics: `by=` may name a list of columns.
 tuples of member labels that exist. Its source is a table with exactly one
 column per member and one row per tuple, or a `pandas.MultiIndex` whose level
 names are the members. Every label must be a label of its member, and each
-tuple appears once; under `missing: refused` every combination of member labels
-needs a row. linopy labels the dimension with the positions `0..n-1` of the
-tuples, in the order of the table's rows, and carries each member's labels
+tuple appears once. Under `missing: refused`, the default, every combination of
+member labels needs a row; a sparse dimension declares `missing: absent`.
+linopy labels the dimension with the positions `0..n-1` of the tuples, in the
+order of the table's rows, and carries each member's labels
 beside them as an auxiliary coordinate named `<dimension>.<member>`. `rename=`
 may not give a variable or constraint such a name. So `connection` below has
 the labels `0, 1` and the coordinates `connection.unit` and `connection.bus`
 along it:
 
 ```python
-# connection: {over: [unit, bus]}
+# connection: {over: [unit, bus], missing: absent}
 sources["connection"] = pd.DataFrame({"unit": ["u1", "u1"], "bus": ["b1", "b2"]})
 # efficiency: {dims: [connection, snapshot]}
 sources["efficiency"] = pd.DataFrame(

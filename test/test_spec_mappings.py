@@ -90,6 +90,33 @@ def test_a_plain_dimension_sums_through_each_of_its_mappings(
     assert summed.values.tolist() == expected, "each group sums the v its labels map to"
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param("sum(w, over=u, by=u[zone])", id="an-alias-reads-its-mapping"),
+        pytest.param(
+            "sum(at(w, by=t[u]), over=t, by=t[zone])",
+            id="a-dimension-reads-its-alias-column",
+        ),
+    ],
+)
+def test_an_alias_sums_through_the_mapping_of_its_dimension(expression: str) -> None:
+    spec = plain({"zone": ZONE}, "zone")
+    spec["dimensions"]["u"] = {"alias": "t"}
+    spec["parameters"]["w"] = {"dims": ["u"]}
+    spec["expressions"]["summed"]["expression"] = expression
+    data = {
+        **mapped(TT, zone=list("nssn")),
+        "s": ["a", "b"],
+        "zone": ["n", "s"],
+        "v": pd.DataFrame({"t": TT, "v": V}),
+        "w": pd.DataFrame({"u": TT, "w": V}),
+    }
+    m = Model.from_spec(spec, data, store=True)
+    summed = evaluate(spec, m, "summed")["summed"]
+    assert summed.values.tolist() == [9.0, 6.0], "each zone sums the labels it maps"
+
+
 BUS = pd.Index(["b1", "b2", "b3"], name="bus")
 CARRIER = pd.Index(["gas", "wind"], name="carrier")
 LINK = pd.DataFrame(
@@ -104,7 +131,7 @@ TWINS: dict[str, Any] = {
         "bus": {},
         "carrier": {},
         "zone": {},
-        "link": {"over": ["bus", "carrier"]},
+        "link": {"over": ["bus", "carrier"], "missing": "absent"},
     },
     "mappings": {"link": {"zone": {"dim": "zone"}}},
     "parameters": {"cost": {"dims": ["bus", "carrier"]}, "demand": {"dims": ["zone"]}},

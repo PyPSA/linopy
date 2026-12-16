@@ -44,7 +44,10 @@ PARAMETERS: dict[str, Any] = {
 SPREAD = "by=connection[bus, unit]"
 GUARD = "count({listed}, over=unit) >= 1"
 MULTI: dict[str, Any] = {
-    "dimensions": {**DIMENSIONS, "connection": {"over": ["unit", "bus"]}},
+    "dimensions": {
+        **DIMENSIONS,
+        "connection": {"over": ["unit", "bus"], "missing": "absent"},
+    },
     "mappings": MAPPINGS,
     "parameters": {
         **PARAMETERS,
@@ -518,7 +521,7 @@ def test_an_empty_multi_dimension_over_an_int_member_rebuilds_from_its_stored_da
         "dimensions": {
             "unit": {"dtype": "int"},
             "bus": {},
-            "connection": {"over": ["unit", "bus"]},
+            "connection": {"over": ["unit", "bus"], "missing": "absent"},
         },
         "variables": {"flow": {"dims": ["connection"]}},
     }
@@ -539,9 +542,9 @@ dimensions:
   bus: {}
   period: {dtype: int, ordered: true}
   from_unit: {alias: unit}
-  connection: {over: [unit, port]}
-  assignment: {over: [unit, period]}
-  feed: {over: [from_unit, unit]}
+  connection: {over: [unit, port], missing: absent}
+  assignment: {over: [unit, period], missing: absent}
+  feed: {over: [from_unit, unit], missing: absent}
 mappings:
   connection: {bus: {dim: bus}}
 parameters:
@@ -667,7 +670,7 @@ dimensions:
   unit: {}
   bus: {}
   zone: {}
-  connection: {over: [unit, bus]}
+  connection: {over: [unit, bus], missing: absent}
 mappings:
   zone: {connection: {dim: connection}}
 variables:
@@ -746,12 +749,10 @@ def test_synthetic_sources_give_an_alias_no_source_and_a_mapping_its_own() -> No
     ("spec", "patch", "fragment"),
     [
         pytest.param(
-            JOINED.replace(
-                "over: [unit, port]", "over: [unit, port], missing: refused"
-            ),
+            JOINED.replace("over: [unit, port], missing: absent", "over: [unit, port]"),
             {},
             "lists 3 of the 4 combinations of ['port', 'unit']",
-            id="a-combination-left-out-under-missing-refused",
+            id="a-combination-left-out-by-default",
         ),
         pytest.param(
             JOINED,
@@ -784,7 +785,7 @@ def test_synthetic_sources_give_an_alias_no_source_and_a_mapping_its_own() -> No
             id="a-tuple-the-mapping-leaves-out-under-missing-refused",
         ),
         pytest.param(
-            "dimensions: {unit: {}, port: {}, connection: {over: [unit, port]}}\n"
+            "dimensions: {unit: {}, port: {}, connection: {over: [unit, port], missing: absent}}\n"
             "mappings: {unit: {main: {dim: connection}}}",
             {},
             "Two of them share a name",

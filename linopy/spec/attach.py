@@ -848,17 +848,26 @@ def _tables(
     coords: Mapping[str, pd.Index],
     placed: Mapping[str, Mapping[str, pl.Series]],
 ) -> dict[str, Table]:
-    """The table of each dimension with an alias, members or mappings, read off its labels and, for each mapping, off the mapping's source."""
+    """The table of each dimension with an alias, members or mappings, read off its labels and, for each mapping, off the mapping's source; an alias reads those of its dimension."""
     out = {
-        name: _implied(name, declared, program.dimensions[name], coords, placed)
+        name: _implied(program, name, declared, coords, placed)
         for name, declared in program.dimension_tables.items()
     }
     tuples = member_tables(program, out)
-    for name, table in out.items():
-        positions = {
+    mapped = {
+        name: {
             role: _mapping(program, name, role, sources, keys, coords, tuples)
             for role in program.mappings_of(name)
         }
+        for name in out
+    }
+    for name, table in out.items():
+        alias = program.dimensions[name].alias
+        positions = (
+            mapped[name]
+            if alias is None
+            else {r: p.gather(table.positions[alias]) for r, p in mapped[alias].items()}
+        )
         if positions:
             out[name] = Table(
                 table.declared, {**table.positions, **positions}, coords, table.at
@@ -867,23 +876,26 @@ def _tables(
 
 
 def _implied(
+    program: ms.Program,
     name: str,
     declared: ms.DimensionTable,
-    dimension: ms.Dimension,
     coords: Mapping[str, pd.Index],
     placed: Mapping[str, Mapping[str, pl.Series]],
 ) -> Table:
     """
     The table of the dimension *name* without its mappings: a row for each of
-    its labels, in their order, which sends an alias label to itself and a
-    tuple to each of its member labels, at the positions *placed* holds.
+    its labels, in their order, which sends a label to the same label of its
+    aliased dimension and of each of its aliases, and a tuple to each of its
+    member labels, at the positions *placed* holds.
     """
     labels = coords[name]
     at = pl.Series(np.arange(len(labels)))
     positions = {name: at}
-    if dimension.alias is not None:
-        known = coords[dimension.alias]
-        positions[dimension.alias] = pl.Series(known.get_indexer(labels))
+    related = [a for a, d in program.dimensions.items() if d.alias == name]
+    if (alias := program.dimensions[name].alias) is not None:
+        related.append(alias)
+    for other in related:
+        positions[other] = pl.Series(coords[other].get_indexer(labels))
     for member, pos in placed.get(name, {}).items():
         positions[member] = pos.cast(pl.Int64)
     return Table(declared, positions, coords, at)
