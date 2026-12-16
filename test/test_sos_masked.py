@@ -336,3 +336,40 @@ def test_sos_to_file_skips_fully_masked_sos_variable(tmp_path: Path) -> None:
     assert "x-1" not in lp
     sos_section = lp.partition("\nsos\n")[2]
     assert "S1 ::" not in sos_section
+
+
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
+@pytest.mark.parametrize("sos_type", [1, 2])
+@pytest.mark.parametrize(
+    ("sos_var_2d", "mask_on_sos", "mask_on_other"), FIXTURE_CONFIGS
+)
+def test_sos_reformulation_with_masked_variables(
+    sos_masked_model: Callable[..., tuple[Model, float, np.ndarray]],
+    sos_type: int,
+    sos_var_2d: bool,
+    mask_on_sos: MaskOnSos,
+    mask_on_other: bool,
+) -> None:
+    """
+    The Big-M reformulation admits the same points as native SOS (#1242).
+
+    A masked slot is not a member of its set, so the two active members around
+    it are adjacent, as in ``addSOS``.
+    """
+    m, expected_obj, expected_sol = sos_masked_model(
+        sos_type=sos_type,
+        sos_var_2d=sos_var_2d,
+        mask_on_sos=mask_on_sos,
+        mask_on_other=mask_on_other,
+    )
+    m.solve(solver_name="highs", reformulate_sos=True)
+
+    assert m.status == "ok"
+    assert m.objective.value is not None
+    assert m.objective.value == pytest.approx(expected_obj, abs=1e-5)
+    np.testing.assert_allclose(
+        m.variables["sos_var"].solution.values,
+        expected_sol,
+        atol=1e-5,
+        equal_nan=True,
+    )

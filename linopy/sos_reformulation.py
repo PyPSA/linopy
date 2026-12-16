@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
+import xarray as xr
 
 from linopy.constants import SOS_BIG_M_ATTR, SOS_DIM_ATTR, SOS_TYPE_ATTR
 
@@ -128,18 +129,40 @@ def reformulate_sos1(
     return [y_name], [upper_name, card_name]
 
 
+def _previous_member(active: DataArray, sos_dim: str) -> DataArray:
+    """
+    Position along ``sos_dim`` of the nearest active slot before each slot.
+
+    ``-1`` where no active slot comes before. A masked slot is not a member of
+    its set, so the active slots on either side of it are neighbours, as in
+    the solvers' native ``addSOS``.
+    """
+    axis = active.get_axis_num(sos_dim)
+    shape = [1] * active.ndim
+    shape[axis] = -1
+    position = np.arange(active.sizes[sos_dim]).reshape(shape)
+    seen = np.maximum.accumulate(np.where(active.values, position, -1), axis=axis)
+    before = np.concatenate(
+        [np.full_like(seen.take([0], axis=axis), -1), np.delete(seen, -1, axis=axis)],
+        axis=axis,
+    )
+    return active.copy(data=before)
+
+
 def reformulate_sos2(
     model: Model, var: Variable, prefix: str, M: DataArray | None = None
 ) -> tuple[list[str], list[str]]:
     """
     Reformulate SOS2 constraint as binary + linear constraints.
 
-    For ordered x[0..n-1] with upper bounds M[i]:
-    - Add n-1 binary segment indicators z[i]
-    - x[0] <= M[0] * z[0]
-    - x[i] <= M[i] * (z[i-1] + z[i])  for middle elements
-    - x[n-1] <= M[n-1] * z[n-2]
+    For the active (unmasked) members x[0..m-1] of each set, in order, with
+    upper bounds M[i]:
+    - Add m-1 binary segment indicators z[i], one per pair of neighbours
+    - x[i] <= M[i] * (z[i-1] + z[i]), without the missing z at either end
     - sum(z) <= 1
+
+    A masked slot is not a member, so its two neighbours are adjacent, as in
+    the solvers' native SOS2. A set with one active member is unconstrained.
 
     Parameters
     ----------
@@ -159,9 +182,8 @@ def reformulate_sos2(
 
     Notes
     -----
-    Scalar ``isel`` uses ``drop=True``: the leftover ``sos_dim`` coord would
-    disagree between ``x`` / ``M`` (indexed at ``n-1``) and ``z`` (at ``n-2``),
-    which the arithmetic convention rejects as an aux-coord conflict.
+    ``z`` is indexed by the first ``n-1`` labels of ``sos_dim``: ``z`` at a
+    label is the segment from the member there to the next active member.
     """
     sos_dim = str(var.attrs[SOS_DIM_ATTR])
     name = var.name
@@ -174,9 +196,13 @@ def reformulate_sos2(
         M = compute_big_m_values(var)
 
     z_name = f"{prefix}{name}_z"
-    first_name = f"{prefix}{name}_upper_first"
-    last_name = f"{prefix}{name}_upper_last"
+    upper_name = f"{prefix}{name}_upper"
     card_name = f"{prefix}{name}_card"
+
+    active = var.labels != -1
+    position = xr.DataArray(np.arange(n), coords={sos_dim: var.indexes[sos_dim]})
+    last = position.where(active).max(sos_dim)
+    has_next = active & (position < last)
 
     z_coords = [
         pd.Index(var.indexes[sos_dim][:-1], name=sos_dim)
@@ -184,47 +210,28 @@ def reformulate_sos2(
         else var.indexes[d]
         for d in var.dims
     ]
-    z = model.add_variables(coords=z_coords, name=z_name, binary=True)
+    z = model.add_variables(
+        coords=z_coords,
+        name=z_name,
+        binary=True,
+        mask=has_next.isel({sos_dim: slice(None, -1)}),
+    )
+    z_after = z.reindex({sos_dim: var.indexes[sos_dim]})
 
-    x_expr, z_expr = 1 * var, 1 * z
-
-    added_constraints = [first_name]
+    before = _previous_member(active, sos_dim)
+    picks = {d: xr.Variable((d,), np.arange(var.sizes[d])) for d in var.dims}
+    picks[sos_dim] = before.clip(min=0).variable
+    z_before = z_after.isel(picks).assign_coords(var.labels.coords).where(before >= 0)
 
     model.add_constraints(
-        x_expr.isel({sos_dim: 0}, drop=True)
-        <= M.isel({sos_dim: 0}, drop=True) * z_expr.isel({sos_dim: 0}, drop=True),
-        name=first_name,
+        var <= M * (z_before.fillna(0) + z_after.fillna(0)),
+        name=upper_name,
+        mask=active & (active.sum(sos_dim) >= 2),
     )
+    card = z.sum(dim=sos_dim)
+    model.add_constraints(card <= 1, name=card_name, mask=card.has_terms)
 
-    if n > 2:
-        mid_slice = slice(1, n - 1)
-        x_mid = x_expr.isel({sos_dim: mid_slice})
-        M_mid = M.isel({sos_dim: mid_slice})
-
-        z_left = z_expr.isel({sos_dim: slice(0, n - 2)})
-        z_right = z_expr.isel({sos_dim: slice(1, n - 1)})
-
-        z_left_aligned = z_left.assign_coords({sos_dim: M_mid.coords[sos_dim].values})
-        z_right_aligned = z_right.assign_coords({sos_dim: M_mid.coords[sos_dim].values})
-
-        mid_name = f"{prefix}{name}_upper_mid"
-        model.add_constraints(
-            x_mid <= M_mid * (z_left_aligned + z_right_aligned),
-            name=mid_name,
-        )
-        added_constraints.append(mid_name)
-
-    model.add_constraints(
-        x_expr.isel({sos_dim: n - 1}, drop=True)
-        <= M.isel({sos_dim: n - 1}, drop=True)
-        * z_expr.isel({sos_dim: n - 2}, drop=True),
-        name=last_name,
-    )
-    added_constraints.extend([last_name, card_name])
-
-    model.add_constraints(z.sum(dim=sos_dim) <= 1, name=card_name)
-
-    return [z_name], added_constraints
+    return [z_name], [upper_name, card_name]
 
 
 def reformulate_sos_constraints(
