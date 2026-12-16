@@ -175,12 +175,13 @@ def test_the_sparse_example_solves_to_its_plain_linopy_model() -> None:
 
 
 def maintenance_spec() -> dict[str, Any]:
-    """``pypsa/generator_maintenance.yaml`` with what it reads under ``given:`` declared, and an objective."""
+    """``pypsa/generator_maintenance.yaml`` with what it reads under ``given:`` declared, its build cap ``missing: absent`` as ``pypsa/generator.yaml`` declares it, and an objective."""
     raw = yaml.safe_load(
         Path(EXAMPLES_DIR or "", "pypsa/generator_maintenance.yaml").read_text()
     )
     given = raw.pop("given")
     raw["parameters"].update(given["parameters"])
+    raw["parameters"]["Generator_p_nom_max"]["missing"] = "absent"
     bounded = {"bounds": {"lower": 0, "upper": 10}}
     raw["variables"].update(
         {k: {**v, **bounded} for k, v in given["variables"].items()}
