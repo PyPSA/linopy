@@ -283,7 +283,7 @@ CONSTS: dict[str, xr.DataArray] = {
 
 @pytest.mark.parametrize("const", list(CONSTS))
 def test_const_setter_swaps_the_store(backend: Model, const: str) -> None:
-    expr, want = grid(backend), grid(Model())
+    expr, want = grid(backend), grid(Model(sparse=False))
     with no_densify():
         expr.const = CONSTS[const]
     want.const = CONSTS[const]
@@ -294,7 +294,7 @@ def test_const_setter_swaps_the_store(backend: Model, const: str) -> None:
 
 def test_const_setter_densifies_2d_coords() -> None:
     const = OVER_AB.assign_coords(two=(("a", "b"), np.arange(6).reshape(3, 2)))
-    expr, want = grid(Model(sparse=True)), grid(Model())
+    expr, want = grid(Model(sparse=True)), grid(Model(sparse=False))
     with pytest.warns(PerformanceWarning, match=r"assignment\(const\)"):
         expr.const = const
     want.const = const
@@ -310,13 +310,15 @@ def test_const_setter_rejects_clashing_aux(backend: Model) -> None:
 
 
 def test_dense_store_grid_rejects_2d_coords() -> None:
-    expr = grid(Model()).assign_coords(two=(("a", "b"), np.arange(6).reshape(3, 2)))
+    expr = grid(Model(sparse=False)).assign_coords(
+        two=(("a", "b"), np.arange(6).reshape(3, 2))
+    )
     with pytest.raises(ValueError, match="cannot hold the coordinates"):
         DenseStore(expr.data, expr.model).grid
 
 
 def test_vars_setter_densifies_with_reason() -> None:
-    expr, dense = grid(Model(sparse=True)), grid(Model())
+    expr, dense = grid(Model(sparse=True)), grid(Model(sparse=False))
     with pytest.warns(PerformanceWarning, match=r"assignment\(vars\)"):
         expr.vars = dense.vars
     assert not expr.is_sparse
