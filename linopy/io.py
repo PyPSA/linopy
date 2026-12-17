@@ -1139,11 +1139,17 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     ------
     TypeError
         A variable mixes values of different types, e.g. ``str`` and ``int``.
+    ValueError
+        A category table name conflicts with an existing variable or dimension.
     """
     encoded = ds.copy()
     for name, arr in _not_indexes(ds):
         if arr.dtype != object:
             continue
+        # The reader looks up this name even for an all-missing parameter.
+        table = f"{name}{CATEGORIES_SUFFIX}"
+        if table in ds.variables or table in ds.dims:
+            raise ValueError(f"Category table {table!r} already exists.")
         codes, categories = pd.factorize(arr.to_numpy().ravel())
         inferred = pd.api.types.infer_dtype(categories, skipna=True)
         # Keep tuple categories one-dimensional for _encode_tuples. Converting
@@ -1159,7 +1165,7 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
             attrs=arr.attrs | {CODED_ATTR: "object"},
         )
         if len(categories):
-            encoded[f"{name}{CATEGORIES_SUFFIX}"] = (
+            encoded[table] = (
                 f"{name}{CATEGORY_DIM_SUFFIX}",
                 categories if tuples else np.asarray(categories.tolist()),
             )

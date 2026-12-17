@@ -517,8 +517,28 @@ def test_netcdf_tuple_parameter_with_holes(model: Model, tmp_path: Path) -> None
     values = np.empty(4, dtype=object)
     values[:] = [("a", 1), np.nan, ("b", 2), ("a", 1)]
     model.parameters["pairs"] = ("row", values)
+    model.parameters["pairs__level0"] = ("row", [100, 200, 300, 400])
     model.to_netcdf(fn := tmp_path / "pairs.nc")
     xr.testing.assert_identical(read_netcdf(fn).parameters, model.parameters)
+
+
+@pytest.mark.parametrize("name", ["pairs__categories", "pairs__categories__tuple_0"])
+def test_netcdf_rejects_tuple_parameter_name_collision(
+    model: Model, tmp_path: Path, name: str
+) -> None:
+    """Generated category and tuple fields must not overwrite user parameters."""
+    pairs = np.empty(2, dtype=object)
+    pairs[:] = [("a", 1), ("b", 2)]
+    model.parameters["pairs"] = ("row", pairs)
+    model.parameters[name] = ("row", [100, 200])
+    original = model.parameters.copy(deep=True)
+    path = tmp_path / "pairs.nc"
+
+    with pytest.raises(ValueError, match=rf"{name}.*already exists"):
+        model.to_netcdf(path)
+
+    assert not path.exists()
+    xr.testing.assert_identical(model.parameters, original)
 
 
 @pytest.mark.parametrize("second", [("b",), ("b", "two")])
