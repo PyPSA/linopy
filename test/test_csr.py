@@ -1966,7 +1966,7 @@ def test_merge_over_different_dims_densifies_non_unique_labels_like_dense() -> N
     snaps = pd.Index(range(2), name="snapshot")
     labels = pd.Index(["a", "a", "b"], name="d")
     results = []
-    for m in (Model(), Model(sparse=True)):
+    for m in (Model(sparse=False), Model(sparse=True)):
         expr = 1.0 * m.add_variables(coords=[labels], name="x")
         y = m.add_variables(coords=[snaps], name="y")
         with warnings.catch_warnings(record=True) as caught:

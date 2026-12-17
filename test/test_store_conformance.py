@@ -587,7 +587,7 @@ def assert_same(res: Any, want: Any) -> None:
 @pytest.mark.parametrize("case", list(CASES))
 def test_operation(backend: Model, case: str) -> None:
     build, op, expected = CASES[case]
-    want = op(build(Model()))
+    want = op(build(Model(sparse=False)))
     expr = build(backend)
     assert expr.is_sparse == backend.sparse
     if not backend.sparse or expected in (KEPT, CONVERTED):
@@ -629,7 +629,7 @@ def test_const_assign_rejects(backend: Model, value: str, assigner: str) -> None
 @pytest.mark.parametrize("assigner", list(CONST_ASSIGNERS))
 def test_const_assign_keeps_absent_cells_absent(backend: Model, assigner: str) -> None:
     expr = grid(backend).where(OVER_A != 2.0)
-    want = grid(Model()).where(OVER_A != 2.0)
+    want = grid(Model(sparse=False)).where(OVER_A != 2.0)
     res = CONST_ASSIGNERS[assigner](expr, 3 * expr.const) or expr
     want.const = 3 * want.const
     assert_equivalent(res, want)
@@ -842,7 +842,7 @@ def test_named_expression_keeps_name_through_assignment(
 
 
 def positional_model() -> tuple[Model, LinearExpression]:
-    m = Model()
+    m = Model(sparse=False)
     x = m.add_variables(coords=[A], name="x")
     y = m.add_variables(coords=[A], name="y")
     return m, 2 * dense_linexpr(x) + dense_linexpr(y) - dense_linexpr(x)
