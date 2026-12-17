@@ -257,7 +257,7 @@ def test_model_to_netcdf_tz_aware_aux_coords(
         assert str(aux.tz) == tz
 
 
-TUPLE_LEVELS = {
+TUPLE_LEVELS: dict[str, list[Any]] = {
     "str": ["a", "b"],
     "int": [1, 2],
     "datetime": list(pd.date_range("2020-01-01", periods=2, freq="h")),
