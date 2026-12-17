@@ -292,7 +292,7 @@ class Model:
         force_dim_names: bool = False,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
-        sparse: bool = False,
+        sparse: bool = True,
     ) -> None:
         """
         Initialize the linopy model.
@@ -305,7 +305,8 @@ class Model:
             directory.
         chunk : int, optional
             Chunksize used when assigning data, this can speed up large
-            programs while keeping memory-usage low. The default is None.
+            programs while keeping memory-usage low. Requires
+            ``sparse=False``. The default is None.
         force_dim_names : bool
             Whether assigned variables, constraints and data should always have
             custom dimension names, i.e. not matching dimension names "dim_0",
@@ -329,8 +330,9 @@ class Model:
             (``Model.store_cls``), from :meth:`Variable.to_linexpr` on:
             arithmetic, ``groupby(...).sum()``, ``@``/``dot`` and the
             constraint lhs held by ``add_constraints``. Variables stay dense.
-            Requires no ``chunk``. See :mod:`linopy.csr`. The default is
-            False.
+            ``Model(sparse=False)`` builds every expression on the dense
+            xarray store instead, which ``chunk`` requires. See
+            :mod:`linopy.csr`. The default is True.
 
         Returns
         -------
@@ -661,7 +663,10 @@ class Model:
         Set the chunk sizes of the model.
         """
         if value and self._sparse:
-            raise ValueError("A sparse model does not support `chunk`.")
+            raise ValueError(
+                "A sparse model does not support `chunk`: pass "
+                "`Model(sparse=False, chunk=...)`."
+            )
         self._chunk = value
 
     @property
@@ -688,7 +693,7 @@ class Model:
     def sparse(self) -> bool:
         """
         Whether the model is built on the sparse (CSR) path, set once by
-        ``Model(sparse=True)``.
+        ``Model(sparse=...)``.
         """
         return self._sparse
 

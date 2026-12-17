@@ -122,7 +122,7 @@ def test_variable_assignment_with_dataframe_and_series() -> None:
 
 def test_variable_assignment_chunked() -> None:
     # setting bounds with one pd.DataFrame and one pd.Series
-    m = Model(chunk=5)
+    m = Model(chunk=5, sparse=False)
     lower = pd.DataFrame(np.zeros((10, 10)))
     upper = pd.Series(np.ones(10))
     x = m.add_variables(lower, upper, name="x")

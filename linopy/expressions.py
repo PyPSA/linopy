@@ -3548,8 +3548,8 @@ class LinearExpression(BaseExpression):
         >>> coeffs = np.concatenate([np.ones(4), np.tile([-1.0, 1.0], 2)])
         >>> balance = LinearExpression.from_coo(m, [time, bus], rows, vars, coeffs)
         >>> balance
-        LinearExpression [time: 2, bus: 2]:
-        -----------------------------------
+        LinearExpression (sparse) [time: 2, bus: 2]:
+        --------------------------------------------
         [0, a]: +1 p[0, g1] - 1 line[0]
         [0, b]: +1 p[0, g2] + 1 line[0]
         [1, a]: +1 p[1, g1] - 1 line[1]

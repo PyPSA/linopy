@@ -48,9 +48,9 @@ class FakeSolver(Solver[None]):
         )
 
 
-@pytest.fixture
-def model() -> Model:
-    m = Model()
+@pytest.fixture(params=[False, True], ids=["dense", "sparse"])
+def model(request: pytest.FixtureRequest) -> Model:
+    m = Model(sparse=request.param)
     x = m.add_variables(0, 10, coords=[range(3)], name="x")
     m.add_constraints(2 * x >= 4, name="c1")
     m.add_objective(x.sum())
@@ -196,6 +196,7 @@ def test_update_apply_false_does_not_block_running_solve(
         solver_thread.join(timeout=5)
 
 
+@pytest.mark.parametrize("model", [False], ids=["dense"], indirect=True)
 def test_preview_detects_raw_mutation_apply_skips_it(model: Model) -> None:
     """
     Pins the documented preview/apply asymmetry for unsupported raw

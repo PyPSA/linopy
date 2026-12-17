@@ -1339,7 +1339,7 @@ def test_product_over_non_unique_labels(backend: Model) -> None:
 @pytest.mark.parametrize("empty", ["kept", "contracted"], ids=["kept", "contracted"])
 def test_matmul_with_zero_length_dim_matches_dense(empty: str) -> None:
     """A zero-length grid dim contracts to the same empty result as the dense path."""
-    m = Model()
+    m = Model(sparse=False)
     gens = pd.Index(["g0", "g1"], name="gen")
     empties = pd.Index([], name="empty", dtype=object)
     x = m.add_variables(coords=[gens, empties], name="x")
