@@ -909,3 +909,30 @@ def test_isel_scalar_label_matches_dense(labels: pd.Index) -> None:
     ]
     assert picked[0].dtype == picked[1].dtype
     assert picked[0].item() == picked[1].item()
+
+
+VARIABLE_OPS: dict[str, Callable[[Variable], LinearExpression]] = {
+    "mul-int": lambda x: 2 * x,
+    "neg": lambda x: -x,
+    "mul-array": lambda x: x * OVER_AB,
+    "mul-array-subset": lambda x: x * OVER_B,
+    "mul-array-new-dim": lambda x: x * OVER_C,
+    "mul-bool": lambda x: x * COND,
+    "sum-leading": lambda x: (x * OVER_C).sum("a"),
+    "sum-middle": lambda x: (x * OVER_C).sum("b"),
+    "sum-ragged": lambda x: (x * OVER_C).where(COND).sum(["c", "a"]),
+}
+
+
+@pytest.mark.parametrize("masked", [False, True], ids=["full", "masked"])
+@pytest.mark.parametrize("op", list(VARIABLE_OPS))
+def test_variable_op_matches_dense(op: str, masked: bool) -> None:
+    def build(sparse: bool) -> LinearExpression:
+        mask = COND if masked else None
+        x = Model(sparse=sparse).add_variables(coords=[A, B], name="x", mask=mask)
+        return VARIABLE_OPS[op](x)
+
+    with no_densify():
+        res = build(sparse=True)
+    assert res.is_sparse
+    assert_equivalent(res, build(sparse=False))

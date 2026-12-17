@@ -443,16 +443,44 @@ class CSRStore(Store):
         grid = Grid.from_dataset(ds, (str(d) for d in labels.dims))
         vars_ = labels.to_numpy().reshape(-1)
         coeffs = coeff_da.transpose(*labels.dims).to_numpy().reshape(-1)
+        return cls._one_term(vars_, coeffs, grid, model)
+
+    @classmethod
+    def from_term(
+        cls, labels: DataArray, coefficient: float | np.ndarray, model: Model
+    ) -> CSRStore:
+        """
+        The one-term store ``coefficient * labels`` on the grid of
+        ``labels``, ``coefficient`` a number or an array broadcasting to
+        it, as :func:`~linopy.store.on_cells` gives. A masked label (``-1``)
+        leaves its cell absent.
+        """
+        grid = Grid.from_dataset(labels, map(str, labels.dims))
+        coeffs = np.broadcast_to(np.asarray(coefficient, dtype=float), labels.shape)
+        vars_ = labels.to_numpy().reshape(-1)
+        return cls._one_term(vars_, coeffs.reshape(-1), grid, model)
+
+    @classmethod
+    def _one_term(
+        cls, vars_: np.ndarray, coeffs: np.ndarray, grid: Grid, model: Model
+    ) -> CSRStore:
+        """
+        Row ``i`` holding the term ``coeffs[i] * vars_[i]`` with constant
+        zero, absent where ``vars_[i]`` is ``-1``. Where no cell is absent,
+        the zero constant is a broadcast view, as on the dense store.
+        """
         shape = (vars_.size, model._xCounter)
         dtype = index_dtype(vars_.size, shape, model)
         present = vars_ != -1
         indptr = indptr_from_counts(present, dtype)
-        if not present.all():
+        if present.all():
+            const = np.broadcast_to(0.0, vars_.size)
+        else:
             vars_, coeffs = vars_[present], coeffs[present]
+            const = np.where(present, 0.0, np.nan)
         indices = vars_.astype(dtype, copy=False)
-        arrays = (coeffs.astype(float, copy=False), indices, indptr)
-        csr = scipy.sparse.csr_array(arrays, shape=shape)
-        return cls(csr, np.where(present, 0.0, np.nan), grid, model)
+        arrays = (np.ascontiguousarray(coeffs, dtype=float), indices, indptr)
+        return cls(scipy.sparse.csr_array(arrays, shape=shape), const, grid, model)
 
     @classmethod
     def _from_scatter(
