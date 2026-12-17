@@ -56,6 +56,7 @@ NETCDF_LAYOUT = 1
 EXPR_TYPE_ATTR = "_linopy_expr_type"
 CONTAINER_ORDER_ATTR = "_linopy_{}_order"
 TZ_ATTR = "_linopy_tz"
+TUPLE_ATTR = "_linopy_tuple_width"
 
 
 TQDM_COLOR = "#80bfff"
@@ -1138,14 +1139,23 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     ------
     TypeError
         A variable mixes values of different types, e.g. ``str`` and ``int``.
+    ValueError
+        A category table name conflicts with an existing variable or dimension.
     """
     encoded = ds.copy()
     for name, arr in _not_indexes(ds):
         if arr.dtype != object:
             continue
+        # The reader looks up this name even for an all-missing parameter.
+        table = f"{name}{CATEGORIES_SUFFIX}"
+        if table in ds.variables or table in ds.dims:
+            raise ValueError(f"Category table {table!r} already exists.")
         codes, categories = pd.factorize(arr.to_numpy().ravel())
         inferred = pd.api.types.infer_dtype(categories, skipna=True)
-        if inferred.startswith("mixed"):
+        # Keep tuple categories one-dimensional for _encode_tuples. Converting
+        # through a list would unpack the fields into a second dimension.
+        tuples = len(categories) > 0 and isinstance(categories[0], tuple)
+        if inferred.startswith("mixed") and not tuples:
             raise TypeError(
                 f"Cannot write object variable '{name}' holding mixed types ({inferred})."
             )
@@ -1155,9 +1165,9 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
             attrs=arr.attrs | {CODED_ATTR: "object"},
         )
         if len(categories):
-            encoded[f"{name}{CATEGORIES_SUFFIX}"] = (
+            encoded[table] = (
                 f"{name}{CATEGORY_DIM_SUFFIX}",
-                np.asarray(categories.tolist()),
+                categories if tuples else np.asarray(categories.tolist()),
             )
     return encoded
 
@@ -1191,6 +1201,57 @@ def with_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:
     ds = ds.rename({d: f"{prefix}-{d}" for d in to_rename})
     ds.attrs = {f"{prefix}-{k}": v for k, v in ds.attrs.items()}
     return ds
+
+
+def _encode_tuples(ds: xr.Dataset) -> xr.Dataset:
+    """Store flat tuple labels as positions and one typed array per field."""
+    positions: dict[Hashable, xr.Variable] = {}
+    fields: dict[str, xr.Variable] = {}
+    for name, var in ds.variables.items():
+        if var.dtype != object or not var.size:
+            continue
+        values = var.to_numpy().ravel()
+        if not isinstance(values[0], tuple):
+            continue
+        width = len(values[0])
+        if not width or not all(
+            isinstance(v, tuple) and len(v) == width for v in values
+        ):
+            raise TypeError(f"Expected non-empty tuples of equal length in {name!r}.")
+        for i, column in enumerate(zip(*values, strict=True)):
+            key = f"{name}__tuple_{i}"
+            if key in ds.variables or key in ds.dims:
+                raise ValueError(f"Tuple field {key!r} already exists.")
+            if pd.api.types.infer_dtype(column).startswith("mixed"):
+                raise TypeError(f"Tuple field {i} of {name!r} holds mixed types.")
+            data = pd.Index(column).to_numpy().reshape(var.shape)
+            fields[key] = xr.Variable(var.dims, data)
+        positions[name] = xr.Variable(
+            var.dims,
+            np.arange(var.size).reshape(var.shape),
+            var.attrs | {TUPLE_ATTR: width},
+        )
+    if not positions:
+        return ds
+    return _replace_variables(ds, positions).assign(fields)
+
+
+def _decode_tuples(ds: xr.Dataset) -> xr.Dataset:
+    """Restore flat tuple labels before splitting the model into containers."""
+    restored: dict[Hashable, xr.Variable] = {}
+    fields: list[str] = []
+    for name, var in ds.variables.items():
+        if TUPLE_ATTR not in var.attrs:
+            continue
+        attrs = dict(var.attrs)
+        keys = [f"{name}__tuple_{i}" for i in range(attrs.pop(TUPLE_ATTR))]
+        columns = [ds[key].to_numpy().ravel() for key in keys]
+        labels = pd.MultiIndex.from_arrays(columns).to_flat_index().to_numpy()
+        restored[name] = xr.Variable(var.dims, labels.reshape(var.shape), attrs)
+        fields.extend(keys)
+    if not restored:
+        return ds
+    return _replace_variables(ds.drop_vars(fields), restored)
 
 
 def _tz_to_naive_utc(ds: xr.Dataset) -> xr.Dataset:
@@ -1267,6 +1328,8 @@ def to_netcdf(
     type) are all persisted and fully restored by
     :func:`linopy.io.read_netcdf`. The insertion order of each container
     is stored as a JSON list in the ``_linopy_<kind>_order`` attribute.
+    Flat tuple labels and tuple-valued parameters round-trip when tuples
+    have a fixed width and each field has a consistent netCDF-compatible type.
 
     The SOS reformulation lifecycle token lives only on the in-memory
     Model and is not persisted. If the model has an active SOS
@@ -1316,6 +1379,7 @@ def to_netcdf(
     scalars = {k: getattr(m, k) for k in m.scalar_attrs}
     scalars["sparse"] = m.sparse
     ds = xr.merge(vars + cons + exprs + obj + params, combine_attrs="drop_conflicts")
+    ds = _encode_tuples(ds)
     ds = ds.assign_attrs(scalars)
     ds.attrs[NETCDF_VERSION_ATTR] = version("linopy")
     ds.attrs[NETCDF_LAYOUT_ATTR] = NETCDF_LAYOUT
@@ -1399,6 +1463,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             f"netcdf written by linopy <1.0 (version {written_by}) cannot be read; "
             "rebuild the model and write it with linopy >=1.0."
         )
+    ds = _decode_tuples(ds)
     m = Model(sparse=bool(ds.attrs["sparse"]))
 
     def remove_prefix(k: str, prefix: str) -> str:
@@ -1411,7 +1476,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             [c for c in ds.coords if ds[c].ndim == 0 and owners[str(c)] != prefix]
         )
         to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: remove_prefix(d, prefix) for d in to_rename})
+        ds = ds.rename({d: remove_prefix(str(d), prefix) for d in to_rename})
         ds.attrs = {
             remove_prefix(k, prefix): v
             for k, v in ds.attrs.items()
