@@ -379,6 +379,22 @@ def test_model_to_netcdf_masked_variable_nan_bounds(tmp_path: Path) -> None:
     assert_model_equal(m, p.copy())
 
 
+@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+def test_netcdf_solve_preserves_fractional_solution(tmp_path: Path) -> None:
+    """The remote solve writes a model twice, before and after the solve."""
+    m = Model()
+    x = m.add_variables(lower=1.25, name="x")
+    m.add_objective(x)
+    m.to_netcdf(tmp_path / "input.nc")
+
+    remote = read_netcdf(tmp_path / "input.nc")
+    assert remote.solve(solver_name="highs") == ("ok", "optimal")
+    remote.to_netcdf(tmp_path / "result.nc")
+
+    solved = read_netcdf(tmp_path / "result.nc")
+    assert solved.variables["x"].solution.item() == 1.25
+
+
 def test_model_to_netcdf_with_sense(model: Model, tmp_path: Path) -> None:
     m = model
     m.objective.sense = "max"

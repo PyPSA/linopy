@@ -2624,7 +2624,10 @@ class Model:
         for _, var in self.variables.items():
             start, end = var.range
             values = primal[start:end].reshape(var.shape) / var.solver_scaling.values
-            var.solution = var.labels.copy(deep=False, data=values)
+            # Keep the label grid, but never serialize primals as integer labels.
+            primal_array = var.labels.copy(deep=False, data=values)
+            primal_array.encoding = {}
+            var.solution = primal_array
 
         if len(result.solution.dual):
             dual = result.solution.dual
