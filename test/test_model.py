@@ -421,9 +421,16 @@ def test_copy_model_with_expressions(
     assert m.expressions["lin"].coeffs.values.flat[0] == original_coeff
 
 
+COPY_FNS: list[Callable[[Model], Model]] = [
+    lambda m: m.copy(),
+    pycopy.copy,
+    pycopy.deepcopy,
+]
+
+
 @pytest.mark.parametrize(
     "copy_fn",
-    [lambda m: m.copy(), pycopy.copy, pycopy.deepcopy],
+    COPY_FNS,
     ids=["copy", "shallowcopy", "deepcopy"],
 )
 def test_model_copy_preserves_quadratic_objective(
