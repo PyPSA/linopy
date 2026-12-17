@@ -908,7 +908,7 @@ class Variable:
         -------
         linopy.expression.LinearExpressionRolling
         """
-        return self._linexpr(DenseStore).rolling(
+        return self.to_linexpr().rolling(
             dim=dim, min_periods=min_periods, center=center, **window_kwargs
         )
 
@@ -948,7 +948,7 @@ class Variable:
         -------
         linopy.expression.LinearExpression
         """
-        return self._linexpr(DenseStore).cumsum(
+        return self.to_linexpr().cumsum(
             dim=dim, skipna=skipna, keep_attrs=keep_attrs, **kwargs
         )
 

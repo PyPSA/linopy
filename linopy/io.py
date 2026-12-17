@@ -31,6 +31,7 @@ from linopy.common import (
 )
 from linopy.constants import SOS_DIM_ATTR, SOS_TYPE_ATTR
 from linopy.constraints import Constraint
+from linopy.matrices import _indicator_rows
 from linopy.objective import Objective, linear_part
 from linopy.scaling import constraint_scaling_lookup, variable_scaling_lookup
 from linopy.semantics import warn_outside_linopy
@@ -608,41 +609,31 @@ def indicator_constraints_to_file(
     )
 
     for con in m.constraints.indicator.data.values():
-        ic_data = con._dataset()
-        labels_flat = ic_data.labels.values.flatten()
-        binary_var_flat = ic_data.binary_var.values.flatten()
-        binary_val_flat = np.broadcast_to(
-            ic_data.binary_val.values, labels_flat.shape
-        ).flatten()
-        coeffs_flat = ic_data.coeffs.values.reshape(len(labels_flat), -1)
-        vars_flat = ic_data.vars.values.reshape(len(labels_flat), -1)
-        sign_flat = np.broadcast_to(ic_data.sign.values, labels_flat.shape).flatten()
-        rhs_flat = np.broadcast_to(ic_data.rhs.values, labels_flat.shape).flatten()
-        scaling_flat = np.broadcast_to(
-            ic_data.scaling.values, labels_flat.shape
-        ).flatten()
+        labels = con._label_values()
+        active = con.active_row_mask()
+        counts, vars_, coeffs = con.lhs._store.terms(active=active)
+        ends = np.cumsum(counts)
+        binary_var, binary_val = _indicator_rows(con, active)
+        sign = np.broadcast_to(con.sign.values, labels.shape).reshape(-1)
+        rhs = np.broadcast_to(con.rhs.values, labels.shape).reshape(-1)
+        scaling = np.broadcast_to(con.scaling.values, labels.shape).reshape(-1)
 
-        for i in range(len(labels_flat)):
-            if labels_flat[i] == -1:
-                continue
-
-            row_scale = float(scaling_flat[i])
-            bvar_name = print_variable_scalar(binary_var_flat[i : i + 1])[0]
-            valid = vars_flat[i] != -1
-            var_names = print_variable_scalar(vars_flat[i][valid])
+        for j, i in enumerate(np.flatnonzero(active)):
+            row_scale = float(scaling[i])
+            bvar_name = print_variable_scalar(binary_var[j : j + 1])[0]
+            row = slice(ends[i] - counts[i], ends[i])
+            var_names = print_variable_scalar(vars_[row])
 
             terms = []
-            for coeff, var_label, var_name in zip(
-                coeffs_flat[i][valid], vars_flat[i][valid], var_names
-            ):
+            for coeff, var_label, var_name in zip(coeffs[row], vars_[row], var_names):
                 coeff = float(coeff) / variable_scaling[int(var_label)] * row_scale
                 prefix = "+" if coeff >= 0 else ""
                 terms.append(f"{prefix}{coeff} {var_name}")
 
             lhs_str = " ".join(terms)
             line = (
-                f"ic{labels_flat[i]}: {bvar_name} = {int(binary_val_flat[i])} -> "
-                f"{lhs_str} {sign_flat[i]} {float(rhs_flat[i]) * row_scale}\n"
+                f"ic{labels[i]}: {bvar_name} = {binary_val[j]} -> "
+                f"{lhs_str} {sign[i]} {float(rhs[i]) * row_scale}\n"
             )
             f.write(line.encode())
 

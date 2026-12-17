@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -786,6 +787,26 @@ def test_helper_reads_sparse_model_without_a_notice(helper: str) -> None:
         QUIET_HELPERS[helper](expr)
 
 
+def test_indicator_lp_export_reads_sparse_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(sparse: bool) -> str:
+        m = Model(sparse=sparse)
+        x = m.add_variables(coords=[A, B], name="x")
+        b = m.add_variables(coords=[A], binary=True, name="b")
+        m.add_indicator_constraints(
+            b, 1, (OVER_AB * x).sum("b"), "<=", OVER_A, name="ind"
+        )
+        m.add_objective(x.sum())
+        fn = tmp_path / f"sparse-{sparse}.lp"
+        m.to_file(fn)
+        return fn.read_text()
+
+    dense = write(sparse=False)
+    monkeypatch.setattr(CSRStore, "to_dense", None)
+    assert write(sparse=True) == dense
+
+
 def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:
     m = Model(sparse=True)
     x = m.add_variables(coords=[A, B], name="x")
@@ -921,6 +942,8 @@ VARIABLE_OPS: dict[str, Callable[[Variable], LinearExpression]] = {
     "sum-leading": lambda x: (x * OVER_C).sum("a"),
     "sum-middle": lambda x: (x * OVER_C).sum("b"),
     "sum-ragged": lambda x: (x * OVER_C).where(COND).sum(["c", "a"]),
+    "rolling": lambda x: x.rolling(a=2).sum(),
+    "cumsum": lambda x: x.cumsum("a"),
 }
 
 
