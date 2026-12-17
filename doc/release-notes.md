@@ -155,6 +155,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - `to_netcdf` handles timezone-aware datetimes in indexes, coordinates and `Model.parameters`. ([\#1021](https://github.com/PyPSA/linopy/pull/1021))
 - Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write.
+- `to_netcdf`/`read_netcdf` round-trip tuples that label a dimension or sit in `Model.parameters`, e.g. `(period, timestep)` snapshots, so `Model.solve(remote=...)` can assign the solution back. ([\#1250](https://github.com/PyPSA/linopy/pull/1250))
 - MPS export raises for indicator constraints instead of silently dropping them. ([\#1186](https://github.com/PyPSA/linopy/issues/1186))
 - MPS export keeps constraint and quadratic objective coefficients with an absolute value in (1e-12, 1e-9], which HiGHS dropped on write, so `io_api="mps"` and `io_api="direct"` give the same model. It warns for a nonzero coefficient at or below 1e-12, which HiGHS cannot write, and omits it. ([\#1182](https://github.com/PyPSA/linopy/issues/1182))
 
