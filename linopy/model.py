@@ -2230,6 +2230,9 @@ class Model:
         if mock_solve:
             return self._mock_solve(sanitize_infinities=sanitize_infinities)
 
+        # Solver selection and setup can raise before a new result is available.
+        self.reset_solution()
+
         # check io_api
         if io_api is not None and io_api not in IO_APIS:
             raise ValueError(
@@ -2279,9 +2282,6 @@ class Model:
 
         logger.info(f" Solve problem using {solver_name.title()} solver")
         assert solver_name in available_solvers, f"Solver {solver_name} not installed"
-
-        # reset result
-        self.reset_solution()
 
         if log_fn is not None:
             logger.info(f"Solver logs written to `{log_fn}`.")
@@ -2711,11 +2711,12 @@ class Model:
         )
 
     def reset_solution(self) -> None:
-        """
-        Reset the solution and dual values if available of the model.
-        """
+        """Clear primal and dual values, the objective value and the solve status."""
         self.variables.reset_solution()
         self.constraints.reset_dual()
+        self.objective._value = None
+        self.status = "initialized"
+        self.termination_condition = ""
 
     copy = copy
 
