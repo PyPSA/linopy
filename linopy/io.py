@@ -1270,7 +1270,7 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
     for name, var in ds.variables.items():
         if not _holds_tuples(var):
             continue
-        tuples = np.ravel(var.values).tolist()
+        tuples: list[tuple[Any, ...]] = np.ravel(var.values).tolist()
         if len({len(t) for t in tuples}) != 1:
             raise TypeError(f"Cannot write '{name}' holding tuples of unequal length.")
         for i, elements in enumerate(zip(*tuples)):
@@ -1300,8 +1300,8 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
 
 def _tuples_from_levels(ds: xr.Dataset) -> xr.Dataset:
     """Restore the tuples :func:`_tuples_to_levels` wrote."""
-    restored: dict[Hashable, xr.Variable | pd.Index] = {}
-    drop = []
+    restored: dict[Hashable, xr.Variable] = {}
+    drop: list[str] = []
     for name, var in ds.variables.items():
         if TUPLE_ATTR not in var.attrs:
             continue
@@ -1490,7 +1490,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             [c for c in ds.coords if ds[c].ndim == 0 and owners[str(c)] != prefix]
         )
         to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: remove_prefix(d, prefix) for d in to_rename})
+        ds = ds.rename({d: remove_prefix(str(d), prefix) for d in to_rename})
         ds.attrs = {
             remove_prefix(k, prefix): v
             for k, v in ds.attrs.items()
