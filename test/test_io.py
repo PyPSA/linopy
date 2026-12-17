@@ -484,6 +484,54 @@ def test_pickle_model(model_with_dash_names: Model, tmp_path: Path) -> None:
     assert_model_equal(m, p)
 
 
+@pytest.mark.parametrize("engine", ["scipy", "netcdf4"])
+def test_netcdf_tuple_labels(backend: Model, tmp_path: Path, engine: str) -> None:
+    """Remote solutions must align with the original flat tuple index."""
+    if engine == "netcdf4" and not HAS_NETCDF4:
+        pytest.skip("netCDF4 not installed")
+    times = pd.date_range("2020-01-01", periods=2, freq="h", tz="UTC")
+    index = pd.MultiIndex.from_product([[2030, 2040], times])
+    labels = index.to_flat_index().rename("snapshot")
+    coords = xr.Coordinates(
+        {"snapshot": labels, "period": ("snapshot", index.get_level_values(0))}
+    )
+    m = backend
+    x = m.add_variables(coords=coords, name="x")
+    m.add_constraints(x >= 1, name="c")
+    m.add_expressions(2 * x, name="e")
+    m.add_objective(x.sum())
+    m.parameters = m.parameters.assign(snapshots=labels)
+    x.solution = x.labels.astype(float)
+    m.status = "ok"
+    m.to_netcdf(fn := tmp_path / "model.nc", engine=engine)
+    read = read_netcdf(fn)
+    assert_model_equal(m, read)
+    pd.testing.assert_index_equal(read.parameters.snapshots.to_index(), labels)
+    pd.testing.assert_index_equal(read.variables["x"].indexes["snapshot"], labels)
+    # Reproduce the assignment in Model.solve(remote=...).
+    x.solution = read.variables["x"].solution
+    xr.testing.assert_equal(x.solution, x.labels.astype(float))
+
+
+def test_netcdf_tuple_parameter_with_holes(model: Model, tmp_path: Path) -> None:
+    values = np.empty(4, dtype=object)
+    values[:] = [("a", 1), np.nan, ("b", 2), ("a", 1)]
+    model.parameters["pairs"] = ("row", values)
+    model.to_netcdf(fn := tmp_path / "pairs.nc")
+    xr.testing.assert_identical(read_netcdf(fn).parameters, model.parameters)
+
+
+@pytest.mark.parametrize("second", [("b",), ("b", "two")])
+def test_netcdf_rejects_inconsistent_tuples(
+    model: Model, tmp_path: Path, second: tuple[str, ...]
+) -> None:
+    values = np.empty(2, dtype=object)
+    values[:] = [("a", 1), second]
+    model.parameters["pairs"] = ("row", values)
+    with pytest.raises(TypeError, match="equal length|mixed types"):
+        model.to_netcdf(tmp_path / "pairs.nc")
+
+
 def test_model_to_netcdf_aux_coords(tmp_path: Path, backend: Model) -> None:
     m = backend
     coords = xr.Coordinates(
