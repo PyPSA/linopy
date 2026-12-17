@@ -629,19 +629,13 @@ class CSRStore(Store):
     def terms(
         self, active: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        indptr, data = self.csr.indptr, self.csr.data
         present = ~np.isnan(self.const)
         if active is not None:
             present &= active
-        keep = repeat_per_row(present, indptr)
-        zeros = np.flatnonzero(data == 0)
-        zeros = zeros[keep[zeros]]
-        keep[zeros] = False
-        counts = np.where(present, np.diff(indptr), 0)
-        if zeros.size:
-            rows = np.searchsorted(indptr, zeros, side="right") - 1
-            counts -= np.bincount(rows, minlength=self.n_cells).astype(counts.dtype)
-        return counts, self.csr.indices[keep], data[keep]
+        csr = self.csr
+        live = self._live(present)
+        data, indices, indptr = keep_entries(csr.data, csr.indices, csr.indptr, live)
+        return np.diff(indptr), indices, data
 
     def variable_labels(self) -> np.ndarray:
         return self.csr.indices
@@ -666,7 +660,7 @@ class CSRStore(Store):
         return store
 
     def nnz(self, active_rows: np.ndarray) -> int:
-        return int(np.diff(self.csr.indptr)[active_rows].sum())
+        return int(np.count_nonzero(self._live(active_rows)))
 
     def positional_csr(
         self, label_index: VariableLabelIndex, active_rows: np.ndarray, name: str
@@ -696,13 +690,14 @@ class CSRStore(Store):
                 and np.array_equal(cached_rows, active_rows)
             ):
                 return _positional_csr(data, cols, indptr, len(indptr) - 1, n_cols)
-        rows = self.csr if active_rows.all() else self.csr[active_rows]
-        if not rows.data.all():
-            if rows is self.csr:
-                rows = rows.copy()
-            rows.eliminate_zeros()
+        data, indices, indptr = self.csr.data, self.csr.indices, self.csr.indptr
+        live = self._live(active_rows)
+        if not live.all():
+            data, indices, indptr = keep_entries(data, indices, indptr, live)
+        if not active_rows.all():
+            indptr = np.append(indptr[:-1][active_rows], indptr[-1])
         positional = _csr_from_label_columns(
-            rows.data, rows.indices, rows.indptr, rows.shape[0], label_index, name
+            data, indices, indptr, len(indptr) - 1, label_index, name
         )
         refs = (
             weakref.ref(positional.data),
@@ -723,8 +718,14 @@ class CSRStore(Store):
         Mask over the stored terms: the cell is present and the coefficient
         is nonzero.
         """
-        present = repeat_per_row(~np.isnan(self.const), self.csr.indptr)
-        return present & (self.csr.data != 0)
+        return self._live(~np.isnan(self.const))
+
+    def _live(self, rows: np.ndarray) -> np.ndarray:
+        """Mask over the stored terms: the coefficient is nonzero and the row in ``rows``."""
+        live = self.csr.data != 0
+        if not rows.all():
+            live &= repeat_per_row(rows, self.csr.indptr)
+        return live
 
     def prune(self, tol: float = 0.0) -> CSRStore:
         """
@@ -1108,8 +1109,9 @@ def keep_entries(
     data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, keep: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """CSR arrays holding only the entries in the mask ``keep``, rows unchanged."""
-    kept = indptr_from_counts(keep, indptr.dtype)
-    return data[keep], indices[keep], kept[indptr]
+    positions = np.flatnonzero(keep)
+    kept = np.searchsorted(positions, indptr).astype(indptr.dtype)
+    return data[positions], indices[positions], kept
 
 
 def column_compacted_matmul(
