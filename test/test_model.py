@@ -412,7 +412,7 @@ def test_copy_model_with_expressions(
 
 @pytest.mark.parametrize(
     "copy_fn",
-    [lambda m: m.copy(), pycopy.copy, pycopy.deepcopy],
+    [Model.copy, pycopy.copy, pycopy.deepcopy],
     ids=["copy", "shallowcopy", "deepcopy"],
 )
 def test_model_copy_preserves_quadratic_objective(
