@@ -1470,7 +1470,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             [c for c in ds.coords if ds[c].ndim == 0 and owners[str(c)] != prefix]
         )
         to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: remove_prefix(d, prefix) for d in to_rename})
+        ds = ds.rename({d: remove_prefix(str(d), prefix) for d in to_rename})
         ds.attrs = {
             remove_prefix(k, prefix): v
             for k, v in ds.attrs.items()

@@ -199,7 +199,8 @@ class MatrixWindow:
         self._matrices = matrices
         self._A = matrices.A
         frame = {f.name: vars(matrices)[f.name] for f in fields(Matrices)}
-        self._frame = Matrices(**{**frame, "A": None})
+        frame["A"] = None
+        self._frame = Matrices(**frame)
         self._dims = {d for item in model._coordinate_carriers() for d in item.sizes}
         self._dims |= set(model.parameters.sizes)
 
