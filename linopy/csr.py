@@ -573,19 +573,17 @@ class CSRStore(Store):
             return self
         kept = [d for d in source_dims if d not in dims]
         grid = self.grid.select(kept)
-        summed = [d for d in source_dims if d in dims]
-        axes = [source_dims.index(d) for d in (*kept, *summed)]
-        block = math.prod(len(self.grid.indexes[d]) for d in summed)
+        summed = tuple(source_dims.index(d) for d in source_dims if d in dims)
+        axes = [source_dims.index(d) for d in kept] + list(summed)
+        block = math.prod(self.grid.shape[i] for i in summed)
+        const = np.nansum(self.const.reshape(self.grid.shape), axis=summed)
         source = self.csr
         if axes != sorted(axes):
-            cells = np.arange(self.n_cells).reshape(self.grid.shape)
-            source = source[cells.transpose(axes).reshape(-1)]
-        const = self.const.reshape(self.grid.shape).transpose(axes)
-        const = np.where(np.isnan(const), 0.0, const).reshape(grid.size, block)
+            source = _transposed_rows(source, self.grid.shape, axes)
         shape = (grid.size, self.csr.shape[1])
         indptr = source.indptr[np.arange(grid.size + 1) * block]
         csr = scipy.sparse.csr_array((source.data, source.indices, indptr), shape=shape)
-        return replace(self, csr=csr, const=const.sum(axis=1), grid=grid)
+        return replace(self, csr=csr, const=const.reshape(-1), grid=grid)
 
     def to_sparse(self, reason: Reason | None = None) -> CSRStore:
         return self
@@ -1132,6 +1130,35 @@ def column_compacted_matmul(
         (product.data, used[product.indices], product.indptr),
         shape=(left.shape[0], right.shape[1]),
     )
+
+
+def _transposed_rows(
+    csr: scipy.sparse.csr_array, shape: tuple[int, ...], axes: list[int]
+) -> scipy.sparse.csr_array:
+    """
+    ``csr`` with its rows, the C-order cells of a grid of ``shape``,
+    reordered as the cells of that grid transposed to ``axes``. Rows all
+    holding the same number of terms move as one transposed block.
+    """
+    width = _row_width(csr.indptr)
+    if width is None:
+        cells = np.arange(csr.shape[0], dtype=csr.indptr.dtype).reshape(shape)
+        return csr[cells.transpose(axes).reshape(-1)]
+    term_axes = (*axes, len(shape))
+    data, indices = (
+        a.reshape(*shape, width).transpose(term_axes).reshape(-1)
+        for a in (csr.data, csr.indices)
+    )
+    indptr = np.arange(csr.shape[0] + 1, dtype=csr.indptr.dtype)
+    indptr *= width
+    return scipy.sparse.csr_array((data, indices, indptr), shape=csr.shape)
+
+
+def _row_width(indptr: np.ndarray) -> int | None:
+    """The number of terms every row holds, None if the rows differ."""
+    counts = np.diff(indptr)
+    width = int(counts[0]) if counts.size else 0
+    return None if (counts != width).any() else width
 
 
 def coo_to_csr(
