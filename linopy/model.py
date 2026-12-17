@@ -1559,7 +1559,9 @@ class Model:
             raise ValueError(f"binary_val must be 0 or 1, got {binary_val}.")
 
         name = self._resolve_constraint_name(name, prefix="indcon")
-        if sign is not None:
+        if isinstance(sign, str):
+            sign = maybe_replace_sign(sign)
+        elif sign is not None:
             sign = maybe_replace_signs(as_dataarray(sign))
 
         base = self._constraint_from_lhs(lhs, sign, rhs)

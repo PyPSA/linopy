@@ -2501,9 +2501,7 @@ def test_simplify_cancellation(x: Variable) -> None:
     expr = x - x
     simplified = expr.simplify()
 
-    assert simplified.nterm == 0, f"Expected 0 terms, got {simplified.nterm}"
-    assert simplified.coeffs.values.size == 0
-    assert simplified.vars.values.size == 0
+    assert not simplified.has_terms.any()
 
 
 def test_simplify_partial_cancellation(x: Variable, y: Variable) -> None:

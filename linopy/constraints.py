@@ -103,14 +103,20 @@ FILL_VALUE = {
 
 
 def conwrap(
-    method: Callable, *default_args: Any, **new_default_kwargs: Any
+    method: Callable,
+    *default_args: Any,
+    name: str | None = None,
+    **new_default_kwargs: Any,
 ) -> Callable:
+    reason = f"{name or method.__name__}(no sparse path)"
+
     @functools.wraps(method)
     def _conwrap(con: Constraint, *args: Any, **kwargs: Any) -> Constraint:
         for k, v in new_default_kwargs.items():
             kwargs.setdefault(k, v)
+        data = con._dataset(reason)
         return con.from_dataset(
-            method(con.data, *default_args, *args, **kwargs), con.model, con.name
+            method(data, *default_args, *args, **kwargs), con.model, con.name
         )
 
     _conwrap.__doc__ = (
@@ -459,11 +465,8 @@ class Constraint:
 
     @property
     def data(self) -> Dataset:
-        """
-        The dense Dataset derived from the lhs and the fields, for a sparse
-        lhs with a densify notice.
-        """
-        return self._dataset("data(read)")
+        """The dense Dataset derived from the lhs and the fields."""
+        return self._dataset()
 
     def _dataset(self, reason: Reason | None = None) -> Dataset:
         """:attr:`data`, with a densify notice naming ``reason`` if given."""
@@ -1320,9 +1323,9 @@ class Constraint:
         for indexers in slice_indexers(sizes, slice_size, dims):
             yield self._isel(indexers) if indexers else self
 
-    assign = conwrap(assign_fields)
+    assign = conwrap(assign_fields, name="assign")
     assign_attrs = conwrap(Dataset.assign_attrs)
-    assign_coords = conwrap(assign_flat_coords)
+    assign_coords = conwrap(assign_flat_coords, name="assign_coords")
     broadcast_like = conwrap(Dataset.broadcast_like, exclude=[TERM_DIM])
     chunk = conwrap(Dataset.chunk)
     drop_sel = conwrap(Dataset.drop_sel)

@@ -25,12 +25,16 @@ from linopy.constants import TERM_DIM
 from linopy.constraints import Constraint
 from linopy.csr import CSRStore
 from linopy.store import DenseStore
-from linopy.testing import assert_equivalent, assert_quadequal
+from linopy.testing import (
+    assert_equivalent,
+    assert_linequal,
+    assert_model_equal,
+    assert_quadequal,
+)
 
 KEPT = "kept"
 CONVERTED = "converted"
 ELLIPSIS: Any = ...
-DATA_READ = "data(read)"
 RENAME = "rename(non-dimension names)"
 DROP_VARS = "drop_vars(dimension or data variable)"
 ASSIGNMENT = "assignment(const)"
@@ -397,9 +401,15 @@ CASES: dict[str, Case] = {
         ),
         "update(lhs=)",
     ),
-    "constraint-data": Case(grid, lambda e: e.to_constraint("<=", 1).data, DATA_READ),
+    "constraint-data": Case(grid, lambda e: e.to_constraint("<=", 1).data, KEPT),
+    "constraint-coeffs": Case(grid, lambda e: e.to_constraint("<=", 1).coeffs, KEPT),
     "constraint-sel": Case(
-        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), DATA_READ
+        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), "sel(no sparse path)"
+    ),
+    "constraint-assign-coords": Case(
+        grid,
+        lambda e: e.to_constraint("<=", 1).assign_coords(a=[7, 8, 9]),
+        "assign_coords(no sparse path)",
     ),
     "constraint-getitem": Case(
         grid, lambda e: e.to_constraint("<=", 1)[{"a": [0, 1]}], "__getitem__"
@@ -425,25 +435,39 @@ CASES: dict[str, Case] = {
     "groupby-dataarray": Case(
         grid, lambda e: e.groupby(xr.DataArray(SERIES)).sum(), KEPT
     ),
+    "groupby-roll": Case(
+        grid, lambda e: e.groupby(SERIES).roll(a=1), "groupby.map(no sparse path)"
+    ),
     "groupby-use-fallback": Case(
         grid,
         lambda e: e.groupby(SERIES).sum(use_fallback=True),
         "groupby.sum(grouper without a sparse path)",
     ),
     "groupby-2d-grouper": Case(
-        grid,
-        lambda e: e.groupby(xr.DataArray(OVER_AB % 2, name="g")).sum(),
-        "groupby.sum(grouper without a sparse path)",
+        grid, lambda e: e.groupby(xr.DataArray(OVER_AB % 2, name="g")).sum(), KEPT
     ),
-    "coeffs": Case(grid, lambda e: e.coeffs.sum(TERM_DIM), DATA_READ),
-    "vars": Case(grid, lambda e: e.vars.max(TERM_DIM), DATA_READ),
+    "groupby-2d-grouper-transposed": Case(
+        grid, lambda e: e.groupby((OVER_AB.T % 3).rename("g")).sum(), KEPT
+    ),
+    "groupby-2d-grouper-unnamed": Case(
+        grid, lambda e: e.groupby((OVER_AB % 2).rename(None)).sum(), KEPT
+    ),
+    "data": Case(grid, lambda e: e.data, KEPT),
+    "coeffs": Case(grid, lambda e: e.coeffs.sum(TERM_DIM), KEPT),
+    "vars": Case(grid, lambda e: e.vars.max(TERM_DIM), KEPT),
+    "variable-names": Case(grid, lambda e: sorted(e.variable_names), KEPT),
     "to-quadexpr": Case(grid, lambda e: e.to_quadexpr(), CONVERTED),
     "add-quadratic": Case(grid, lambda e: e + var(e, "y") * var(e, "y"), CONVERTED),
     "quadratic-sub": Case(grid, lambda e: var(e, "y") * var(e, "y") - e, CONVERTED),
-    "simplify": Case(grid, lambda e: e.simplify(), DATA_READ),
+    "simplify": Case(grid, lambda e: (e + 2 * var(e, "y")).simplify(), KEPT),
     "densify-terms": Case(grid, lambda e: (e + 0 * e).densify_terms(), KEPT),
     "reset-const": Case(grid, lambda e: (e + 1).where(COND).reset_const(), KEPT),
-    "equals": Case(grid, lambda e: e.equals(e), "equals(dense comparison)"),
+    "equals": Case(grid, lambda e: e.equals(e), KEPT),
+    "expand-dims": Case(
+        grid, lambda e: e.expand_dims(c=C), "expand_dims(no sparse path)"
+    ),
+    "assign": Case(grid, lambda e: e.assign(const=OVER_AB), ASSIGNMENT),
+    "align": Case(grid, lambda e: linopy.align(e, OVER_A)[0], "align(no sparse path)"),
     "iter": Case(grid, lambda e: list(e), KEPT),
     "assign-coords": Case(grid, coords_reassigned, KEPT),
     "assign-coords-aux": Case(grid, with_key, KEPT),
@@ -473,8 +497,10 @@ CASES: dict[str, Case] = {
         KEPT,
     ),
     "loc": Case(grid, lambda e: e.loc[[0, 1]], KEPT),
-    "cumsum": Case(grid, lambda e: e.cumsum("a"), DATA_READ),
-    "rolling": Case(grid, lambda e: e.rolling(a=2).sum(), DATA_READ),
+    "cumsum": Case(grid, lambda e: e.cumsum("a"), KEPT),
+    "rolling": Case(grid, lambda e: e.rolling(a=2).sum(), KEPT),
+    "rolling-center": Case(grid, lambda e: e.rolling(a=3, center=True).sum(), KEPT),
+    "rolling-absent": Case(grid, lambda e: e.where(COND).rolling(a=2).sum(), KEPT),
     "diff": Case(grid, lambda e: e.diff("a"), KEPT),
     "mul-variable": Case(grid, lambda e: e * var(e, "y"), CONVERTED),
     "pow": Case(single, lambda e: e**2, CONVERTED),
@@ -715,6 +741,51 @@ def test_quadratic_groupby_sum_is_dense_without_a_notice() -> None:
     assert set(labels[1][labels[1] >= 0].tolist()) == {1}
 
 
+def constrained(e: LinearExpression) -> Model:
+    e.model.add_constraints(e <= 1, name="c")
+    return e.model
+
+
+def with_objective(e: LinearExpression) -> Model:
+    e.model.add_objective(e.sum())
+    return e.model
+
+
+def objective_variable_removed(e: LinearExpression) -> None:
+    with_objective(e).remove_variables("y")
+
+
+def indicator_added(e: LinearExpression) -> None:
+    b = e.model.add_variables(coords=[A], binary=True, name="b")
+    e.model.add_indicator_constraints(b, 1, e, "<=", 5, name="ind")
+
+
+def piecewise_added(e: LinearExpression) -> None:
+    z = e.model.add_variables(coords=[A], name="z")
+    e.model.add_piecewise_formulation((1 * var(e, "y"), [0, 1, 2]), (1 * z, [0, 3, 4]))
+
+
+QUIET_HELPERS: dict[str, Callable[[LinearExpression], Any]] = {
+    "assert-linequal": lambda e: assert_linequal(e, e),
+    "assert-model-equal": lambda e: assert_model_equal(
+        with_objective(e), e.model.copy()
+    ),
+    "format-labels": lambda e: constrained(e).constraints.format_labels([0, 1]),
+    "coefficientrange": lambda e: constrained(e).coefficientrange,
+    "remove-variables": objective_variable_removed,
+    "indicator-constraints": indicator_added,
+    "piecewise": piecewise_added,
+}
+
+
+@pytest.mark.parametrize("helper", list(QUIET_HELPERS))
+def test_helper_reads_sparse_model_without_a_notice(helper: str) -> None:
+    expr = grid(Model(sparse=True))
+    assert expr.is_sparse
+    with no_densify():
+        QUIET_HELPERS[helper](expr)
+
+
 def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:
     m = Model(sparse=True)
     x = m.add_variables(coords=[A, B], name="x")
@@ -723,7 +794,7 @@ def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:
         linopy.PerformanceWarning,
         match=re.escape("groupby.sum(grouper without a sparse path)"),
     ):
-        res = dense_linexpr(x).groupby(group).sum()
+        res = dense_linexpr(x).groupby(group).sum(use_fallback=True)
     assert not res.is_sparse
 
 
