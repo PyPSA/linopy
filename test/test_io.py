@@ -257,6 +257,62 @@ def test_model_to_netcdf_tz_aware_aux_coords(
         assert str(aux.tz) == tz
 
 
+TUPLE_LEVELS = {
+    "str": ["a", "b"],
+    "int": [1, 2],
+    "datetime": list(pd.date_range("2020-01-01", periods=2, freq="h")),
+    "tz": list(pd.date_range("2020-03-29", periods=2, freq="h", tz="Europe/Amsterdam")),
+}
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("level", TUPLE_LEVELS)
+def test_model_to_netcdf_tuple_labels(level: str, sparse: bool, tmp_path: Path) -> None:
+    """Tuples label a flat dimension, e.g. `(period, timestep)` snapshots."""
+    tuples = [(period, step) for period in (2030, 2040) for step in TUPLE_LEVELS[level]]
+    snapshot = pd.Index(tuples, tupleize_cols=False, name="snapshot")
+    m = Model(sparse=sparse)
+    x = m.add_variables(lower=0, coords=[snapshot], name="x")
+    m.add_constraints(x >= 1, name="c")
+    m.add_objective(x.sum())
+    values = snapshot.rename(None).to_numpy()
+    m.parameters = m.parameters.assign(snapshots=("snapshot", values))
+
+    fn = tmp_path / "tuples.nc"
+    m.to_netcdf(fn)
+    p = read_netcdf(fn)
+    assert_model_equal(m, p)
+    assert p.parameters["snapshots"].values.tolist() == tuples
+    for obj in (p.variables["x"], p.constraints["c"]):
+        assert obj.indexes["snapshot"].tolist() == tuples
+
+    if "highs" not in available_solvers:
+        return
+    # as `Model.solve(remote=...)` does with the model solved elsewhere
+    p.solve("highs")
+    m.status = p.status
+    m.variables["x"].solution = p.variables["x"].solution
+    m.constraints["c"].dual = p.constraints["c"].dual
+    assert m.variables["x"].solution.indexes["snapshot"].tolist() == tuples
+    assert m.variables["x"].solution.values.tolist() == [1.0] * 4
+
+
+@pytest.mark.parametrize(
+    ("tuples", "match"),
+    [
+        ([(1, "a"), (2,)], "unequal length"),
+        ([(1, "a"), ("b", 2)], "mixed types"),
+    ],
+)
+def test_model_to_netcdf_tuple_labels_invalid(
+    tuples: list[tuple], match: str, tmp_path: Path
+) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.Index(tuples, tupleize_cols=False, name="i")], name="x")
+    with pytest.raises(TypeError, match=match):
+        m.to_netcdf(tmp_path / "invalid.nc")
+
+
 def test_read_netcdf_pre_1_0_file_raises() -> None:
     with pytest.raises(ValueError, match="linopy <1.0"):
         read_netcdf(Path(__file__).parent / "data" / "pre-1.0-model.nc")
