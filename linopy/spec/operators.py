@@ -415,7 +415,7 @@ def sum_back(
 
     A position the window cannot reach contributes a zero, as an absent term
     does, so a window of nothing but such positions is 0, as :func:`sum_over`
-    is. A window that is not defined there, at a member *by* places in no
+    is. A window that is not defined there, at a label *by* places in no
     group or where the width is absent, keeps no row. *by* stops the window
     at each group's edge.
 
@@ -448,7 +448,7 @@ def sum_back(
 
 
 def _widest(within: Amount) -> int:
-    """The widest window the data asks for; a width no member carries is a window of nothing."""
+    """The widest window the data asks for; a width no label carries is a window of nothing."""
     if not isinstance(within, xr.DataArray):
         return int(within)
     widths = np.asarray(within, dtype=float)

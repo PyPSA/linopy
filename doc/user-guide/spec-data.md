@@ -68,7 +68,7 @@ beyond that. Each declared name is then read with one `__getitem__`. A mapping
 can therefore compute its values on access, from a database or a file, as in
 the [SQLite example](#a-mapping-over-a-database) below.
 
-**Dimensions.** A dimension's members come only from the source keyed by its
+**Dimensions.** A dimension's labels come only from the source keyed by its
 name, in the order the source gives them; linopy never sorts them. A dimension
 source is a `pandas.Index`, a list, a tuple, a 1-D numpy or pandas array
 (including extension arrays such as a `Categorical` or `Int64`), or a
@@ -87,7 +87,7 @@ under its name, it is refused. Declaring a mapping on a dimension leaves the
 shape of its source as it is.
 
 **Parameters.** A parameter source is read for values, aligned onto the
-dimension members. A parameter over dimensions is
+labels of its dimensions. A parameter over dimensions is
 
 - a table with exactly one column per dimension and the values in a column
     named after the parameter, or
@@ -108,11 +108,12 @@ A `Series`, a `dict`, a frame with its labels in the index or with a
 further column is refused; pass `frame.reset_index()` or select the
 columns.
 
-**Mappings.** A mapping gives each label of a dimension one label of another
-dimension. It takes a source of its own, as a parameter does, keyed by the
-dimension and the mapping joined by a dot: `<dimension>.<mapping>`. The source is a table with a
-column under the dimension's name and the label each row maps to in a column
-named after the mapping. The dimension's own source stays its labels:
+**Mappings.** A mapping gives each label of a dimension, its subject, one
+label of another dimension. It takes a source of its own, as a parameter does,
+keyed by the subject and the mapping joined by a dot: `<subject>.<mapping>`.
+The source is a table with a column under the subject's name and the label
+each row maps to in a column named after the mapping. The subject's own source
+stays its labels:
 
 ```python
 # mappings: {line: {bus0: {dim: bus}, bus1: {dim: bus}}}
@@ -142,7 +143,7 @@ grid. A `sum(..., by=...)` through it joins and groups
 row by row, with mathspec's semantics: `by=` may name a list of columns.
 `within=` partitions by one mapping of the stepped dimension.
 
-**Multi-dimensions.** A dimension declared `over: [unit, bus]` lists the
+**Dimensions with members.** A dimension declared `over: [unit, bus]` lists the
 tuples of member labels that exist. Its source is a table with exactly one
 column per member and one row per tuple, or a `pandas.MultiIndex` whose level
 names are the members. Every label must be a label of its member, and each
@@ -164,7 +165,7 @@ sources["efficiency"] = pd.DataFrame(
 )
 ```
 
-The source of a mapping of a multi-dimension carries the member columns in
+The source of a mapping of a dimension with members carries the member columns in
 place of the dimension's own, one row per tuple:
 
 ```python
@@ -174,9 +175,9 @@ sources["connection.zone"] = pd.DataFrame(
 )
 ```
 
-A parameter table over a multi-dimension carries the member columns in its
+A parameter table over a dimension with members carries the member columns in its
 place too, and a row at a tuple the dimension does not list is refused. The
-source of a mapping into a multi-dimension carries the target's member
+source of a mapping into a dimension with members carries the target's member
 columns in place of the mapping's own, so a member of the target may not
 share a name with a member, or the label column, of the dimension that maps. A grid is a `DataArray` stacked over the members with
 `DataArray.stack(connection=["unit", "bus"])`, or one over `connection` that
@@ -205,7 +206,7 @@ Group a result by a member through its coordinate:
 m.solution["flow"].groupby("connection.unit").sum()
 ```
 
-The table of the dimension holds one column per member beside its mappings.
+The dimension table holds one column per member beside the mappings.
 A spec reads a member or a mapping through it, as the language reference of
 [mathspec](https://mathspec.readthedocs.io) describes:
 
@@ -236,8 +237,10 @@ above, needs the gather and the spread.
 
 **Aliases.** A dimension declared `from_region: {alias: region}` has the
 labels of `region` and takes no source; labels given under its key must equal
-those of `region`. Its table has the one column `region`, which sends each
-label to itself and reads no source. An alias has no mappings.
+those of `region`. An alias has no mappings of its own and reads every
+mapping of its dimension. Its dimension table has the column `region`, which
+sends each label to itself and reads no source, and one column per mapping of
+`region`, read off that mapping's source.
 
 !!! note
 
@@ -245,7 +248,7 @@ label to itself and reads no source. An alias has no mappings.
 
 ### Missing rows
 
-A missing row is a member with no value. How it is spelt depends on the shape:
+A missing row is a coordinate with no value. How it is spelt depends on the shape:
 
 - In a **table**, a missing row is a row that is not there. A `NaN` in a
     table is refused: the row says the coordinate exists and denies it in the
@@ -254,11 +257,15 @@ A missing row is a member with no value. How it is spelt depends on the shape:
     coordinate has a cell, so a `NaN` (`NaT` for a datetime, `NaN` in an
     object array for a string) is a missing row.
 
+Neither shape takes `inf` or `-inf`: the language has no infinite value, so
+linopy refuses one as it refuses a `NaN` in a table. Where a value would be
+infinite, such as a cap that does not apply, leave the row out and declare
+`missing: absent`, which opens that side of a bound.
+
 A grid cannot hold a hole in an integer or boolean array, so an `int` or
 `bool` parameter with holes arrives as floats with `NaN`: an `int` passes
-when every present value is whole, a `bool` when every present value is 0 or
-
-1. Without a hole, floats for an `int` or `bool` parameter are refused.
+when every present value is whole, a `bool` when every present value is `0`
+or `1`. Without a hole, floats for an `int` or `bool` parameter are refused.
 
 The parameter's `missing:` decides what a missing row means:
 
@@ -430,7 +437,7 @@ The other operators read past an edge in their own way:
 - `sum_back(p, along=s, window=3)` is a sum, so it shortens its window at the
     start rather than dropping the row: the first `s` reads `p[0]` alone.
     A window that holds only absent terms is 0, as a `sum` of them is.
-    A member that `within=` places in no group, or one with no width, has
+    A label that `within=` places in no group, or one with no width, has
     no window, and the row goes with it.
     `edge='wrap'` reaches back into the end, `within=s[period]` stops at each
     group's edge.
@@ -449,14 +456,14 @@ masked has no label.
 `Model.from_spec` reads the data straight from `sources` and, by default,
 leaves `m.parameters` untouched. With `store=True` it writes the spec's
 parameters into `m.parameters` under their declared names, on the dimension
-members it attached, and each member and mapping as the coordinate
+labels it attached, and each member and mapping as the coordinate
 `<dimension>.<column>` along its dimension. Nothing else of the spec is kept
 on the model.
 
 The stored parameters are raw: a missing row is a `NaN` hole, and an `int`
 or `bool` parameter with a hole is `float64`. A mapping holds the label it
 gives each row, `NaN` where an `absent` mapping gives none. A mapping into a
-multi-dimension holds the position of the target tuple. Every dimension
+dimension with members holds the position of the target tuple. Every dimension
 stores, so a rebuild from `m.parameters` needs no other source.
 
 Editing `m.parameters` does not change the model: bounds, coefficients and

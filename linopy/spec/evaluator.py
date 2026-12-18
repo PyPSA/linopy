@@ -173,7 +173,7 @@ def _sum(
 def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
     """
     *node* and *ctx* for its operand, a sum over members of an operand spread
-    onto them read as the sum through the table of the dimension that it
+    onto them read as the sum through the dimension table that it
     equals: each tuple adds to the group of the members the sum keeps, so no
     grid over every combination of the members is built.
     """
@@ -387,8 +387,7 @@ def refuse_made(
     made = cast(xr.DataArray, operators.binary(op, left, right))
     if made.dtype.kind not in "fc" or bool(np.isfinite(made.values).all()):
         return made
-    nan_made = made.isnull() & left.notnull() & right.notnull()
-    bad = nan_made | (np.isinf(made) & _finite(left) & _finite(right))
+    bad = made.copy(data=~np.isfinite(made.values)) & left.notnull() & right.notnull()
     if widen is not None:
         bad = widen(bad)
     if ctx.rows is not None and bool(bad.any()):
@@ -398,19 +397,13 @@ def refuse_made(
         return made
     named = ", ".join(f"'{p}'" for p in sorted(ms.parameters_of(*nodes)))
     raise SpecDataError(
-        f"{ctx.subject}: the {kind} of {named} is not finite at "
+        f"{ctx.entry}: the {kind} of {named} is not finite at "
         f"{first_coordinates(bad, 3, ctx.tuples)}, though its operands are present. A NaN made there "
         f"would read as an absence and silently drop the row; an infinity would "
         f"stand in the problem.\n"
         f"  Mask the coordinates out with a where, or supply data the arithmetic "
         f"is defined on."
     )
-
-
-def _finite(arr: xr.DataArray) -> xr.DataArray:
-    if arr.dtype.kind in "fc":
-        return arr.notnull() & np.isfinite(arr.fillna(0.0))
-    return xr.ones_like(arr, dtype=bool)
 
 
 def carried(term: Term, data: xr.DataArray) -> tuple[Term, xr.DataArray]:
@@ -504,7 +497,7 @@ def _partition(partition: ms.Partition | None, ctx: Context) -> xr.DataArray | N
 
 
 def refuse_holes(
-    subject: str,
+    entry: str,
     nodes: Sequence[ms.Expression],
     ctx: Context,
     rows: xr.DataArray | None = None,
@@ -531,7 +524,7 @@ def refuse_holes(
         found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
         if bool(found.any()):
             raise SpecDataError(
-                f"{subject} reads parameter '{name}' at "
+                f"{entry} reads parameter '{name}' at "
                 f"{first_coordinates(found, 3, ctx.tuples)}, "
                 f"where it has no row and missing: reads it as refused. A refused row "
                 f"needs data wherever a declaration reads it.\n"
