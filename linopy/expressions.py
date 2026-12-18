@@ -1678,7 +1678,9 @@ class BaseExpression(ABC):
         return self.__matmul__(other)
 
     @keeps_name
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         """
         Get selection from the expression.
         This is a wrapper around the xarray __getitem__ method. It returns a
@@ -2321,7 +2323,7 @@ class BaseExpression(ABC):
 
     bfill = exprwrap(Dataset.bfill)
 
-    broadcast_like = exprwrap(Dataset.broadcast_like)
+    broadcast_like = exprwrap(Dataset.broadcast_like, exclude=HELPER_DIMS)
 
     chunk = exprwrap(Dataset.chunk)
 
@@ -2700,7 +2702,9 @@ class LinearExpression(BaseExpression):
         args = (indexers, drop, missing_dims)
         return self._gathered("isel", super().isel, *args, **indexers_kwargs)
 
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         return self._gathered("__getitem__", super().__getitem__, selector)
 
     def shift(self, *args: Any, **kwargs: Any) -> Self:
@@ -3365,6 +3369,15 @@ class LinearExpression(BaseExpression):
         """
         Create a LinearExpression from a list of lists with different lengths.
         """
+        if model.sparse:
+            grid = Grid({str(d): coords[d].to_index() for d in coords})
+            rows = np.repeat(np.arange(len(exprs)), [len(e.vars) for e in exprs])
+            vars_ = np.concatenate([e.vars for e in exprs]).astype(np.int64)
+            coeffs = np.concatenate([e.coeffs for e in exprs]).astype(float)
+            terms = Dataset({"vars": ("_coo", vars_), "coeffs": ("_coo", coeffs)})
+            store = CSRStore.from_labels(terms, model).aggregate(grid, rows)
+            return cls._from_store(store, model)
+
         shape = list(map(len, coords.values()))
 
         coeffs = array(tuple(zip_longest(*(e.coeffs for e in exprs), fillvalue=nan)))

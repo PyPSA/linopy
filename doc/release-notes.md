@@ -61,6 +61,8 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - A `LinearExpression` holds its terms in a store from the new `linopy.store` module: a `DenseStore` or a `CSRStore`, renamed from `linopy.csr.CSRLinearExpression` without an alias. `Model.store_cls` names the store a model builds on; `Variable.to_linexpr` returns an expression on it. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045))
 - An operation without a sparse path works on a dense copy and leaves the expression sparse. The densify notice now reads `Sparse (CSR) backing densified: op(case)`, so update warning filters that match the old texts. Merging a dense with a sparse operand converts the dense one and emits `Dense backing sparsified: merge with a sparse operand`. Explicit conversions emit no notice. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
 - `LinearExpression.where` and `QuadraticExpression.where` take `drop` as their only keyword argument.
+- `Constraint.sel`, `isel`, `[]`, `loc`, `shift`, `roll`, `reindex`, `rename` and `assign_coords` keep a sparse lhs sparse where the `LinearExpression` method does, instead of densifying it. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
+- `LinearExpression.from_rule` and `Constraint.from_rule` build on a sparse model's store. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
 
 *Constraints*
 
@@ -133,6 +135,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - `add_variables` keeps auxiliary coordinates of `coords`, both as `xarray.Coordinates` and as a dict entry `{"aux": ("snapshot", values)}`; the dict entry built an extra dimension. ([\#1084](https://github.com/PyPSA/linopy/issues/1084))
 - `add_constraints` rejects dimensions named after reserved fields (`sign`, `rhs`, ...), like `add_variables`.
 - Multiplying a constant or one-term expression by a multi-term expression no longer raises a `TypeError`. ([\#1055](https://github.com/PyPSA/linopy/issues/1055))
+- `broadcast_like` on an expression no longer repeats the constant once per term. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
 - `QuadraticExpression.groupby(...).sum()` and `.map` return a `QuadraticExpression`. ([\#1064](https://github.com/PyPSA/linopy/issues/1064))
 - On a sparse model, building a quadratic expression from a sparse one, e.g. `x.groupby(g).sum() * y`, no longer emits a `PerformanceWarning`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))
 - `LinearExpression.add` and `.sub` with `join=` accept a quadratic expression, where they raised a `ValueError`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))

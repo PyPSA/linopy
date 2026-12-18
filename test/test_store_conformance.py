@@ -27,6 +27,7 @@ from linopy.constraints import Constraint
 from linopy.csr import CSRStore
 from linopy.store import DenseStore
 from linopy.testing import (
+    assert_conequal,
     assert_equivalent,
     assert_linequal,
     assert_model_equal,
@@ -405,15 +406,23 @@ CASES: dict[str, Case] = {
     "constraint-data": Case(grid, lambda e: e.to_constraint("<=", 1).data, KEPT),
     "constraint-coeffs": Case(grid, lambda e: e.to_constraint("<=", 1).coeffs, KEPT),
     "constraint-sel": Case(
-        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), "sel(no sparse path)"
+        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), KEPT
+    ),
+    "constraint-sel-unlabelled": Case(
+        grid,
+        lambda e: e.to_constraint("<=", 1).sel(a=xr.DataArray([0, 2], dims="r")),
+        "sel(new dimensions or coordinates)",
     ),
     "constraint-assign-coords": Case(
-        grid,
-        lambda e: e.to_constraint("<=", 1).assign_coords(a=[7, 8, 9]),
-        "assign_coords(no sparse path)",
+        grid, lambda e: e.to_constraint("<=", 1).assign_coords(a=[7, 8, 9]), KEPT
     ),
     "constraint-getitem": Case(
-        grid, lambda e: e.to_constraint("<=", 1)[{"a": [0, 1]}], "__getitem__"
+        grid, lambda e: e.to_constraint("<=", 1)[{"a": [0, 1]}], KEPT
+    ),
+    "constraint-expand-dims": Case(
+        grid,
+        lambda e: e.to_constraint("<=", 1).expand_dims(c=C),
+        "expand_dims(no sparse path)",
     ),
     "to-constraint-array-sign": Case(
         grid,
@@ -609,6 +618,39 @@ def test_operation(backend: Model, case: str) -> None:
             assert res.is_sparse
         elif isinstance(res, Constraint):
             assert res.lhs.is_sparse
+
+
+def masked_constraint(m: Model) -> Constraint:
+    return m.add_constraints(grid(m) >= OVER_A, name="c", mask=COND)
+
+
+CONSTRAINT_OPS: dict[str, Callable[[Constraint], Constraint]] = {
+    "sel": lambda c: c.sel(a=[0, 2]),
+    "sel-scalar": lambda c: c.sel(a=1),
+    "sel-full-indexer": lambda c: c.sel(a=[0, 1, 2], b=["q"]),
+    "isel": lambda c: c.isel(a=slice(0, 2)),
+    "isel-drop": lambda c: c.isel(b=0, drop=True),
+    "getitem-dict": lambda c: c[{"a": [0, 1]}],
+    "getitem-list": lambda c: c[[0, 2]],
+    "loc": lambda c: c.loc[[0, 2], "q"],
+    "shift": lambda c: c.shift(a=1),
+    "roll": lambda c: c.roll(a=1),
+    "reindex": lambda c: c.reindex(a=[0, 1, 5]),
+    "rename": lambda c: c.rename(a="z"),
+    "assign-coords": lambda c: c.assign_coords(a=[7, 8, 9]),
+    "assign-aux-coord": lambda c: c.assign_coords(g=("a", [0, 1, 0])),
+}
+
+
+@pytest.mark.parametrize("op", list(CONSTRAINT_OPS))
+def test_constraint_operation_keeps_sparse(op: str) -> None:
+    want = CONSTRAINT_OPS[op](masked_constraint(Model(sparse=False)))
+    con = masked_constraint(Model(sparse=True))
+    with no_densify():
+        res = CONSTRAINT_OPS[op](con)
+    assert res.lhs.is_sparse
+    assert_conequal(res, want)
+    assert res.data.dtypes == want.data.dtypes
 
 
 CONST_ASSIGNERS: dict[str, Callable[[LinearExpression, Any], Any]] = {

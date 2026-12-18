@@ -366,6 +366,7 @@ def test_constraint_from_rule(m: Model, x: linopy.Variable, y: linopy.Variable) 
     coords = [x.coords["first"], y.coords["second"]]
     con = Constraint.from_rule(m, bound, coords)
     assert isinstance(con, Constraint)
+    assert con.lhs.is_sparse == m.sparse
     assert con.lhs.nterm == 2
     repr(con)  # test repr
 
@@ -381,6 +382,7 @@ def test_constraint_from_rule_with_none_return(
     coords = [x.coords["first"], y.coords["second"]]
     con = Constraint.from_rule(m, bound, coords)
     assert isinstance(con, Constraint)
+    assert con.lhs.is_sparse == m.sparse
     assert isinstance(con.lhs.vars, xr.DataArray)
     assert con.lhs.nterm == 2
     assert (con.lhs.vars.loc[0, :] == -1).all()
