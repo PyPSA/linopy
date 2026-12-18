@@ -196,11 +196,17 @@ def _constant(data: Data) -> Table:
     return Table(_names(const.dims), (), const, _is_zero(const.values))
 
 
+def _applied(
+    op: Callable[..., xr.DataArray], a: xr.DataArray, b: xr.DataArray
+) -> xr.DataArray:
+    return op(a, b)
+
+
 def _plus(
     left: Table,
     right: Table,
     minus: bool = False,
-    combine: Callable[..., xr.DataArray] = lambda op, a, b: op(a, b),
+    combine: Callable[..., xr.DataArray] = _applied,
 ) -> Table:
     """*left* plus *right*, or *minus* it: the terms of both, the constants put together by *combine*."""
     a, b = left.const, right.const
@@ -375,17 +381,24 @@ class Evaluator:
         if isinstance(second, ms.Negate):
             second, minus = second.operand, True
         left, right = self.addend(first, ctx), self.addend(second, ctx)
-        dims = _union(left.dims, right.dims)
+        refused = self.refusing("add", node, ctx, _union(left.dims, right.dims))
+        return _plus(left, right, minus, refused)
+
+    def refusing(
+        self, kind: str, node: ms.Expression, ctx: Context, dims: tuple[str, ...]
+    ) -> Callable[..., xr.DataArray]:
+        """Constants of tables over *dims* combined, refused as :func:`refuse_made` refuses the *kind* of *node* where not finite."""
 
         def widen(bad: xr.DataArray) -> xr.DataArray:
-            return self.full(bad, dims).transpose(*dims, ...)
+            full = _union(dims, _names(bad.dims))
+            return self.full(bad, full).transpose(*full)
 
         def refused(
             op: Callable[..., xr.DataArray], a: xr.DataArray, b: xr.DataArray
         ) -> xr.DataArray:
-            return refuse_made("add", (node,), op, a, b, ctx, widen)
+            return refuse_made(kind, (node,), op, a, b, ctx, widen)
 
-        return _plus(left, right, minus, refused)
+        return refused
 
     def addend(self, node: ms.Expression, ctx: Context) -> Table:
         return (
@@ -402,9 +415,10 @@ class Evaluator:
         if not self.carries(term):
             term, other = other, term
         table = self.table(term, ctx)
+        refused = self.refusing("multiply", node, ctx, table.dims)
         if isinstance(other, ms.Join) and self.defers(other, ctx):
-            return self.joined(table, other, ctx)
-        return self.times(table, _data(other, ctx))
+            return self.joined(table, other, ctx, refused)
+        return self.times(table, _data(other, ctx), combine=refused)
 
     def dead(self, node: ms.Multiply, ctx: Context) -> Table | None:
         """A product of two terms times data zero wherever present: the constant the eager path's dead-term rule leaves."""
@@ -438,9 +452,16 @@ class Evaluator:
         data = _data(node.divisor, ctx)
         if (np.asarray(data) == 0).any():
             raise Unsupported("a division by zero")
-        return self.times(table, data, divide=True)
+        refused = self.refusing("divide", node, ctx, table.dims)
+        return self.times(table, data, divide=True, combine=refused)
 
-    def times(self, table: Table, data: Data, divide: bool = False) -> Table:
+    def times(
+        self,
+        table: Table,
+        data: Data,
+        divide: bool = False,
+        combine: Callable[..., xr.DataArray] = _applied,
+    ) -> Table:
         """*table* times *data*, or with *divide* over it: a factor on each term, spread onto the dims it lacks; a hole in *data* is an absence."""
         data = self.aligned(data)
         values = np.asarray(data.values, dtype=float, order="C")
@@ -450,7 +471,7 @@ class Evaluator:
         const = table.const
         if const is not None and not table.zero:
             filled = data.copy(data=values)
-            const = const / filled if divide else const * filled
+            const = combine(operator.truediv if divide else operator.mul, const, filled)
         if holes.any():
             const = xr.DataArray(0.0) if const is None else const
             const = const.where(data.copy(data=~holes))
@@ -483,7 +504,13 @@ class Evaluator:
             and bool(source.defined.all())
         )
 
-    def joined(self, table: Table, join: ms.Join, ctx: Context) -> Table:
+    def joined(
+        self,
+        table: Table,
+        join: ms.Join,
+        ctx: Context,
+        combine: Callable[..., xr.DataArray],
+    ) -> Table:
         """*table* times the lookup *join* of data, the dense grid over the key built only where the gather cannot stand in."""
         data = cast(Data, evaluate(join.operand, widened(join, ctx)))
         ctx.memo.used(join)
@@ -491,12 +518,12 @@ class Evaluator:
         if made is not None:
             return made
         read = looked_up(cast(xr.DataArray, data), join.columns, ctx)
-        return self.times(table, cast(Data, _off_rows(read, ctx)))
+        return self.times(table, cast(Data, _off_rows(read, ctx)), combine=combine)
 
     def gathered(
         self, table: Table, data: Data, columns: ms.JoinColumns
     ) -> Table | None:
-        """*table* times *data* read through a table: each term gathers the row its key reads, where the data is finite and present throughout."""
+        """*table* times *data* read through a table: each term gathers the row its key reads, where the data is finite and present throughout, and so is its product with the constant."""
         source = self.ctx.joined(columns)
         keys = dict(zip(source.key_dims, source.declared.key))
         read = {columns.dim(r): r for r in columns.joined}
@@ -507,6 +534,7 @@ class Evaluator:
             or np.isinf(data.values).any()
             or any(d not in table.dims or d in const_dims for d in keys)
             or any(d in table.dims for d in read)
+            or (table.offset is not None and bool(np.isinf(table.offset * data).any()))
         ):
             return None
         on, add = _positions(source, keys), _positions(source, read)

@@ -780,6 +780,10 @@ SHIFTED_TERM = "shift(a, along=t, offset=1, edge=0)"
         pytest.param("x + a + a >= 1", HUGE_AT_0, "t=0", id="beside-a-term"),
         pytest.param("a - x + a >= 1", HUGE_AT_0, "t=0", id="across-a-term"),
         pytest.param("x + a >= -a", HUGE_AT_0, "t=0", id="across-sides"),
+        pytest.param("(x + a) * 2 >= 1", HUGE_AT_0, "t=0", id="scaled-term"),
+        pytest.param("2 * (x + a) >= 1", HUGE_AT_0, "t=0", id="scaled-left"),
+        pytest.param("(x + a) / 0.5 >= 1", HUGE_AT_0, "t=0", id="divided-term"),
+        pytest.param("(x + 1) / a >= 1", ZERO_AT_0, "t=0", id="term-over-zero"),
         pytest.param(
             "x + sum(a, over=t) + sum(a, over=t) >= 1",
             HUGE_AT_0,
@@ -794,11 +798,12 @@ SHIFTED_TERM = "shift(a, along=t, offset=1, edge=0)"
         ),
     ],
 )
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
 def test_arithmetic_that_makes_data_non_finite_is_refused(
-    expression: str, data: dict[str, Any], at: str
+    expression: str, data: dict[str, Any], at: str, build: Callable[..., Model]
 ) -> None:
     with pytest.raises(SpecDataError, match=rf"constraint 'row'.*not finite at {at}"):
-        Model.from_spec(quotient(expression), data)
+        build(quotient(expression), data)
 
 
 def test_arithmetic_is_not_refused_on_a_row_masked_out() -> None:
