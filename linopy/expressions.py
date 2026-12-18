@@ -1678,7 +1678,9 @@ class BaseExpression(ABC):
         return self.__matmul__(other)
 
     @keeps_name
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         """
         Get selection from the expression.
         This is a wrapper around the xarray __getitem__ method. It returns a
@@ -2700,7 +2702,9 @@ class LinearExpression(BaseExpression):
         args = (indexers, drop, missing_dims)
         return self._gathered("isel", super().isel, *args, **indexers_kwargs)
 
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         return self._gathered("__getitem__", super().__getitem__, selector)
 
     def shift(self, *args: Any, **kwargs: Any) -> Self:

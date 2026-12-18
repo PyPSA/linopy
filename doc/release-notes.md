@@ -61,6 +61,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - A `LinearExpression` holds its terms in a store from the new `linopy.store` module: a `DenseStore` or a `CSRStore`, renamed from `linopy.csr.CSRLinearExpression` without an alias. `Model.store_cls` names the store a model builds on; `Variable.to_linexpr` returns an expression on it. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045))
 - An operation without a sparse path works on a dense copy and leaves the expression sparse. The densify notice now reads `Sparse (CSR) backing densified: op(case)`, so update warning filters that match the old texts. Merging a dense with a sparse operand converts the dense one and emits `Dense backing sparsified: merge with a sparse operand`. Explicit conversions emit no notice. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
 - `LinearExpression.where` and `QuadraticExpression.where` take `drop` as their only keyword argument.
+- `Constraint.sel`, `isel`, `[]`, `loc`, `shift`, `roll`, `reindex`, `rename` and `assign_coords` keep a sparse lhs sparse where the `LinearExpression` method does, instead of densifying it. ([\#1246](https://github.com/PyPSA/linopy/pull/1246))
 
 *Constraints*
 
