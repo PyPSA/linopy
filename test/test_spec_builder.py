@@ -956,6 +956,43 @@ def test_an_infinity_times_a_term_absent_there_is_refused_on_a_built_row() -> No
         Model.from_spec(spec, PEAK_AT_0)
 
 
+def divided(divisor: str, where: str | None = None) -> dict[str, Any]:
+    """:func:`quotient` with the row ``y + x / divisor <= 1``."""
+    y = {"y": {"dims": ["t"], "bounds": {"lower": 0, "upper": 10}}}
+    return with_(quotient(f"y + x / {divisor} <= 1", where), variables=y)
+
+
+@pytest.mark.parametrize(
+    ("divisor", "coeffs"),
+    [
+        pytest.param("b", [0.25, 0.2], id="zero"),
+        pytest.param("(a / b)", [4.0, 5.0], id="infinite"),
+    ],
+)
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_term_divided_by_data_is_not_refused_on_a_row_masked_out(
+    divisor: str, coeffs: list[float], build: Callable[..., Model]
+) -> None:
+    """
+    The divisor is 0 or inf at t=0, which ``b != 0`` masks out. The division
+    ran over the full grid, so ``x / 0`` made a NaN core linopy refused.
+    """
+    m = build(divided(divisor, where="b != 0"), PEAK_AT_0)
+    row = m.constraints["row"]
+    of_x = row.vars.isin(m.variables["x"].labels)
+    assert row.labels.values.tolist() == [-1, 1, 2]
+    assert row.coeffs.where(of_x).sum(TERM_DIM).values.tolist()[1:] == coeffs
+
+
+@pytest.mark.parametrize("divisor", ["b", "(a / b)"], ids=["zero", "infinite"])
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_term_divided_by_data_is_refused_on_a_built_row(
+    divisor: str, build: Callable[..., Model]
+) -> None:
+    with pytest.raises(ValueError, match="NaN|not finite"):
+        build(divided(divisor), PEAK_AT_0)
+
+
 def test_arithmetic_masked_out_for_one_row_is_refused_for_the_next_reading_it() -> None:
     masked = quotient("x + a / b >= 1", where="b > 0")
     spec = with_(
