@@ -767,6 +767,7 @@ def piecewise_added(e: LinearExpression) -> None:
 
 
 QUIET_HELPERS: dict[str, Callable[[LinearExpression], Any]] = {
+    "data-read": lambda e: e.data,
     "assert-linequal": lambda e: assert_linequal(e, e),
     "assert-model-equal": lambda e: assert_model_equal(
         with_objective(e), e.model.copy()
@@ -805,6 +806,53 @@ def test_indicator_lp_export_reads_sparse_terms(
     dense = write(sparse=False)
     monkeypatch.setattr(CSRStore, "to_dense", None)
     assert write(sparse=True) == dense
+
+
+def rule_named_data(e: LinearExpression) -> LinearExpression:
+    def data(m: Model, a: int) -> Any:
+        e.vars
+        return 1 * var(e, "y").at[a]
+
+    return LinearExpression.from_rule(e.model, data, [A])
+
+
+QUIET_OPS: dict[str, Callable[[LinearExpression], Any]] = {
+    **QUIET_HELPERS,
+    "fillna-expression": lambda e: e.fillna(2 * e),
+    "rule-named-data": rule_named_data,
+}
+
+QUIET_SITES: dict[str, set[str]] = {
+    "data-read": {"outside linopy"},
+    "assert-linequal": {"linopy.testing._sort_by_vars_along_term"},
+    "assert-model-equal": {"linopy.testing._sort_by_vars_along_term"},
+    "format-labels": {"linopy.common.format_single_constraint"},
+    "coefficientrange": {"linopy.constraints.Constraints.coefficientrange"},
+    "remove-variables": {
+        "linopy.model.Model.remove_variables",
+        "linopy.objective.objwrap.<locals>._objwrap",
+    },
+    "indicator-constraints": set(),
+    "piecewise": {"linopy.piecewise._build_links"},
+    "fillna-expression": {"linopy.expressions.LinearExpression.fillna"},
+    "rule-named-data": {"outside linopy"},
+}
+
+
+@pytest.mark.parametrize("op", list(QUIET_OPS))
+def test_quiet_densify_notice_names_the_site(op: str) -> None:
+    expr = grid(Model(sparse=True))
+    with linopy.options as opts, warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        opts.set_value(warn_on_quiet_densify=True)
+        QUIET_OPS[op](expr)
+    prefix = "Sparse (CSR) backing densified quietly: "
+    sites = {
+        str(w.message).removeprefix(prefix).removesuffix(".")
+        for w in record
+        if str(w.message).startswith(prefix)
+    }
+    assert sites == QUIET_SITES[op]
 
 
 def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:

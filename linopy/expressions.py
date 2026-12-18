@@ -112,7 +112,7 @@ from linopy.constants import (
     TERM_DIM,
     PerformanceWarning,
 )
-from linopy.csr import CSRStore, Grid, _densify_notice
+from linopy.csr import CSRStore, Grid, _densify_notice, _quiet_densify_notice
 from linopy.long import Relation, _is_arrow_table, _positions, _to_numpy
 from linopy.semantics import (
     AbsentType,
@@ -2440,6 +2440,8 @@ class LinearExpression(BaseExpression):
         store = self._store
         if isinstance(store, DenseStore):
             return store
+        if reason is None:
+            _quiet_densify_notice()
         ds = store.to_dense(reason).ds.assign_attrs(self._attrs)
         return DenseStore(ds, self._model)
 

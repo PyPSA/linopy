@@ -40,6 +40,7 @@ from __future__ import annotations
 import functools
 import math
 import operator
+import sys
 import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -55,6 +56,7 @@ from linopy.common import lookup_table
 from linopy.config import options
 from linopy.constants import HELPER_DIMS, TERM_DIM, PerformanceWarning
 from linopy.semantics import (
+    _LINOPY_ROOT,
     check_arithmetic_nan,
     warn_absorbed_terms,
     warn_outside_linopy,
@@ -589,6 +591,7 @@ class CSRStore(Store):
         return self
 
     def to_dataset(self) -> Dataset:
+        _quiet_densify_notice()
         return self.to_dense().ds
 
     def copy(self, model: Model, deep: bool = True) -> CSRStore:
@@ -1321,6 +1324,36 @@ def _conversion_notice(message: str, model: Model) -> None:
 def _densify_notice(reason: str, model: Model) -> None:
     """The conversion notice naming why a sparse (CSR) backing is dropped."""
     _conversion_notice(f"Sparse (CSR) backing densified: {reason}.", model)
+
+
+_QUIET_ACCESSORS = frozenset(
+    {"_dense_store", "_fallback", "_dataset", "_to_dataset", "to_dataset"}
+    | {"data", "coeffs", "vars"}
+)
+
+
+def _quiet_densify_notice() -> None:
+    """
+    The densify notice for a conversion linopy makes without one, e.g.
+    reading ``.data``, if ``options["warn_on_quiet_densify"]`` is set. It
+    names the linopy function that densifies, or ``outside linopy`` for a
+    read from user code.
+    """
+    if not options["warn_on_quiet_densify"]:
+        return
+    frame = sys._getframe(1)
+    inside = frame.f_code.co_filename.startswith(_LINOPY_ROOT)
+    while inside and frame.f_code.co_name in _QUIET_ACCESSORS and frame.f_back:
+        frame = frame.f_back
+        inside = frame.f_code.co_filename.startswith(_LINOPY_ROOT)
+    site = (
+        f"{frame.f_globals['__name__']}.{frame.f_code.co_qualname}"
+        if inside
+        else "outside linopy"
+    )
+    warn_outside_linopy(
+        f"Sparse (CSR) backing densified quietly: {site}.", PerformanceWarning
+    )
 
 
 def _sparsify_notice(reason: str, model: Model) -> None:
