@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from benchmarks.conftest import build_model
+from benchmarks.conftest import build_model, layouts
 from benchmarks.phases import SOLVER_HANDOFFS
 from benchmarks.registry import iter_params, spec_param_id
 from linopy.solvers import available_solvers
@@ -36,7 +36,12 @@ _PARAMS = [
 _IDS = [f"{name}-{spec_param_id(s.name, s.axis, v)}" for name, _w, s, v in _PARAMS]
 
 
-@pytest.mark.parametrize(("name", "wrapper", "spec", "n"), _PARAMS, ids=_IDS)
+@layouts(
+    ("name", "wrapper", "spec", "n"),
+    _PARAMS,
+    _IDS,
+    [s.fixed_layout for *_, s, _n in _PARAMS],
+)
 def test_to_solver(
     benchmark: Callable[..., object],
     name: str,

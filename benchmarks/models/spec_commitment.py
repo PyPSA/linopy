@@ -76,6 +76,7 @@ COMMITMENT = register(
         sweep=SIZES,
         phases=frozenset({BUILD, TO_NETCDF, FROM_NETCDF}),
         requires=("mathspec",),
+        fixed_layout=True,
     )
 )
 
@@ -86,5 +87,6 @@ SUM_BY_SPEC = register(
         sweep=SIZES,
         phases=frozenset({BUILD, TO_NETCDF, FROM_NETCDF}),
         requires=("mathspec",),
+        fixed_layout=True,
     )
 )

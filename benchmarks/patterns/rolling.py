@@ -15,7 +15,7 @@ from __future__ import annotations
 import pandas as pd
 
 import linopy
-from benchmarks.registry import SEVERITIES, BenchSpec, register_pattern
+from benchmarks.registry import SEVERITIES, BenchSpec, new_model, register_pattern
 
 N_UNIT = 8  # broadcast dim — the window densification is on time, not unit
 N_TIME = 1000
@@ -27,7 +27,7 @@ def build_rolling(severity: int) -> linopy.Model:
     time = pd.RangeIndex(N_TIME, name="time")
     window = max(MIN_WINDOW, round(MIN_WINDOW + severity / 100 * (N_TIME - MIN_WINDOW)))
 
-    m = linopy.Model()
+    m = new_model()
     status = m.add_variables(lower=0, upper=1, coords=[units, time], name="status")
     # min-up-time style: every K-step window carries at most K active steps.
     windowed = status.rolling(time=window).sum()

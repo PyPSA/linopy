@@ -13,9 +13,22 @@ it runs; ``register`` / ``register_pattern`` add it to :data:`REGISTRY` /
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import linopy
+
+# --- Layout -----------------------------------------------------------------
+
+LAYOUTS: tuple[str, ...] = ("dense", "sparse")
+
+LAYOUT: ContextVar[str] = ContextVar("LAYOUT", default="dense")
+
+
+def new_model() -> linopy.Model:
+    """A model on the active :data:`LAYOUT`, which a driver's case sets."""
+    return linopy.Model(sparse=LAYOUT.get() == "sparse")
+
 
 # --- Phase tags -------------------------------------------------------------
 
@@ -67,6 +80,7 @@ class BenchSpec:
     axis: str = "n"
     phases: frozenset[str] = DEFAULT_PHASES
     requires: tuple[str, ...] = ()
+    fixed_layout: bool = False
 
     def applies_to(self, phase: str) -> bool:
         return phase in self.phases

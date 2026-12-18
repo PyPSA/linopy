@@ -16,7 +16,7 @@ from __future__ import annotations
 import pandas as pd
 
 import linopy
-from benchmarks.registry import SEVERITIES, BenchSpec, register_pattern
+from benchmarks.registry import SEVERITIES, BenchSpec, new_model, register_pattern
 
 N_ROW = 64  # broadcast/volume dim — the triangular fold is on t, not row
 DIM_MAX = 200
@@ -26,7 +26,7 @@ def build_cumsum(severity: int) -> linopy.Model:
     rows = pd.RangeIndex(N_ROW, name="row")
     n = max(2, round(severity / 100 * DIM_MAX))
 
-    m = linopy.Model()
+    m = new_model()
     x = m.add_variables(coords=[rows, pd.RangeIndex(n, name="t")], name="x")
     running = (1 * x).cumsum("t")  # (row, t); _term grows triangularly to n
     m.add_constraints(running == 0, name="cumulative")
