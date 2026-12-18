@@ -1329,6 +1329,7 @@ def _densify_notice(reason: str, model: Model) -> None:
 _QUIET_ACCESSORS = frozenset(
     {"_dense_store", "_fallback", "_dataset", "_to_dataset", "to_dataset"}
     | {"data", "coeffs", "vars"}
+    | {"<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"}
 )
 
 
