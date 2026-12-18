@@ -299,9 +299,7 @@ def _combine(node: _Binary, ctx: Context) -> Value:
     if isinstance(left, Term) or isinstance(right, Term):
         divisor = isinstance(node, ms.Divide)
         left, right = _off_rows(left, ctx), _off_rows(right, ctx, divisor)
-        if isinstance(node, ms.Add):
-            a, b = constant_of(left), constant_of(right)
-            refuse_made(kind, (node,), op, a, b, ctx)
+        refuse_made(kind, (node,), op, constant_of(left), constant_of(right), ctx)
         made = op(*_paired(left, right))
         return _without_dead_terms(made) if isinstance(node, ms.Multiply) else made
     if not isinstance(left, xr.DataArray) and not isinstance(right, xr.DataArray):

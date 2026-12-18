@@ -30,6 +30,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - `at(x, by=…, missing=v)` reads `v` where the lookup reads nothing, and `count(…, over=[a, b])` counts over several dimensions. ([\#1240](https://github.com/PyPSA/linopy/pull/1240))
 - An alias reads the mappings of its dimension, e.g. `from_region[zone]`, and a dimension reads its alias, e.g. `at(x, by=region[from_region])`. A dimension with members refuses a missing combination unless it declares `missing: absent`, as mathspec now defaults to.
 - Spec data refuses `inf` and `-inf` in a parameter, as mathspec has no infinite value: leave the row out and declare `missing: absent`. A bare float parameter in a `where:` is true where the data has a row.
+- A term whose constant a product or division makes infinite, e.g. `(x + a) * 2` with `a = 1e308` or `(x + 1) / a` with `a = 0`, raises a `SpecDataError` naming the row, where the infinity reached the model. ([\#1255](https://github.com/PyPSA/linopy/pull/1255))
 - Limits: a product of two variables in a constraint is accepted only where the data leaves it no live row.
 
 **Other features**

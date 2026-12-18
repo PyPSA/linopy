@@ -311,6 +311,17 @@ def test_a_row_of_zero_weights_builds_alike_on_both_paths(expression: str) -> No
 
 
 @pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_constant_a_lookup_scales_past_the_float_range_is_refused_on_both_paths(
+    build: Callable[..., Model],
+) -> None:
+    with pytest.raises(
+        SpecDataError,
+        match=r"constraint 'row': the multiply of 'w' is not finite at e='e1', t=1",
+    ):
+        build(row(["e", "t"], "(u + 1e308) * at(w, by=e[g]) <= 1"), DATA)
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
 def test_a_row_of_zero_weights_that_does_not_hold_is_refused_on_both_paths(
     build: Callable[..., Model],
 ) -> None:
