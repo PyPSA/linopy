@@ -1239,7 +1239,7 @@ def test_compute_infeasibilities_returns_parent_labels(solver_name: str) -> None
         ("lower", {"time": 3}),
     ]
     assert m.constraints.format_labels(labels).splitlines() == [
-        "ramp[3]: +1 x[3] - 1 x[2] ≤ 1",
+        "ramp[3]: -1 x[2] + 1 x[3] ≤ 1",
         "lower[3]: +1 x[3] ≥ 5",
     ]
 

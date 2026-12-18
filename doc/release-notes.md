@@ -57,9 +57,13 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 *Expression storage and sparse models*
 
+- `Model()` builds a sparse model: `sparse` now defaults to `True`. Operations without a sparse path emit a `PerformanceWarning`; reading `.data`, `.coeffs` or `.vars` and linopy's own helpers do not. `rolling`, `cumsum`, `simplify` and `groupby` over a multi-dimensional `DataArray` stay sparse. `chunk` raises unless `sparse=False`, and `Model.dualize()` builds the dual on the primal's representation. On a sparse model, `.data`, `.coeffs` and `.vars` return dense copies, so a write into them is lost; `nterm` is at least 1, also for an expression without terms; and coefficients are stored as float64. Check for terms with `has_terms`. Pass `Model(sparse=False)` to keep the dense representation. ([\#1245](https://github.com/PyPSA/linopy/issues/1245), [\#1246](https://github.com/PyPSA/linopy/pull/1246), [\#1247](https://github.com/PyPSA/linopy/issues/1247))
+- `linopy.options["warn_on_quiet_densify"] = True` names each place where linopy densifies a sparse backing without a notice, e.g. `Sparse (CSR) backing densified quietly: linopy.constraints.Constraints.coefficientrange`. It is off by default. ([\#1246](https://github.com/PyPSA/linopy/pull/1246))
 - A `LinearExpression` holds its terms in a store from the new `linopy.store` module: a `DenseStore` or a `CSRStore`, renamed from `linopy.csr.CSRLinearExpression` without an alias. `Model.store_cls` names the store a model builds on; `Variable.to_linexpr` returns an expression on it. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045))
-- An operation without a sparse path, including reading `.data`, works on a dense copy and leaves the expression sparse. The densify notice now reads `Sparse (CSR) backing densified: op(case)`, so update warning filters that match the old texts. Merging a dense with a sparse operand converts the dense one and emits `Dense backing sparsified: merge with a sparse operand`. Explicit conversions emit no notice. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
+- An operation without a sparse path works on a dense copy and leaves the expression sparse. The densify notice now reads `Sparse (CSR) backing densified: op(case)`, so update warning filters that match the old texts. Merging a dense with a sparse operand converts the dense one and emits `Dense backing sparsified: merge with a sparse operand`. Explicit conversions emit no notice. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1045](https://github.com/PyPSA/linopy/issues/1045), [\#1047](https://github.com/PyPSA/linopy/issues/1047))
 - `LinearExpression.where` and `QuadraticExpression.where` take `drop` as their only keyword argument.
+- `Constraint.sel`, `isel`, `[]`, `loc`, `shift`, `roll`, `reindex`, `rename` and `assign_coords` keep a sparse lhs sparse where the `LinearExpression` method does, instead of densifying it. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
+- `LinearExpression.from_rule` and `Constraint.from_rule` build on a sparse model's store. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
 
 *Constraints*
 
@@ -111,7 +115,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 - More operations keep an expression sparse: arithmetic on variables (`2 * x`, `x + y`), merges of operands over a subset or superset of dimensions, `assign_coords` and `groupby` on auxiliary coordinates of the grid, vectorised `sel`, `isel`, `[]` and `where` over a new labelled dimension, `densify_terms`, `Constraint.update(rhs=...)`, `Model.assign_coords`, `add_expressions`, `Model.copy` and netcdf writing. ([\#1020](https://github.com/PyPSA/linopy/issues/1020), [\#1049](https://github.com/PyPSA/linopy/issues/1049))
 - Arithmetic and comparisons with a constant over new dimensions stay sparse. ([\#1145](https://github.com/PyPSA/linopy/pull/1145))
-- Variable operations without a sparse path, e.g. quadratic products, `rolling` and `cumsum`, build the dense expression directly, without a `PerformanceWarning`.
+- Variable operations without a sparse path, e.g. quadratic products, build the dense expression directly, without a `PerformanceWarning`.
 - Sparse merges and sums are faster: rows are sorted and deduplicated once, when a constraint is added. Like a dense expression, a sparse one may now hold the same variable more than once, and `nterm` counts the stored terms.
 - A conformance suite checks that every operation on a sparse expression stays sparse or names its densify fallback, and that both backends agree. ([\#1044](https://github.com/PyPSA/linopy/issues/1044))
 
@@ -132,6 +136,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - `add_variables` keeps auxiliary coordinates of `coords`, both as `xarray.Coordinates` and as a dict entry `{"aux": ("snapshot", values)}`; the dict entry built an extra dimension. ([\#1084](https://github.com/PyPSA/linopy/issues/1084))
 - `add_constraints` rejects dimensions named after reserved fields (`sign`, `rhs`, ...), like `add_variables`.
 - Multiplying a constant or one-term expression by a multi-term expression no longer raises a `TypeError`. ([\#1055](https://github.com/PyPSA/linopy/issues/1055))
+- `broadcast_like` on an expression no longer repeats the constant once per term. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
 - `QuadraticExpression.groupby(...).sum()` and `.map` return a `QuadraticExpression`. ([\#1064](https://github.com/PyPSA/linopy/issues/1064))
 - On a sparse model, building a quadratic expression from a sparse one, e.g. `x.groupby(g).sum() * y`, no longer emits a `PerformanceWarning`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))
 - `LinearExpression.add` and `.sub` with `join=` accept a quadratic expression, where they raised a `ValueError`. ([\#1195](https://github.com/PyPSA/linopy/pull/1195))

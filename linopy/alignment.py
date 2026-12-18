@@ -904,7 +904,7 @@ def align(
     for obj in objects:
         if isinstance(obj, LinearExpression | QuadraticExpression):
             finisher.append(partial(obj.__class__, model=obj.model))
-            das.append(obj.data)
+            das.append(obj._fallback("align(no sparse path)").data)
         elif isinstance(obj, Variable):
             finisher.append(
                 partial(

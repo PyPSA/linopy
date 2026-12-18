@@ -40,6 +40,7 @@ from __future__ import annotations
 import functools
 import math
 import operator
+import sys
 import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -55,6 +56,7 @@ from linopy.common import lookup_table
 from linopy.config import options
 from linopy.constants import HELPER_DIMS, TERM_DIM, PerformanceWarning
 from linopy.semantics import (
+    _LINOPY_ROOT,
     check_arithmetic_nan,
     warn_absorbed_terms,
     warn_outside_linopy,
@@ -443,16 +445,44 @@ class CSRStore(Store):
         grid = Grid.from_dataset(ds, (str(d) for d in labels.dims))
         vars_ = labels.to_numpy().reshape(-1)
         coeffs = coeff_da.transpose(*labels.dims).to_numpy().reshape(-1)
+        return cls._one_term(vars_, coeffs, grid, model)
+
+    @classmethod
+    def from_term(
+        cls, labels: DataArray, coefficient: float | np.ndarray, model: Model
+    ) -> CSRStore:
+        """
+        The one-term store ``coefficient * labels`` on the grid of
+        ``labels``, ``coefficient`` a number or an array broadcasting to
+        it, as :func:`~linopy.store.on_cells` gives. A masked label (``-1``)
+        leaves its cell absent.
+        """
+        grid = Grid.from_dataset(labels, map(str, labels.dims))
+        coeffs = np.broadcast_to(np.asarray(coefficient, dtype=float), labels.shape)
+        vars_ = labels.to_numpy().reshape(-1)
+        return cls._one_term(vars_, coeffs.reshape(-1), grid, model)
+
+    @classmethod
+    def _one_term(
+        cls, vars_: np.ndarray, coeffs: np.ndarray, grid: Grid, model: Model
+    ) -> CSRStore:
+        """
+        Row ``i`` holding the term ``coeffs[i] * vars_[i]`` with constant
+        zero, absent where ``vars_[i]`` is ``-1``. Where no cell is absent,
+        the zero constant is a broadcast view, as on the dense store.
+        """
         shape = (vars_.size, model._xCounter)
         dtype = index_dtype(vars_.size, shape, model)
         present = vars_ != -1
         indptr = indptr_from_counts(present, dtype)
-        if not present.all():
+        if present.all():
+            const = np.broadcast_to(0.0, vars_.size)
+        else:
             vars_, coeffs = vars_[present], coeffs[present]
+            const = np.where(present, 0.0, np.nan)
         indices = vars_.astype(dtype, copy=False)
-        arrays = (coeffs.astype(float, copy=False), indices, indptr)
-        csr = scipy.sparse.csr_array(arrays, shape=shape)
-        return cls(csr, np.where(present, 0.0, np.nan), grid, model)
+        arrays = (np.ascontiguousarray(coeffs, dtype=float), indices, indptr)
+        return cls(scipy.sparse.csr_array(arrays, shape=shape), const, grid, model)
 
     @classmethod
     def _from_scatter(
@@ -545,24 +575,23 @@ class CSRStore(Store):
             return self
         kept = [d for d in source_dims if d not in dims]
         grid = self.grid.select(kept)
-        summed = [d for d in source_dims if d in dims]
-        axes = [source_dims.index(d) for d in (*kept, *summed)]
-        block = math.prod(len(self.grid.indexes[d]) for d in summed)
+        summed = tuple(source_dims.index(d) for d in source_dims if d in dims)
+        axes = [source_dims.index(d) for d in kept] + list(summed)
+        block = math.prod(self.grid.shape[i] for i in summed)
+        const = np.nansum(self.const.reshape(self.grid.shape), axis=summed)
         source = self.csr
         if axes != sorted(axes):
-            cells = np.arange(self.n_cells).reshape(self.grid.shape)
-            source = source[cells.transpose(axes).reshape(-1)]
-        const = self.const.reshape(self.grid.shape).transpose(axes)
-        const = np.where(np.isnan(const), 0.0, const).reshape(grid.size, block)
+            source = _transposed_rows(source, self.grid.shape, axes)
         shape = (grid.size, self.csr.shape[1])
         indptr = source.indptr[np.arange(grid.size + 1) * block]
         csr = scipy.sparse.csr_array((source.data, source.indices, indptr), shape=shape)
-        return replace(self, csr=csr, const=const.sum(axis=1), grid=grid)
+        return replace(self, csr=csr, const=const.reshape(-1), grid=grid)
 
     def to_sparse(self, reason: Reason | None = None) -> CSRStore:
         return self
 
     def to_dataset(self) -> Dataset:
+        _quiet_densify_notice()
         return self.to_dense().ds
 
     def copy(self, model: Model, deep: bool = True) -> CSRStore:
@@ -603,19 +632,13 @@ class CSRStore(Store):
     def terms(
         self, active: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        indptr, data = self.csr.indptr, self.csr.data
         present = ~np.isnan(self.const)
         if active is not None:
             present &= active
-        keep = repeat_per_row(present, indptr)
-        zeros = np.flatnonzero(data == 0)
-        zeros = zeros[keep[zeros]]
-        keep[zeros] = False
-        counts = np.where(present, np.diff(indptr), 0)
-        if zeros.size:
-            rows = np.searchsorted(indptr, zeros, side="right") - 1
-            counts -= np.bincount(rows, minlength=self.n_cells).astype(counts.dtype)
-        return counts, self.csr.indices[keep], data[keep]
+        csr = self.csr
+        live = self._live(present)
+        data, indices, indptr = keep_entries(csr.data, csr.indices, csr.indptr, live)
+        return np.diff(indptr), indices, data
 
     def variable_labels(self) -> np.ndarray:
         return self.csr.indices
@@ -640,7 +663,7 @@ class CSRStore(Store):
         return store
 
     def nnz(self, active_rows: np.ndarray) -> int:
-        return int(np.diff(self.csr.indptr)[active_rows].sum())
+        return int(np.count_nonzero(self._live(active_rows)))
 
     def positional_csr(
         self, label_index: VariableLabelIndex, active_rows: np.ndarray, name: str
@@ -670,13 +693,14 @@ class CSRStore(Store):
                 and np.array_equal(cached_rows, active_rows)
             ):
                 return _positional_csr(data, cols, indptr, len(indptr) - 1, n_cols)
-        rows = self.csr if active_rows.all() else self.csr[active_rows]
-        if not rows.data.all():
-            if rows is self.csr:
-                rows = rows.copy()
-            rows.eliminate_zeros()
+        data, indices, indptr = self.csr.data, self.csr.indices, self.csr.indptr
+        live = self._live(active_rows)
+        if not live.all():
+            data, indices, indptr = keep_entries(data, indices, indptr, live)
+        if not active_rows.all():
+            indptr = np.append(indptr[:-1][active_rows], indptr[-1])
         positional = _csr_from_label_columns(
-            rows.data, rows.indices, rows.indptr, rows.shape[0], label_index, name
+            data, indices, indptr, len(indptr) - 1, label_index, name
         )
         refs = (
             weakref.ref(positional.data),
@@ -697,8 +721,14 @@ class CSRStore(Store):
         Mask over the stored terms: the cell is present and the coefficient
         is nonzero.
         """
-        present = repeat_per_row(~np.isnan(self.const), self.csr.indptr)
-        return present & (self.csr.data != 0)
+        return self._live(~np.isnan(self.const))
+
+    def _live(self, rows: np.ndarray) -> np.ndarray:
+        """Mask over the stored terms: the coefficient is nonzero and the row in ``rows``."""
+        live = self.csr.data != 0
+        if not rows.all():
+            live &= repeat_per_row(rows, self.csr.indptr)
+        return live
 
     def prune(self, tol: float = 0.0) -> CSRStore:
         """
@@ -1082,8 +1112,9 @@ def keep_entries(
     data: np.ndarray, indices: np.ndarray, indptr: np.ndarray, keep: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """CSR arrays holding only the entries in the mask ``keep``, rows unchanged."""
-    kept = indptr_from_counts(keep, indptr.dtype)
-    return data[keep], indices[keep], kept[indptr]
+    positions = np.flatnonzero(keep)
+    kept = np.searchsorted(positions, indptr).astype(indptr.dtype)
+    return data[positions], indices[positions], kept
 
 
 def column_compacted_matmul(
@@ -1104,6 +1135,35 @@ def column_compacted_matmul(
         (product.data, used[product.indices], product.indptr),
         shape=(left.shape[0], right.shape[1]),
     )
+
+
+def _transposed_rows(
+    csr: scipy.sparse.csr_array, shape: tuple[int, ...], axes: list[int]
+) -> scipy.sparse.csr_array:
+    """
+    ``csr`` with its rows, the C-order cells of a grid of ``shape``,
+    reordered as the cells of that grid transposed to ``axes``. Rows all
+    holding the same number of terms move as one transposed block.
+    """
+    width = _row_width(csr.indptr)
+    if width is None:
+        cells = np.arange(csr.shape[0], dtype=csr.indptr.dtype).reshape(shape)
+        return csr[cells.transpose(axes).reshape(-1)]
+    term_axes = (*axes, len(shape))
+    data, indices = (
+        a.reshape(*shape, width).transpose(term_axes).reshape(-1)
+        for a in (csr.data, csr.indices)
+    )
+    indptr = np.arange(csr.shape[0] + 1, dtype=csr.indptr.dtype)
+    indptr *= width
+    return scipy.sparse.csr_array((data, indices, indptr), shape=csr.shape)
+
+
+def _row_width(indptr: np.ndarray) -> int | None:
+    """The number of terms every row holds, None if the rows differ."""
+    counts = np.diff(indptr)
+    width = int(counts[0]) if counts.size else 0
+    return None if (counts != width).any() else width
 
 
 def coo_to_csr(
@@ -1264,6 +1324,37 @@ def _conversion_notice(message: str, model: Model) -> None:
 def _densify_notice(reason: str, model: Model) -> None:
     """The conversion notice naming why a sparse (CSR) backing is dropped."""
     _conversion_notice(f"Sparse (CSR) backing densified: {reason}.", model)
+
+
+_QUIET_ACCESSORS = frozenset(
+    {"_dense_store", "_fallback", "_dataset", "_to_dataset", "to_dataset"}
+    | {"data", "coeffs", "vars"}
+    | {"<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"}
+)
+
+
+def _quiet_densify_notice() -> None:
+    """
+    The densify notice for a conversion linopy makes without one, e.g.
+    reading ``.data``, if ``options["warn_on_quiet_densify"]`` is set. It
+    names the linopy function that densifies, or ``outside linopy`` for a
+    read from user code.
+    """
+    if not options["warn_on_quiet_densify"]:
+        return
+    frame = sys._getframe(1)
+    inside = frame.f_code.co_filename.startswith(_LINOPY_ROOT)
+    while inside and frame.f_code.co_name in _QUIET_ACCESSORS and frame.f_back:
+        frame = frame.f_back
+        inside = frame.f_code.co_filename.startswith(_LINOPY_ROOT)
+    site = (
+        f"{frame.f_globals['__name__']}.{frame.f_code.co_qualname}"
+        if inside
+        else "outside linopy"
+    )
+    warn_outside_linopy(
+        f"Sparse (CSR) backing densified quietly: {site}.", PerformanceWarning
+    )
 
 
 def _sparsify_notice(reason: str, model: Model) -> None:

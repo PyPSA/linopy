@@ -12,6 +12,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -25,12 +26,17 @@ from linopy.constants import TERM_DIM
 from linopy.constraints import Constraint
 from linopy.csr import CSRStore
 from linopy.store import DenseStore
-from linopy.testing import assert_equivalent, assert_quadequal
+from linopy.testing import (
+    assert_conequal,
+    assert_equivalent,
+    assert_linequal,
+    assert_model_equal,
+    assert_quadequal,
+)
 
 KEPT = "kept"
 CONVERTED = "converted"
 ELLIPSIS: Any = ...
-DATA_READ = "data(read)"
 RENAME = "rename(non-dimension names)"
 DROP_VARS = "drop_vars(dimension or data variable)"
 ASSIGNMENT = "assignment(const)"
@@ -399,12 +405,26 @@ CASES: dict[str, Case] = {
         ),
         "update(lhs=)",
     ),
-    "constraint-data": Case(grid, lambda e: e.to_constraint("<=", 1).data, DATA_READ),
+    "constraint-data": Case(grid, lambda e: e.to_constraint("<=", 1).data, KEPT),
+    "constraint-coeffs": Case(grid, lambda e: e.to_constraint("<=", 1).coeffs, KEPT),
     "constraint-sel": Case(
-        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), DATA_READ
+        grid, lambda e: e.to_constraint("<=", 1).sel(a=[0, 1]), KEPT
+    ),
+    "constraint-sel-unlabelled": Case(
+        grid,
+        lambda e: e.to_constraint("<=", 1).sel(a=xr.DataArray([0, 2], dims="r")),
+        "sel(new dimensions or coordinates)",
+    ),
+    "constraint-assign-coords": Case(
+        grid, lambda e: e.to_constraint("<=", 1).assign_coords(a=[7, 8, 9]), KEPT
     ),
     "constraint-getitem": Case(
-        grid, lambda e: e.to_constraint("<=", 1)[{"a": [0, 1]}], "__getitem__"
+        grid, lambda e: e.to_constraint("<=", 1)[{"a": [0, 1]}], KEPT
+    ),
+    "constraint-expand-dims": Case(
+        grid,
+        lambda e: e.to_constraint("<=", 1).expand_dims(c=C),
+        "expand_dims(no sparse path)",
     ),
     "to-constraint-array-sign": Case(
         grid,
@@ -427,25 +447,39 @@ CASES: dict[str, Case] = {
     "groupby-dataarray": Case(
         grid, lambda e: e.groupby(xr.DataArray(SERIES)).sum(), KEPT
     ),
+    "groupby-roll": Case(
+        grid, lambda e: e.groupby(SERIES).roll(a=1), "groupby.map(no sparse path)"
+    ),
     "groupby-use-fallback": Case(
         grid,
         lambda e: e.groupby(SERIES).sum(use_fallback=True),
         "groupby.sum(grouper without a sparse path)",
     ),
     "groupby-2d-grouper": Case(
-        grid,
-        lambda e: e.groupby(xr.DataArray(OVER_AB % 2, name="g")).sum(),
-        "groupby.sum(grouper without a sparse path)",
+        grid, lambda e: e.groupby(xr.DataArray(OVER_AB % 2, name="g")).sum(), KEPT
     ),
-    "coeffs": Case(grid, lambda e: e.coeffs.sum(TERM_DIM), DATA_READ),
-    "vars": Case(grid, lambda e: e.vars.max(TERM_DIM), DATA_READ),
+    "groupby-2d-grouper-transposed": Case(
+        grid, lambda e: e.groupby((OVER_AB.T % 3).rename("g")).sum(), KEPT
+    ),
+    "groupby-2d-grouper-unnamed": Case(
+        grid, lambda e: e.groupby((OVER_AB % 2).rename(None)).sum(), KEPT
+    ),
+    "data": Case(grid, lambda e: e.data, KEPT),
+    "coeffs": Case(grid, lambda e: e.coeffs.sum(TERM_DIM), KEPT),
+    "vars": Case(grid, lambda e: e.vars.max(TERM_DIM), KEPT),
+    "variable-names": Case(grid, lambda e: sorted(e.variable_names), KEPT),
     "to-quadexpr": Case(grid, lambda e: e.to_quadexpr(), CONVERTED),
     "add-quadratic": Case(grid, lambda e: e + var(e, "y") * var(e, "y"), CONVERTED),
     "quadratic-sub": Case(grid, lambda e: var(e, "y") * var(e, "y") - e, CONVERTED),
-    "simplify": Case(grid, lambda e: e.simplify(), DATA_READ),
+    "simplify": Case(grid, lambda e: (e + 2 * var(e, "y")).simplify(), KEPT),
     "densify-terms": Case(grid, lambda e: (e + 0 * e).densify_terms(), KEPT),
     "reset-const": Case(grid, lambda e: (e + 1).where(COND).reset_const(), KEPT),
-    "equals": Case(grid, lambda e: e.equals(e), "equals(dense comparison)"),
+    "equals": Case(grid, lambda e: e.equals(e), KEPT),
+    "expand-dims": Case(
+        grid, lambda e: e.expand_dims(c=C), "expand_dims(no sparse path)"
+    ),
+    "assign": Case(grid, lambda e: e.assign(const=OVER_AB), ASSIGNMENT),
+    "align": Case(grid, lambda e: linopy.align(e, OVER_A)[0], "align(no sparse path)"),
     "iter": Case(grid, lambda e: list(e), KEPT),
     "assign-coords": Case(grid, coords_reassigned, KEPT),
     "assign-coords-aux": Case(grid, with_key, KEPT),
@@ -475,8 +509,10 @@ CASES: dict[str, Case] = {
         KEPT,
     ),
     "loc": Case(grid, lambda e: e.loc[[0, 1]], KEPT),
-    "cumsum": Case(grid, lambda e: e.cumsum("a"), DATA_READ),
-    "rolling": Case(grid, lambda e: e.rolling(a=2).sum(), DATA_READ),
+    "cumsum": Case(grid, lambda e: e.cumsum("a"), KEPT),
+    "rolling": Case(grid, lambda e: e.rolling(a=2).sum(), KEPT),
+    "rolling-center": Case(grid, lambda e: e.rolling(a=3, center=True).sum(), KEPT),
+    "rolling-absent": Case(grid, lambda e: e.where(COND).rolling(a=2).sum(), KEPT),
     "diff": Case(grid, lambda e: e.diff("a"), KEPT),
     "mul-variable": Case(grid, lambda e: e * var(e, "y"), CONVERTED),
     "pow": Case(single, lambda e: e**2, CONVERTED),
@@ -561,7 +597,7 @@ def assert_same(res: Any, want: Any) -> None:
 @pytest.mark.parametrize("case", list(CASES))
 def test_operation(backend: Model, case: str) -> None:
     build, op, expected = CASES[case]
-    want = op(build(Model()))
+    want = op(build(Model(sparse=False)))
     expr = build(backend)
     assert expr.is_sparse == backend.sparse
     if not backend.sparse or expected in (KEPT, CONVERTED):
@@ -584,6 +620,39 @@ def test_operation(backend: Model, case: str) -> None:
             assert res.lhs.is_sparse
 
 
+def masked_constraint(m: Model) -> Constraint:
+    return m.add_constraints(grid(m) >= OVER_A, name="c", mask=COND)
+
+
+CONSTRAINT_OPS: dict[str, Callable[[Constraint], Constraint]] = {
+    "sel": lambda c: c.sel(a=[0, 2]),
+    "sel-scalar": lambda c: c.sel(a=1),
+    "sel-full-indexer": lambda c: c.sel(a=[0, 1, 2], b=["q"]),
+    "isel": lambda c: c.isel(a=slice(0, 2)),
+    "isel-drop": lambda c: c.isel(b=0, drop=True),
+    "getitem-dict": lambda c: c[{"a": [0, 1]}],
+    "getitem-list": lambda c: c[[0, 2]],
+    "loc": lambda c: c.loc[[0, 2], "q"],
+    "shift": lambda c: c.shift(a=1),
+    "roll": lambda c: c.roll(a=1),
+    "reindex": lambda c: c.reindex(a=[0, 1, 5]),
+    "rename": lambda c: c.rename(a="z"),
+    "assign-coords": lambda c: c.assign_coords(a=[7, 8, 9]),
+    "assign-aux-coord": lambda c: c.assign_coords(g=("a", [0, 1, 0])),
+}
+
+
+@pytest.mark.parametrize("op", list(CONSTRAINT_OPS))
+def test_constraint_operation_keeps_sparse(op: str) -> None:
+    want = CONSTRAINT_OPS[op](masked_constraint(Model(sparse=False)))
+    con = masked_constraint(Model(sparse=True))
+    with no_densify():
+        res = CONSTRAINT_OPS[op](con)
+    assert res.lhs.is_sparse
+    assert_conequal(res, want)
+    assert res.data.dtypes == want.data.dtypes
+
+
 CONST_ASSIGNERS: dict[str, Callable[[LinearExpression, Any], Any]] = {
     "setter": lambda e, c: setattr(e, "const", c),
     "assign": lambda e, c: e.assign(const=c),
@@ -603,7 +672,7 @@ def test_const_assign_rejects(backend: Model, value: str, assigner: str) -> None
 @pytest.mark.parametrize("assigner", list(CONST_ASSIGNERS))
 def test_const_assign_keeps_absent_cells_absent(backend: Model, assigner: str) -> None:
     expr = grid(backend).where(OVER_A != 2.0)
-    want = grid(Model()).where(OVER_A != 2.0)
+    want = grid(Model(sparse=False)).where(OVER_A != 2.0)
     res = CONST_ASSIGNERS[assigner](expr, 3 * expr.const) or expr
     want.const = 3 * want.const
     assert_equivalent(res, want)
@@ -715,6 +784,119 @@ def test_quadratic_groupby_sum_is_dense_without_a_notice() -> None:
     assert set(labels[1][labels[1] >= 0].tolist()) == {1}
 
 
+def constrained(e: LinearExpression) -> Model:
+    e.model.add_constraints(e <= 1, name="c")
+    return e.model
+
+
+def with_objective(e: LinearExpression) -> Model:
+    e.model.add_objective(e.sum())
+    return e.model
+
+
+def objective_variable_removed(e: LinearExpression) -> None:
+    with_objective(e).remove_variables("y")
+
+
+def indicator_added(e: LinearExpression) -> None:
+    b = e.model.add_variables(coords=[A], binary=True, name="b")
+    e.model.add_indicator_constraints(b, 1, e, "<=", 5, name="ind")
+
+
+def piecewise_added(e: LinearExpression) -> None:
+    z = e.model.add_variables(coords=[A], name="z")
+    e.model.add_piecewise_formulation((1 * var(e, "y"), [0, 1, 2]), (1 * z, [0, 3, 4]))
+
+
+QUIET_HELPERS: dict[str, Callable[[LinearExpression], Any]] = {
+    "data-read": lambda e: e.data,
+    "assert-linequal": lambda e: assert_linequal(e, e),
+    "assert-model-equal": lambda e: assert_model_equal(
+        with_objective(e), e.model.copy()
+    ),
+    "format-labels": lambda e: constrained(e).constraints.format_labels([0, 1]),
+    "coefficientrange": lambda e: constrained(e).coefficientrange,
+    "remove-variables": objective_variable_removed,
+    "indicator-constraints": indicator_added,
+    "piecewise": piecewise_added,
+}
+
+
+@pytest.mark.parametrize("helper", list(QUIET_HELPERS))
+def test_helper_reads_sparse_model_without_a_notice(helper: str) -> None:
+    expr = grid(Model(sparse=True))
+    assert expr.is_sparse
+    with no_densify():
+        QUIET_HELPERS[helper](expr)
+
+
+def test_indicator_lp_export_reads_sparse_terms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write(sparse: bool) -> str:
+        m = Model(sparse=sparse)
+        x = m.add_variables(coords=[A, B], name="x")
+        b = m.add_variables(coords=[A], binary=True, name="b")
+        m.add_indicator_constraints(
+            b, 1, (OVER_AB * x).sum("b"), "<=", OVER_A, name="ind"
+        )
+        m.add_objective(x.sum())
+        fn = tmp_path / f"sparse-{sparse}.lp"
+        m.to_file(fn)
+        return fn.read_text()
+
+    dense = write(sparse=False)
+    monkeypatch.setattr(CSRStore, "to_dense", None)
+    assert write(sparse=True) == dense
+
+
+def rule_named_data(e: LinearExpression) -> LinearExpression:
+    def data(m: Model, a: int) -> Any:
+        e.vars
+        return 1 * var(e, "y").at[a]
+
+    return LinearExpression.from_rule(e.model, data, [A])
+
+
+QUIET_OPS: dict[str, Callable[[LinearExpression], Any]] = {
+    **QUIET_HELPERS,
+    "fillna-expression": lambda e: e.fillna(2 * e),
+    "rule-named-data": rule_named_data,
+}
+
+QUIET_SITES: dict[str, set[str]] = {
+    "data-read": {"outside linopy"},
+    "assert-linequal": {"linopy.testing._sort_by_vars_along_term"},
+    "assert-model-equal": {"linopy.testing._sort_by_vars_along_term"},
+    "format-labels": {"linopy.common.format_single_constraint"},
+    "coefficientrange": {"linopy.constraints.Constraints.coefficientrange"},
+    "remove-variables": {
+        "linopy.model.Model.remove_variables",
+        "linopy.objective.objwrap.<locals>._objwrap",
+    },
+    "indicator-constraints": set(),
+    "piecewise": {"linopy.piecewise._build_links"},
+    "fillna-expression": {"linopy.expressions.LinearExpression.fillna"},
+    "rule-named-data": {"outside linopy"},
+}
+
+
+@pytest.mark.parametrize("op", list(QUIET_OPS))
+def test_quiet_densify_notice_names_the_site(op: str) -> None:
+    expr = grid(Model(sparse=True))
+    with linopy.options as opts, warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        opts.set_value(warn_on_quiet_densify=True)
+        QUIET_OPS[op](expr)
+    prefix = "Sparse (CSR) backing densified quietly: "
+    sites = {
+        str(w.message).removeprefix(prefix).removesuffix(".")
+        for w in record
+        if str(w.message).startswith(prefix)
+    }
+    assert sites == QUIET_SITES[op]
+
+
 def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:
     m = Model(sparse=True)
     x = m.add_variables(coords=[A, B], name="x")
@@ -723,7 +905,7 @@ def test_dense_linear_groupby_without_a_sparse_path_names_it() -> None:
         linopy.PerformanceWarning,
         match=re.escape("groupby.sum(grouper without a sparse path)"),
     ):
-        res = dense_linexpr(x).groupby(group).sum()
+        res = dense_linexpr(x).groupby(group).sum(use_fallback=True)
     assert not res.is_sparse
 
 
@@ -771,7 +953,7 @@ def test_named_expression_keeps_name_through_assignment(
 
 
 def positional_model() -> tuple[Model, LinearExpression]:
-    m = Model()
+    m = Model(sparse=False)
     x = m.add_variables(coords=[A], name="x")
     y = m.add_variables(coords=[A], name="y")
     return m, 2 * dense_linexpr(x) + dense_linexpr(y) - dense_linexpr(x)
@@ -838,3 +1020,32 @@ def test_isel_scalar_label_matches_dense(labels: pd.Index) -> None:
     ]
     assert picked[0].dtype == picked[1].dtype
     assert picked[0].item() == picked[1].item()
+
+
+VARIABLE_OPS: dict[str, Callable[[Variable], LinearExpression]] = {
+    "mul-int": lambda x: 2 * x,
+    "neg": lambda x: -x,
+    "mul-array": lambda x: x * OVER_AB,
+    "mul-array-subset": lambda x: x * OVER_B,
+    "mul-array-new-dim": lambda x: x * OVER_C,
+    "mul-bool": lambda x: x * COND,
+    "sum-leading": lambda x: (x * OVER_C).sum("a"),
+    "sum-middle": lambda x: (x * OVER_C).sum("b"),
+    "sum-ragged": lambda x: (x * OVER_C).where(COND).sum(["c", "a"]),
+    "rolling": lambda x: x.rolling(a=2).sum(),
+    "cumsum": lambda x: x.cumsum("a"),
+}
+
+
+@pytest.mark.parametrize("masked", [False, True], ids=["full", "masked"])
+@pytest.mark.parametrize("op", list(VARIABLE_OPS))
+def test_variable_op_matches_dense(op: str, masked: bool) -> None:
+    def build(sparse: bool) -> LinearExpression:
+        mask = COND if masked else None
+        x = Model(sparse=sparse).add_variables(coords=[A, B], name="x", mask=mask)
+        return VARIABLE_OPS[op](x)
+
+    with no_densify():
+        res = build(sparse=True)
+    assert res.is_sparse
+    assert_equivalent(res, build(sparse=False))

@@ -7,7 +7,7 @@ import pandas as pd
 import xarray as xr
 
 import linopy
-from benchmarks.registry import BenchSpec, register
+from benchmarks.registry import BenchSpec, new_model, register
 
 SIZES = (10, 250)
 
@@ -26,7 +26,7 @@ def build_sparse_network(n_buses: int) -> linopy.Model:
     bus_from = np.arange(n_lines)
     bus_to = (bus_from + 1) % n_buses
 
-    m = linopy.Model()
+    m = new_model()
 
     # Bus-level variables (bus × time)
     gen = m.add_variables(lower=0, coords=[buses, time], name="gen")

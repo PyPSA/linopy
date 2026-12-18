@@ -7,10 +7,18 @@
     a sparse (CSR) backing is converted to dense or a dense operand is
     converted to sparse for a merge with a sparse one. `None` (default)
     warns in a sparse model, `True` always warns, `False` never warns.
-    Only implicit conversions warn; `Constraint.to_dense()` and
-    `Constraint.to_sparse()` never do. A pydata/sparse `@` operand that
+    Only implicit conversions warn; `Constraint.to_dense()`,
+    `Constraint.to_sparse()` and reading `.data`, `.coeffs` or `.vars`
+    never do. A pydata/sparse `@` operand that
     has to be densified warns under `None` in a dense model too; only
     `False` silences it. See [Dense and sparse models](../user-guide/sparse-models.ipynb).
+- `warn_on_quiet_densify`: `True` emits the `PerformanceWarning`
+    `Sparse (CSR) backing densified quietly: <site>` wherever linopy
+    densifies a sparse backing without the conversion notice, e.g. in
+    `coefficientrange` or a read of `.data`, `.coeffs` or `.vars`. `<site>`
+    names the linopy function, or `outside linopy` for a read from your code.
+    `False` (default) never warns. Meant for finding densify paths when
+    working on performance.
 - `warn_on_absorbed_terms`: `True` emits an `AbsorbedTermsWarning` wherever
     an absent operand drops the present terms of another, naming the
     slots. `False` (default) never warns. A merge with
