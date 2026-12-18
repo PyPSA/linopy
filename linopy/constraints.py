@@ -128,13 +128,14 @@ def conwrap(
     return _conwrap
 
 
-def lhs_and_fields(name: str, dense: Callable, **new_default_kwargs: Any) -> Callable:
+def sparse_conwrap(name: str, dense: Callable, **new_default_kwargs: Any) -> Callable:
     """
-    The Constraint method ``name``: the LinearExpression method ``name`` on a
-    sparse lhs, which stays sparse where that method has a sparse path, and
-    the Dataset method ``name`` on the fields, with ``new_default_kwargs``. A
-    dense lhs, a second positional argument or a ``fill_value`` go to
-    ``dense``.
+    A ``conwrap`` that keeps a sparse lhs sparse.
+
+    The Constraint method ``name`` runs the LinearExpression method ``name``
+    on the lhs and the Dataset method ``name``, with ``new_default_kwargs``,
+    on the other fields. A dense lhs, a second positional argument or a
+    ``fill_value`` go to ``dense``.
     """
 
     def method(con: Constraint, *args: Any, **kwargs: Any) -> Constraint:
@@ -1349,7 +1350,7 @@ class Constraint:
 
     assign = conwrap(assign_fields, name="assign")
     assign_attrs = conwrap(Dataset.assign_attrs)
-    assign_coords = lhs_and_fields(
+    assign_coords = sparse_conwrap(
         "assign_coords", conwrap(assign_flat_coords, name="assign_coords")
     )
     broadcast_like = conwrap(Dataset.broadcast_like, exclude=[TERM_DIM])
@@ -1357,7 +1358,7 @@ class Constraint:
     drop_sel = conwrap(Dataset.drop_sel)
     drop_isel = conwrap(Dataset.drop_isel)
     expand_dims = conwrap(Dataset.expand_dims)
-    sel = skip_full_indexers(lhs_and_fields("sel", conwrap(Dataset.sel)))
+    sel = skip_full_indexers(sparse_conwrap("sel", conwrap(Dataset.sel)))
 
     def _shallow_copy(self) -> Constraint:
         """A new, unregistered Constraint sharing this one's arrays."""
@@ -1366,19 +1367,19 @@ class Constraint:
         obj._coef_dirty = False
         return obj
 
-    isel = lhs_and_fields("isel", conwrap(Dataset.isel))
-    shift = lhs_and_fields("shift", conwrap(Dataset.shift))
+    isel = sparse_conwrap("isel", conwrap(Dataset.isel))
+    shift = sparse_conwrap("shift", conwrap(Dataset.shift))
     swap_dims = conwrap(Dataset.swap_dims)
     set_index = conwrap(Dataset.set_index)
-    reindex = lhs_and_fields(
+    reindex = sparse_conwrap(
         "reindex",
         conwrap(Dataset.reindex, fill_value=FILL_VALUE),
         fill_value=FILL_VALUE,
     )
     reindex_like = conwrap(Dataset.reindex_like, fill_value=FILL_VALUE)
-    rename = lhs_and_fields("rename", conwrap(Dataset.rename))
+    rename = sparse_conwrap("rename", conwrap(Dataset.rename))
     rename_dims = conwrap(Dataset.rename_dims)
-    roll = lhs_and_fields("roll", conwrap(Dataset.roll))
+    roll = sparse_conwrap("roll", conwrap(Dataset.roll))
     stack = conwrap(Dataset.stack)
     unstack = conwrap(Dataset.unstack)
 
