@@ -41,6 +41,15 @@ materialisation — `groupby().sum()` padding, sparse `@` densification — so a
 `severity` sweep draws the cost cliff. Adding either kind is one file: drop it
 in `models/` or `patterns/`, call `register(...)` / `register_pattern(...)`.
 
+## Layouts
+
+Every case runs on both model layouts. A spec builds its model with
+`new_model()`, which follows the case's layout. The dense case keeps the bare
+id (`test_build[basic-n=10]`), so CodSpeed compares it with its baseline. The
+sparse case appends `-sparse` (`test_build[basic-n=10-sparse]`). A spec that
+picks its own layout (`fixed_layout=True`, e.g. `Model.from_spec` or PyPSA)
+runs once.
+
 ## Install
 
 ```bash

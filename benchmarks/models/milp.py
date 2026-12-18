@@ -26,6 +26,7 @@ import linopy
 from benchmarks.registry import (
     DEFAULT_PHASES,
     BenchSpec,
+    new_model,
     register,
 )
 
@@ -47,7 +48,7 @@ def build_milp(n: int) -> linopy.Model:
     fixed = rng.uniform(50, 200, size=n)  # cost per facility module
     demand = rng.uniform(20, 80, size=n)  # demand at each customer
 
-    m = linopy.Model()
+    m = new_model()
     y = m.add_variables(
         lower=0,
         upper=Y_MAX,

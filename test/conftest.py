@@ -78,11 +78,11 @@ def backend(request: pytest.FixtureRequest) -> Model:
     return Model(sparse=request.param)
 
 
-@pytest.fixture
-def m() -> Model:
+@pytest.fixture(params=[False, True], ids=["dense", "sparse"])
+def m(request: pytest.FixtureRequest) -> Model:
     from linopy import Model
 
-    m = Model()
+    m = Model(sparse=request.param)
     m.add_variables(pd.Series([0, 0]), 1, name="x")
     m.add_variables(4, pd.Series([8, 10]), name="y")
     m.add_variables(0, pd.DataFrame([[1, 2], [3, 4], [5, 6]]).T, name="z")

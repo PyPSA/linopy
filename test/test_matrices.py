@@ -70,7 +70,8 @@ def test_matrices_duplicated_variables() -> None:
     assert np.isin(np.unique(np.array(A)), [0.0, 2.0]).all()
 
 
-def test_matrices_drops_explicit_zeros(backend: Model) -> None:
+@pytest.mark.parametrize("active", [[0, 1, 2, 3], [0, 2, 3]], ids=["all", "masked"])
+def test_matrices_drops_explicit_zeros(backend: Model, active: list[int]) -> None:
     # https://github.com/PyPSA/linopy/issues/814
     # Expressions that broadcast against a dense coordinate store one coefficient
     # per pair, most of them structurally zero. Those must not reach A, whose
@@ -81,14 +82,17 @@ def test_matrices_drops_explicit_zeros(backend: Model) -> None:
     coeff = xr.DataArray(
         np.eye(4), dims=["j", "i"], coords={"j": range(4), "i": range(4)}
     )
-    m.add_constraints((coeff * x.rename(dim_0="i")).sum("i") <= 1, name="c")
+    mask = xr.DataArray(np.isin(range(4), active), coords={"j": range(4)})
+    lhs = (coeff * x.rename(dim_0="i")).sum("i")
+    m.add_constraints(lhs <= 1, name="c", mask=mask)
 
     A = m.matrices.A
     assert A is not None
-    # 4 structural nonzeros on the diagonal; the 12 broadcast zeros are dropped.
-    assert A.nnz == 4
+    # the structural nonzeros on the diagonal; the broadcast zeros are dropped.
+    assert A.nnz == len(active)
     assert not (A.data == 0).any()
-    assert np.array_equal(A.todense(), np.eye(4))
+    assert np.array_equal(A.todense(), np.eye(4)[active])
+    assert len(m.constraints["c"].to_polars()) == len(active)
 
 
 def test_matrices_float_c() -> None:

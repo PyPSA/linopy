@@ -26,6 +26,7 @@ import linopy
 from benchmarks.registry import (
     DEFAULT_PHASES,
     BenchSpec,
+    new_model,
     register,
 )
 
@@ -41,7 +42,7 @@ def build_piecewise(n_gens: int) -> linopy.Model:
     x_pts = [0.0, 30.0, 60.0, 100.0]
     y_pts = [0.0, 36.0, 84.0, 170.0]  # convex-ish fuel curve
 
-    m = linopy.Model()
+    m = new_model()
     power = m.add_variables(
         lower=0,
         upper=100,

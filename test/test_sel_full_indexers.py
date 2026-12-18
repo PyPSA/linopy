@@ -34,7 +34,7 @@ KINDS = (Variable, LinearExpression, QuadraticExpression, Constraint)
 
 @pytest.fixture(params=[False, True], ids=["dense", "sparse"])
 def m(request: pytest.FixtureRequest) -> Model:
-    return Model(sparse=True) if request.param else Model()
+    return Model(sparse=request.param)
 
 
 @pytest.fixture

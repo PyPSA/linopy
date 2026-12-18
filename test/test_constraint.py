@@ -36,10 +36,12 @@ from linopy.constraints import (
 from linopy.csr import CSRStore, canonical
 from linopy.testing import assert_linequal, assert_varequal
 
+dense = pytest.mark.parametrize("m", [False], ids=["dense"], indirect=True)
 
-@pytest.fixture
-def m() -> Model:
-    m = Model()
+
+@pytest.fixture(params=[False, True], ids=["dense", "sparse"])
+def m(request: pytest.FixtureRequest) -> Model:
+    m = Model(sparse=request.param)
     x = m.add_variables(coords=[pd.RangeIndex(10, name="first")], name="x")
     m.add_variables(coords=[pd.Index([1, 2, 3], name="second")], name="y")
     m.add_variables(0, 10, name="z")
@@ -236,6 +238,7 @@ def test_anonymous_constraint_with_constant_on_rhs(
     assert (con.rhs == 10).all()
 
 
+@dense
 def test_anonymous_constraint_with_expression_on_both_sides(
     x: linopy.Variable, y: linopy.Variable
 ) -> None:
@@ -451,6 +454,7 @@ def test_constraint_update_lhs_with_variable(
     assert mc.lhs.nterm == 1
 
 
+@dense
 def test_constraint_update_lhs_with_constant(
     mc: linopy.constraints.Constraint,
 ) -> None:
@@ -497,6 +501,7 @@ def test_constraint_update_no_kwargs_is_noop(
     assert (mc.sign == old_sign).all()
 
 
+@dense
 def test_constraint_update_rearranges_variable_rhs(
     mc: linopy.constraints.Constraint, x: linopy.Variable
 ) -> None:
@@ -590,6 +595,7 @@ def test_constraint_update_lhs_and_variables_rejected(
         mc.update(lhs=2 * x, variables=mc.vars)  # type: ignore[arg-type]
 
 
+@dense
 def test_constraint_update_rhs_with_variable(
     mc: linopy.constraints.Constraint, x: linopy.Variable
 ) -> None:
@@ -599,6 +605,7 @@ def test_constraint_update_rhs_with_variable(
     assert mc.lhs.nterm == 2
 
 
+@dense
 def test_constraint_update_rhs_with_expression(
     mc: linopy.constraints.Constraint, x: linopy.Variable, z: linopy.Variable
 ) -> None:
@@ -608,6 +615,7 @@ def test_constraint_update_rhs_with_expression(
     assert mc.lhs.nterm == 3
 
 
+@dense
 def test_constraint_update_rhs_with_expression_and_constant(
     mc: linopy.constraints.Constraint, x: linopy.Variable
 ) -> None:
@@ -996,7 +1004,7 @@ def test_to_sparse_to_dense_roundtrip(masked: bool) -> None:
 
 
 def test_coeff_dtype_preserved() -> None:
-    m = Model()
+    m = Model(sparse=False)
     i = pd.RangeIndex(4, name="i")
     x = m.add_variables(coords=[i], name="x")
     coeff = xr.DataArray(np.arange(1, 5, dtype=np.float32), coords=[i])
