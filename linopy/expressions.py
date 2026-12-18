@@ -3365,6 +3365,15 @@ class LinearExpression(BaseExpression):
         """
         Create a LinearExpression from a list of lists with different lengths.
         """
+        if model.sparse:
+            grid = Grid({str(d): coords[d].to_index() for d in coords})
+            rows = np.repeat(np.arange(len(exprs)), [len(e.vars) for e in exprs])
+            vars_ = np.concatenate([e.vars for e in exprs]).astype(np.int64)
+            coeffs = np.concatenate([e.coeffs for e in exprs]).astype(float)
+            terms = Dataset({"vars": ("_coo", vars_), "coeffs": ("_coo", coeffs)})
+            store = CSRStore.from_labels(terms, model).aggregate(grid, rows)
+            return cls._from_store(store, model)
+
         shape = list(map(len, coords.values()))
 
         coeffs = array(tuple(zip_longest(*(e.coeffs for e in exprs), fillvalue=nan)))

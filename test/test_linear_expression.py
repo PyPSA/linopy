@@ -387,6 +387,7 @@ def test_linear_expression_from_rule(m: Model, x: Variable, y: Variable) -> None
 
     expr = LinearExpression.from_rule(m, bound, x.coords)
     assert isinstance(expr, LinearExpression)
+    assert expr.is_sparse == m.sparse
     assert expr.nterm == 3
     repr(expr)  # test repr
 
@@ -402,6 +403,7 @@ def test_linear_expression_from_rule_with_return_none(
 
     expr = LinearExpression.from_rule(m, bound, x.coords)
     assert isinstance(expr, LinearExpression)
+    assert expr.is_sparse == m.sparse
     assert (expr.vars[0] == -1).all()
     assert (expr.vars[1] != -1).all()
     assert expr.coeffs[0].isnull().all()
@@ -3220,3 +3222,24 @@ def test_broadcast_like_keeps_const_off_helper_dims(
     res = expr.broadcast_like(xr.DataArray(np.ones((2, 3)), coords=[t, n]))
     assert set(res.const.dims) == {"t", "n"}
     assert (res.const == 3).all()
+
+
+def test_linear_expression_from_rule_matches_across_layouts() -> None:
+    i, j = pd.RangeIndex(4, name="i"), pd.Index(["a", "b"], name="j")
+
+    def build(sparse: bool) -> LinearExpression:
+        m = Model(sparse=sparse)
+        x = m.add_variables(coords=[i, j], name="x")
+
+        def rule(m: Model, i: int, j: str) -> ScalarLinearExpression | None:
+            if i == 0:
+                return None
+            if i == 1:
+                return 2 * x.at[i, j]
+            return 2 * x.at[i, j] + 3 * x.at[i - 1, j] - x.at[i, j]
+
+        return LinearExpression.from_rule(m, rule, [i, j])
+
+    sparse = build(sparse=True)
+    assert sparse.is_sparse
+    assert_linequal(sparse, build(sparse=False))
