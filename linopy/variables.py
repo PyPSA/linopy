@@ -35,6 +35,7 @@ from xarray.core.types import JoinOptions
 from xarray.core.utils import Frozen
 
 import linopy.expressions as expressions
+from linopy import long
 from linopy.alignment import as_dataarray, broadcast_to_coords
 from linopy.common import (
     LocIndexer,
@@ -67,7 +68,6 @@ from linopy.constants import (
     TERM_DIM,
 )
 from linopy.containers import LabelContainer
-from linopy.long import Relation
 from linopy.scaling import ensure_scaling, scalar_scaling, validate_scaling
 from linopy.semantics import (
     FillValueLike,
@@ -842,7 +842,7 @@ class Variable:
 
     def groupby(
         self,
-        group: DataFrame | pd.Series | DataArray | Relation,
+        group: DataFrame | pd.Series | DataArray | long.Mapping,
         restore_coord_dims: bool | None = None,
     ) -> LinearExpressionGroupby:
         """
@@ -853,12 +853,11 @@ class Variable:
 
         Parameters
         ----------
-        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Relation
+        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Mapping
             Array whose unique values should be used to group this array. If a
             string, must be the name of a variable contained in this dataset.
-            A :class:`~linopy.long.Relation` maps members to groups, possibly
-            several groups per member: ``sum`` adds each member to each of
-            its groups.
+            A :class:`~linopy.long.Mapping` gives every subject cell one label:
+            ``sum`` adds each subject cell to its label.
         restore_coord_dims : bool, optional
             If True, also restore the dimension order of multi-dimensional
             coordinates.
