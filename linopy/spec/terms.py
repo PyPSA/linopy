@@ -449,7 +449,7 @@ class Evaluator:
         if self.carries(node.divisor):
             raise Unsupported("a division by a term")
         table = self.table(node.numerator, ctx)
-        data = _data(node.divisor, ctx)
+        data = cast(Data, _off_rows(evaluate(node.divisor, ctx), ctx, divisor=True))
         if (np.asarray(data) == 0).any():
             raise Unsupported("a division by zero")
         refused = self.refusing("divide", node, ctx, table.dims)
