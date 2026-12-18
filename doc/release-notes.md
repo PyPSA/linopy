@@ -177,6 +177,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - The `solvers` extra excludes highspy 1.16.0 and 1.16.1. Their MPS writer drops columns that appear only in the quadratic objective, so Gurobi and COPT reject the file. ([\#1149](https://github.com/PyPSA/linopy/pull/1149), [\#1142](https://github.com/PyPSA/linopy/pull/1142))
 - Mosek: `log_fn` no longer disables the console log. ([\#948](https://github.com/PyPSA/linopy/issues/948))
 - SCIP no longer queries duals for MILPs, works again with PySCIPOpt \<5 and applies solver options before reading the problem file. ([\#1004](https://github.com/PyPSA/linopy/pull/1004))
+- `Model.from_spec` builds a variable term divided by data that is zero or infinite only where a `where:` masks the row out, e.g. `y + x / q <= 1` with `where: q != 0`, where it raised a NaN error. ([\#1254](https://github.com/PyPSA/linopy/pull/1254))
 
 **Documentation**
 
