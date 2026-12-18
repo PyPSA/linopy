@@ -2321,7 +2321,7 @@ class BaseExpression(ABC):
 
     bfill = exprwrap(Dataset.bfill)
 
-    broadcast_like = exprwrap(Dataset.broadcast_like)
+    broadcast_like = exprwrap(Dataset.broadcast_like, exclude=HELPER_DIMS)
 
     chunk = exprwrap(Dataset.chunk)
 

@@ -3208,3 +3208,15 @@ class TestOuterJoinFill:
         assert list(result.indexes["i"]) == [0, 1, 2]
         assert np.isnan(result.const.sel(i=0).item())
         assert result.const.sel(i=2).item() == 2.0
+
+
+@pytest.mark.parametrize("quadratic", [False, True], ids=["linear", "quadratic"])
+def test_broadcast_like_keeps_const_off_helper_dims(
+    backend: Model, quadratic: bool
+) -> None:
+    t, n = pd.RangeIndex(2, name="t"), pd.RangeIndex(3, name="n")
+    x = backend.add_variables(coords=[t, n], name="x")
+    expr = ((x * x if quadratic else x) + 1).sum("n")
+    res = expr.broadcast_like(xr.DataArray(np.ones((2, 3)), coords=[t, n]))
+    assert set(res.const.dims) == {"t", "n"}
+    assert (res.const == 3).all()
