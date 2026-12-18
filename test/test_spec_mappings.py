@@ -1,5 +1,5 @@
 """
-Mappings: a column of a dimension's table that gives each label a label of
+Mappings: a column of a dimension table that gives each label a label of
 another dimension. Each is read from a source of its own, keyed
 ``subject.mapping``: the labels or tuples of its subject and the label each
 maps to. One table serves a model that reads the dimension keyed and flat.

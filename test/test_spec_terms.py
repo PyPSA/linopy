@@ -164,7 +164,6 @@ DATA: dict[str, Any] = {
     "g": G,
     "p": xr.DataArray([2.0, 4.0, 8.0], coords=[E]),
     "q": Q,
-    "r": Q.where(Q != 0, np.inf).fillna(1.0),
     "lag": xr.DataArray([0, 1, 2], coords=[E]),
     "w": xr.DataArray([[1.0, 2.0, np.nan, 4.0], [5.0, 6.0, 7.0, 8.0]], coords=[G, TT]),
 }
@@ -183,7 +182,6 @@ def row(dims: list[str], expression: str) -> dict[str, Any]:
             "p": {"dims": ["e"]},
             "q": {"dims": ["e", "t"], "missing": "absent"},
             "w": {"dims": ["g", "t"], "missing": "absent"},
-            "r": {"dims": ["e", "t"]},
             "lag": {"dims": ["e"], "dtype": "int"},
         },
         "variables": {
@@ -280,7 +278,6 @@ def test_tz_aware_mapping_labels_build_on_the_term_path(
 
 EAGER: dict[str, dict[str, Any]] = {
     "a-window-sum": row(["e", "t"], "sum_back(y, along=t, window=2) + x <= 1"),
-    "infinite-data-beside-a-term": row(["e", "t"], "y + r * x <= 1"),
     "a-product-of-two-terms": with_(
         row(["e"], "x <= 1"),
         objective={"sense": "minimize", "expression": "sum(x * x)"},

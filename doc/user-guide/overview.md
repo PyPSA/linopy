@@ -29,8 +29,8 @@ After these four you can build any LP/MIP/QP linopy supports.
 
 If your data comes as tables, one row per key combination, read
 [Long-form input data](long-form-inputs.ipynb). It pivots such frames with
-`linopy.from_long` and sums over member-group tables with
-`linopy.Relation`.
+`linopy.from_long` and sums each label of a dimension into the label
+`linopy.Mapping` gives it.
 
 ## Dense and sparse models
 

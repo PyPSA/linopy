@@ -61,7 +61,7 @@ except ImportError:
 
 from types import EllipsisType, NotImplementedType
 
-from linopy import constraints, variables
+from linopy import constraints, long, variables
 from linopy.alignment import (
     _as_index,
     _coords_to_dict,
@@ -107,13 +107,13 @@ from linopy.constants import (
     GROUP_STACK_DIM,
     HELPER_DIMS,
     LESS_EQUAL,
-    RELATION_DIM,
+    MAPPING_DIM,
     STACKED_TERM_DIM,
     TERM_DIM,
     PerformanceWarning,
 )
 from linopy.csr import CSRStore, Grid, _densify_notice, _quiet_densify_notice
-from linopy.long import Relation, _is_arrow_table, _positions, _to_numpy
+from linopy.long import _is_arrow_table, _to_numpy
 from linopy.semantics import (
     AbsentType,
     FillValueLike,
@@ -256,7 +256,7 @@ def _resolve_group(group: Any, data: Dataset) -> Any:
     ):
         raise TypeError(
             "Grouping by a frame needs a pandas index named after a dimension, "
-            "use `linopy.Relation(frame, member, group)` for member-group pairs."
+            "use `linopy.Mapping(frame, subject, dim)` to map labels of a dimension."
         )
     if isinstance(group, (list, tuple)) and len(group) == 1:
         group = group[0]
@@ -473,7 +473,9 @@ class LinearExpressionGroupby:
     """
 
     obj: xr.Dataset | BaseExpression
-    group: Hashable | DataArray | IndexVariable | pd.Series | pd.DataFrame | Relation
+    group: (
+        Hashable | DataArray | IndexVariable | pd.Series | pd.DataFrame | long.Mapping
+    )
     model: Any
     kwargs: Mapping[str, Any] = field(default_factory=dict)
 
@@ -598,17 +600,17 @@ class LinearExpressionGroupby:
                 "`observed=True` is not supported with `use_fallback=True`."
             )
 
-        if isinstance(self.group, Relation):
+        if isinstance(self.group, long.Mapping):
             if isinstance(self.obj, QuadraticExpression):
                 raise NotImplementedError(
-                    "Grouping a quadratic expression by a relation is not supported."
+                    "Grouping a quadratic expression by a mapping is not supported."
                 )
             if use_fallback or observed:
                 raise ValueError(
                     "`use_fallback` and `observed` are not supported when "
-                    "grouping by a relation."
+                    "grouping by a mapping."
                 )
-            return self._relation_sum(self.group)
+            return self._mapping_sum(self.group)
 
         labels = self._labels
         group = _resolve_group(self.group, labels)
@@ -719,35 +721,32 @@ class LinearExpressionGroupby:
             return cast(LinearExpression, QuadraticExpression(ds, self.model))
         return LinearExpression(ds, self.model)
 
-    def _relation_sum(self, relation: Relation) -> LinearExpression:
+    def _mapping_sum(self, mapping: long.Mapping) -> LinearExpression:
         """
-        Sum over a relation: every row adds its member cell's terms to its
-        group, so a member listed in several rows lands in several groups and
-        one not listed in none, see :meth:`_members_sum`.
+        Sum over a mapping: every row adds its subject cell's terms to its
+        label of ``dim``, an unlisted cell to none, see :meth:`_members_sum`.
         """
         obj = self.obj
         assert isinstance(obj, LinearExpression)
         store = obj._store
-        dims, members, group = store.dims, relation.members, relation.group
-        if group in dims:
+        dims, subject, dim = store.dims, mapping.subject, mapping.dim
+        if dim in dims:
             raise ValueError(
-                f"relation group column {group!r} must not name an "
+                f"mapping dim column {dim!r} must not name an "
                 f"existing dimension {list(dims)}."
             )
-        for m in members:
-            if m not in dims:
+        for s in subject:
+            if s not in dims:
                 raise ValueError(
-                    f"relation member column {m!r} must name a dimension "
+                    f"mapping subject column {s!r} must name a dimension "
                     f"of {list(dims)}."
                 )
-        positions = {
-            m: _positions(store.grid.indexes[m], relation.frame[m]).to_numpy()
-            for m in members
-        }
-        labels = _to_numpy(relation.frame[group])
-        res = self._members_sum(positions, labels, group)
-        if relation.groups is not None:
-            res = res.reindex({group: relation.groups.rename(group)}).fillna(0)
+        _, flat, shape, _ = mapping._flat({s: store.grid.indexes[s] for s in subject})
+        positions = dict(zip(subject, np.unravel_index(flat.to_numpy(), shape)))
+        labels = _to_numpy(mapping.frame[dim])
+        res = self._members_sum(positions, labels, dim)
+        if mapping.labels is not None:
+            res = res.reindex({dim: mapping.labels.rename(dim)}).fillna(0)
         return res
 
     def _sums_cells(self, group: Any) -> bool:
@@ -771,7 +770,7 @@ class LinearExpressionGroupby:
     def _cells_sum(self, group: DataArray) -> LinearExpression:
         """
         Sum over the multi-dimensional grouper ``group``: every cell over its
-        dims is a member of the group its value names, as for a relation
+        dims is a member of the group its value names, as for a mapping
         listing each cell once.
         """
         positions = np.indices(group.shape).reshape(group.ndim, -1)
@@ -794,7 +793,7 @@ class LinearExpressionGroupby:
         dims = obj._store.dims
         codes, _ = pd.factorize(labels, sort=True)
         order = np.argsort(codes, kind="stable")
-        rows = pd.RangeIndex(len(order), name=RELATION_DIM)
+        rows = pd.RangeIndex(len(order), name=MAPPING_DIM)
         indexers = {m: DataArray(p[order], coords=[rows]) for m, p in positions.items()}
         grouper = pd.Series(labels[order], index=rows, name=group)
         res = obj.isel(indexers).groupby(grouper).sum()
@@ -2125,7 +2124,7 @@ class BaseExpression(ABC):
 
     def groupby(
         self,
-        group: DataFrame | Series | DataArray | Relation,
+        group: DataFrame | Series | DataArray | long.Mapping,
         restore_coord_dims: bool | None = None,
         **kwargs: Any,
     ) -> LinearExpressionGroupby:
@@ -2137,12 +2136,11 @@ class BaseExpression(ABC):
 
         Parameters
         ----------
-        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Relation
+        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Mapping
             Array whose unique values should be used to group this array. If a
             string, must be the name of a variable contained in this dataset.
-            A :class:`~linopy.long.Relation` maps members to groups, possibly
-            several groups per member: ``sum`` adds each member to each of
-            its groups.
+            A :class:`~linopy.long.Mapping` gives every subject cell one label:
+            ``sum`` adds each subject cell to its label.
         restore_coord_dims : bool, optional
             If True, also restore the dimension order of multi-dimensional
             coordinates.

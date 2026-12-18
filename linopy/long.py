@@ -2,8 +2,8 @@
 Long-form inputs.
 
 :func:`from_long` pivots a long-form frame of key columns plus one value
-column into a DataArray, :class:`Relation` maps the members of a dimension
-to groups for :meth:`~linopy.expressions.LinearExpressionGroupby.sum`.
+column into a DataArray, :class:`Mapping` gives every label of a dimension
+one label of another for :meth:`~linopy.expressions.LinearExpressionGroupby.sum`.
 """
 
 from __future__ import annotations
@@ -230,6 +230,17 @@ def _strays(column: Column, pos: pl.Series) -> list[Any]:
     return _distinct(column[missing.to_numpy()])
 
 
+def _duplicated(frame: Frame, columns: Sequence[str]) -> list[Any]:
+    """The distinct cells over ``columns`` that ``frame`` lists more than once, a cell over one column as its label."""
+    if isinstance(frame, pl.DataFrame):
+        twice = frame.select(columns).filter(pl.struct(columns).is_duplicated())
+        cells = twice.unique(maintain_order=True).rows()
+    else:
+        twice = frame.loc[frame.duplicated(list(columns), keep=False), list(columns)]
+        cells = list(twice.drop_duplicates().itertuples(index=False, name=None))
+    return [c[0] for c in cells] if len(columns) == 1 else cells
+
+
 def _ravel(positions: Sequence[pl.Series], shape: Sequence[int]) -> pl.Series:
     """The flat positions in a C-ordered array of ``shape`` of the per-axis ``positions``."""
     flat = pl.Series(np.zeros(len(positions[0]), dtype=np.int64))
@@ -440,37 +451,49 @@ def from_long(
 
 
 @dataclass(frozen=True, eq=False, init=False)
-class Relation:
+class Mapping:
     """
-    A many-to-many map from the member cells of one or several dimensions to
-    groups.
+    A mapping gives every label of its subject one label of the dimension
+    ``dim``, such as the bus of each generator, as a mathspec mapping does.
 
-    Each row of ``frame`` relates the member cell in the ``member`` columns,
-    each a coordinate of the dimension of the same name, to the group in
-    column ``group``; a member cell may be listed in several rows.
-    ``expr.groupby(relation).sum()`` adds each row's member cell to its
-    group, so a member cell listed in several rows lands in several groups
-    and one not listed in none.
+    Each row of ``frame`` gives the subject cell in the ``subject`` columns,
+    each a coordinate of the dimension of the same name, its label in column
+    ``dim``. A subject of several columns maps cells over several
+    dimensions, such as the bus of each port of a link.
+    ``expr.groupby(mapping).sum()`` adds each subject cell to its label, and
+    :meth:`read` returns the label of each subject cell.
 
     Parameters
     ----------
     frame : polars.DataFrame, pandas.DataFrame or Arrow table
-        The member-group pairs, exactly the ``member`` columns and ``group``.
+        One row per subject cell, exactly the ``subject`` columns and ``dim``.
         Any other table exporting the Arrow stream interface, e.g. a pyarrow
         Table or a DuckDB relation, is read into polars.
-    member : str or sequence of str
-        Name of the member column or columns, each a dimension of the grouped
-        expression.
-    group : str
-        Name of the group column, the dimension of the result.
-    groups : pandas.Index, optional
-        The group labels the result spans, groups without a member are zero.
-        Without it, the result spans the groups listed in ``frame``.
+    subject : str or sequence of str
+        Name of the subject column or columns, each a dimension of the
+        expression the mapping is read on.
+    dim : str
+        Name of the column of labels, the dimension of the result.
+    labels : pandas.Index, optional
+        The labels of ``dim`` a sum spans, a label without a subject cell is
+        zero. Without it, a sum spans the labels listed in ``frame``.
+    missing : "refused" or "absent", default "refused"
+        What a subject cell without a row means, as a mathspec mapping's
+        ``missing:`` says it: ``"refused"`` raises where the mapping is read,
+        ``"absent"`` leaves the cell out of a sum and absent in :meth:`read`.
+
+    Raises
+    ------
+    ValueError
+        For columns other than ``subject`` and ``dim``, a ``dim`` that is a
+        subject column, null labels, labels outside ``labels``, a subject
+        cell listed twice and a ``missing`` other than ``"refused"`` or
+        ``"absent"``.
 
     Warns
     -----
     EvolvingAPIWarning
-        :class:`Relation` is part of the newly-added long-form API; its signature and
+        :class:`Mapping` is part of the newly-added long-form API; its signature and
         input format may change in minor releases. Silence with
         ``warnings.filterwarnings("ignore", message=r"^long-form:",
         category=linopy.EvolvingAPIWarning)``.
@@ -484,66 +507,90 @@ class Relation:
     >>> port = pd.Index([0, 1], name="port")
     >>> p = m.add_variables(coords=[link, port], name="p")
     >>> ports = pd.DataFrame(
-    ...     {"link": ["l0", "l0", "l1"], "port": [0, 1, 1], "bus": ["b0", "b1", "b1"]}
+    ...     {
+    ...         "link": ["l0", "l0", "l1", "l1"],
+    ...         "port": [0, 1, 0, 1],
+    ...         "bus": ["b0", "b1", "b1", "b0"],
+    ...     }
     ... )
-    >>> p.groupby(linopy.Relation(ports, ["link", "port"], "bus")).sum().nterm
+    >>> p.groupby(linopy.Mapping(ports, ["link", "port"], "bus")).sum().nterm
     2
     """
 
     frame: Frame
-    member: str | Sequence[str]
-    group: str
-    groups: pd.Index | None = None
+    subject: tuple[str, ...]
+    dim: str
+    labels: pd.Index | None = None
+    missing: Literal["refused", "absent"] = "refused"
 
     def __init__(
         self,
         frame: FrameLike,
-        member: str | Sequence[str],
-        group: str,
-        groups: pd.Index | None = None,
+        subject: str | Sequence[str],
+        dim: str,
+        labels: pd.Index | None = None,
+        missing: Literal["refused", "absent"] = "refused",
     ) -> None:
         _warn_evolving_api(
-            "Relation",
-            "long-form: Relation is a new API; its signature and input format may "
+            "Mapping",
+            "long-form: Mapping is a new API; its signature and input format may "
             "change in minor releases. Please share your use cases at "
             "https://github.com/PyPSA/linopy/issues. This warning fires once per "
             "session.",
         )
-        object.__setattr__(self, "frame", _as_frame(frame))
-        object.__setattr__(self, "member", member)
-        object.__setattr__(self, "group", group)
-        object.__setattr__(self, "groups", groups)
-        members = self.members
-        columns = list(self.frame.columns)
-        if group in members:
+        subject = (subject,) if isinstance(subject, str) else tuple(subject)
+        frame = _as_frame(frame)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "subject", subject)
+        object.__setattr__(self, "dim", dim)
+        object.__setattr__(self, "labels", labels)
+        object.__setattr__(self, "missing", missing)
+        if missing not in ("refused", "absent"):
+            raise ValueError(f"`missing` is 'refused' or 'absent', got {missing!r}.")
+        columns = list(frame.columns)
+        if dim in subject:
             raise ValueError(
-                f"Relation member and group columns must differ, both are {group!r}."
+                f"Mapping subject and dim columns must differ, both are {dim!r}."
             )
-        missing = [c for c in (*members, group) if c not in columns]
-        if missing:
-            raise ValueError(f"Relation frame has no columns {missing}.")
-        if len(columns) != len(members) + 1:
+        absent = [c for c in (*subject, dim) if c not in columns]
+        if absent:
+            raise ValueError(f"Mapping frame has no columns {absent}.")
+        if len(columns) != len(subject) + 1:
             raise ValueError(
-                f"Relation frame must have exactly the columns {[*members, group]}, "
+                f"Mapping frame must have exactly the columns {[*subject, dim]}, "
                 f"got {columns}."
             )
-        if _has_nulls(self.frame[group]):
-            raise ValueError(f"Relation group column {group!r} has null values.")
-        if self.groups is not None:
-            _positions(self.groups.rename(group), self.frame[group])
+        if _has_nulls(frame[dim]):
+            raise ValueError(f"Mapping dim column {dim!r} has null values.")
+        twice = _duplicated(frame, subject)
+        if twice:
+            raise ValueError(
+                f"Mapping lists the subject cells {twice[:5]} over {list(subject)} "
+                f"more than once; a mapping gives each subject cell one label "
+                f"of {dim!r}. Use an incidence matrix with `@` to add a cell to "
+                "several labels."
+            )
+        if labels is not None:
+            _positions(labels.rename(dim), frame[dim])
 
-    @property
-    def members(self) -> tuple[str, ...]:
-        """The member columns."""
-        member = self.member
-        return (member,) if isinstance(member, str) else tuple(member)
+    def _flat(
+        self, coords: CoordsLike
+    ) -> tuple[dict[Hashable, pd.Index], pl.Series, list[int], int]:
+        """The positions of the subject cells of ``frame`` in ``coords``, refusing an unlisted cell unless ``missing="absent"``."""
+        return _flat(
+            self.frame,
+            self.subject,
+            coords,
+            strict=self.missing == "refused",
+            hint="; pass `missing='absent'` to leave them out",
+        )
 
-    def group_of(self, coords: CoordsLike) -> DataArray:
+    def read(self, coords: CoordsLike) -> DataArray:
         """
-        The group of each member cell over the member dims of ``coords``.
-
-        Every member cell of ``coords`` must be listed in exactly one row,
-        the result keeps the dtype of the group column.
+        The label of ``dim`` of each subject cell over the subject dims of
+        ``coords``, of the dtype of the ``dim`` column. With
+        ``missing="absent"`` an unlisted cell is absent: NaN, or NaT for
+        datetime labels, with integer labels read as floats.
 
         Examples
         --------
@@ -551,23 +598,20 @@ class Relation:
         >>> import linopy
         >>> gen = pd.Index(["g0", "g1"], name="gen")
         >>> frame = pd.DataFrame({"gen": ["g1", "g0"], "bus": ["b1", "b0"]})
-        >>> linopy.Relation(frame, "gen", "bus").group_of([gen]).values
+        >>> linopy.Mapping(frame, "gen", "bus").read([gen]).values
         array(['b0', 'b1'], dtype=object)
         """
-        members = self.members
-        target, flat, shape, _ = _flat(
-            self.frame,
-            members,
-            coords,
-            strict=True,
-            duplicate_hint="; group_of needs exactly one row per member cell",
-        )
-        values = _to_numpy(self.frame[self.group])
-        out = np.empty_like(values)
-        out[flat.to_numpy()] = values
+        target, flat, shape, size = self._flat(coords)
+        values = _to_numpy(self.frame[self.dim])
+        if len(flat) == size:
+            out = np.empty_like(values)
+            out[flat.to_numpy()] = values
+        else:
+            series = pd.Series(values, index=flat.to_numpy())
+            out = series.reindex(pd.RangeIndex(size)).to_numpy()
         return DataArray(
             out.reshape(shape),
-            coords=[target[m] for m in members],
-            dims=members,
-            name=self.group,
+            coords=[target[s] for s in self.subject],
+            dims=self.subject,
+            name=self.dim,
         )

@@ -57,11 +57,13 @@ SHIFTED_A = xr.DataArray([1.0, 2.0], coords=[pd.Index([1, 5], name="a")])
 COEFFS = OVER_AB.expand_dims({TERM_DIM: 2}, axis=-1)
 SERIES = pd.Series([0, 1, 0], index=A, name="g")
 FRAME = pd.DataFrame({"k1": [0, 1, 0], "k2": [1, 1, 2]}, index=A)
-RELATION_FRAME = pd.DataFrame({"a": [0, 0, 1, 2, 2], "g": ["u", "v", "v", "u", "w"]})
-RELATION = linopy.Relation(RELATION_FRAME, "a", "g")
-GROUPS = pd.Index(["u", "v", "w", "z"], name="g")
-RELATION_GROUPS = linopy.Relation(RELATION_FRAME, "a", "g", groups=GROUPS)
-RELATION_EMPTY = linopy.Relation(RELATION_FRAME.iloc[:0], "a", "g", groups=GROUPS)
+MAPPING_FRAME = pd.DataFrame({"a": [2, 0, 1], "g": ["w", "u", "u"]})
+MAPPING = linopy.Mapping(MAPPING_FRAME, "a", "g")
+LABELS = pd.Index(["u", "v", "w", "z"], name="g")
+MAPPING_LABELS = linopy.Mapping(MAPPING_FRAME, "a", "g", labels=LABELS)
+MAPPING_EMPTY = linopy.Mapping(
+    MAPPING_FRAME.iloc[:0], "a", "g", labels=LABELS, missing="absent"
+)
 R = pd.RangeIndex(3, name="r")
 AT_R = xr.DataArray([2, 0, 2], coords=[R])
 MULTI_R = xr.Coordinates.from_pandas_multiindex(
@@ -526,13 +528,11 @@ CASES: dict[str, Case] = {
     "const": Case(grid, lambda e: (e + OVER_A).const, KEPT),
     "const-assign-new-dim": Case(grid, const_assigned(OVER_C), ASSIGNMENT),
     "coeffs-assign": Case(grid, coeffs_assigned, ASSIGN_COEFFS),
-    "groupby-relation": Case(grid, lambda e: e.groupby(RELATION).sum(), KEPT),
-    "groupby-relation-groups": Case(
-        grid, lambda e: e.groupby(RELATION_GROUPS).sum(), KEPT
+    "groupby-mapping": Case(grid, lambda e: e.groupby(MAPPING).sum(), KEPT),
+    "groupby-mapping-labels": Case(
+        grid, lambda e: e.groupby(MAPPING_LABELS).sum(), KEPT
     ),
-    "groupby-relation-empty": Case(
-        grid, lambda e: e.groupby(RELATION_EMPTY).sum(), KEPT
-    ),
+    "groupby-mapping-empty": Case(grid, lambda e: e.groupby(MAPPING_EMPTY).sum(), KEPT),
 }
 
 ISEL_INDEXERS: dict[str, tuple[dict[str, Any], bool]] = {

@@ -11,8 +11,9 @@ leaves out is a missing row, and the parameter's ``missing:`` says what it
 means: refused, absent (NaN) or a value. A
 parameter with a ``where:`` is absent outside it, whatever its ``missing:``.
 A NaN in a grid (a DataArray or a Dataset variable) is a missing row too,
-while a table says a row is missing by leaving it out. Read leaves a missing
-row a hole, and :func:`fill` applies ``missing:``.
+while a table says a row is missing by leaving it out. Either refuses inf and
+-inf, as the language has no infinite value. Read leaves a missing row a
+hole, and :func:`fill` applies ``missing:``.
 
 Each kind of data takes one shape, and anything else is refused rather than
 guessed at. A table is a pandas or polars DataFrame, or a table exporting the
@@ -48,7 +49,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast, get_args
 
 import numpy as np
 import pandas as pd
@@ -75,6 +76,7 @@ from linopy.spec.errors import (
     Tuples,
     coordinate,
     coordinates_shown,
+    first_coordinates,
     shown,
     unknown,
 )
@@ -94,6 +96,12 @@ _EMPTY_DTYPES: dict[str, Any] = {
     "str": object,
 }
 _SCALARS = (bool, int, float, str, np.number, np.bool_)
+_INFINITE = (
+    "{what} holds {n} infinite value(s), inf or -inf, at {at}. A spec and its data hold "
+    "no infinite value: where a value would be infinite, such as a cap that does not "
+    "apply, the data has no row. Leave those rows out, NaN in a grid, and declare "
+    "missing: absent, which opens that side of a bound and drops a constraint row there."
+)
 _DIMENSION_SHAPES = (
     "a pandas Index, a list, a tuple, a 1-D numpy or pandas array, a pandas or polars "
     "Series, or a table with one column named for the dimension"
@@ -204,8 +212,8 @@ class Attached:
         named after its dimension. A declared dimension nothing reaches
         and nothing supplies is absent.
     tables
-        The table of each dimension with an alias, members or mappings, by
-        the dimension's name, keyed by it, its rows checked against the
+        The dimension table of each dimension with an alias, members or
+        mappings, by the dimension's name, keyed by it, its rows checked against the
         master coordinates.
     sources
         The caller's data, read by key on demand, one ``__getitem__`` per read,
@@ -216,7 +224,7 @@ class Attached:
 
     program: ms.Program
     coords: Mapping[str, pd.Index]
-    tables: Mapping[str, Table]
+    tables: Mapping[str, DimensionTable]
     sources: Mapping[str, Any]
     keys: frozenset[str]
 
@@ -249,8 +257,8 @@ class Attached:
         return Parameter(arr.astype(float), present)
 
     @functools.cached_property
-    def tuples(self) -> dict[str, Table]:
-        """The table of each dimension with members, by its name."""
+    def tuples(self) -> dict[str, DimensionTable]:
+        """The dimension table of each dimension with members, by its name."""
         return member_tables(self.program, self.tables)
 
     def require(self, names: Iterable[str]) -> None:
@@ -309,7 +317,7 @@ def _from_dataset(program: ms.Program, data: xr.Dataset) -> dict[str, Any]:
 
 
 def _stored_columns(program: ms.Program, dim: str) -> tuple[str, ...]:
-    """The members and mappings of *dim*, the columns of its table ``model.parameters`` keeps as coordinates along it."""
+    """The members and mappings of *dim*, the columns of its dimension table ``model.parameters`` keeps as coordinates along it."""
     return (*program.dimensions[dim].over, *program.mappings_of(dim))
 
 
@@ -321,16 +329,16 @@ def _stored_table(data: xr.Dataset, dim: str, columns: Sequence[str]) -> pd.Data
         raise SpecDataError(
             f"the Dataset holds the dimension '{dim}' without the coordinate(s) {lacking} "
             f"along it. They hold the members and mappings {list(columns)} of '{dim}', "
-            f"the columns of its table, which model.parameters keeps beside '{dim}'."
+            f"the columns of its dimension table, which model.parameters keeps beside '{dim}'."
         )
     labels = {column: data.coords[n].values for column, n in named.items()}
     return pd.DataFrame(labels, index=data.indexes[dim].rename(None))
 
 
 def stored_coords(
-    program: ms.Program, tables: Mapping[str, Table]
+    program: ms.Program, tables: Mapping[str, DimensionTable]
 ) -> dict[str, tuple[str, np.ndarray]]:
-    """The members and mappings of each dimension as the auxiliary coordinates along it that ``model.parameters`` keeps its table in."""
+    """The members and mappings of each dimension as the auxiliary coordinates along it that ``model.parameters`` keeps its dimension table in."""
     return {
         name: coord
         for dim, table in tables.items()
@@ -341,7 +349,7 @@ def stored_coords(
 def member_columns(
     rows: pd.DataFrame, tables: Mapping[str, pd.DataFrame]
 ) -> pd.DataFrame:
-    """*rows* with each column named after a dimension in *tables* as one column per member in its place, read off the row of its table each label indexes."""
+    """*rows* with each column named after a dimension in *tables* as one column per member in its place, read off the row of its dimension table each label indexes."""
     for column in tables.keys() & set(rows.columns):
         at = rows[column].to_numpy()
         labels = tables[column].reindex(at).set_axis(rows.index)
@@ -405,15 +413,17 @@ def aux_names(dim: str, columns: Iterable[str]) -> dict[str, str]:
     return {column: f"{dim}.{column}" for column in columns}
 
 
-def member_tables(program: ms.Program, tables: Mapping[str, Table]) -> dict[str, Table]:
-    """The table of each dimension with members, by its name."""
+def member_tables(
+    program: ms.Program, tables: Mapping[str, DimensionTable]
+) -> dict[str, DimensionTable]:
+    """The dimension table of each dimension with members, by its name."""
     return {dim: tables[dim] for dim in members(program)}
 
 
 def member_coords(
     tuples: Tuples, dims: Iterable[Hashable]
 ) -> dict[str, tuple[str, np.ndarray]]:
-    """The member labels of each of *dims* that lists members, as auxiliary coordinates along it, read off its table in *tuples*."""
+    """The member labels of each of *dims* that lists members, as auxiliary coordinates along it, read off its dimension table in *tuples*."""
     return {
         name: coord
         for dim in map(str, dims)
@@ -482,7 +492,7 @@ def _master_coords(
 
     A dimension is read before an alias of it, and both before a dimension
     that lists them as members. A dimension with an alias, members or
-    mappings is reached by its table.
+    mappings is reached by its dimension table.
     """
     reached = reached_dimensions(program)
     coords: dict[str, pd.Index] = {}
@@ -583,7 +593,7 @@ def _tuples(
         obj = obj.to_frame(index=False)
     if not isinstance(obj, (pd.DataFrame, pl.DataFrame)):
         raise SpecDataError(
-            f"{what} lists the members {list(over)}, so its labels are the tuples its table "
+            f"{what} lists the members {list(over)}, so its labels are the tuples its dimension table "
             f"lists, and it arrived as {type(obj).__name__}. Pass "
             f"{_tuple_shapes(over)}."
         )
@@ -603,7 +613,7 @@ def _tuples(
         twice = _coordinates_of(_repeated(flat), axes)
         raise SpecDataError(
             f"{what} lists {shown(twice)} more than once. A tuple is one label of "
-            f"'{dim}', so each row of its table appears once."
+            f"'{dim}', so each row of its dimension table appears once."
         )
     full = int(np.prod(shape))
     if declared.missing == "refused" and len(flat) < full:
@@ -660,7 +670,7 @@ def _index(dim: str, obj: Any, declared: ms.Dimension) -> pd.Index:
     if index.has_duplicates:
         twice = _twice(index)
         raise SpecDataError(
-            f"dimension '{dim}' lists {shown(twice)} more than once. A dimension's members are a set: "
+            f"dimension '{dim}' lists {shown(twice)} more than once. A dimension's labels are a set: "
             f"each label appears once, in the order the source gives it. "
             + _UNIQUE_HINT.format(dim=dim)
         )
@@ -717,9 +727,9 @@ def _check_table(what: str, df: Frame, columns: Sequence[str]) -> None:
 
 
 @dataclass(frozen=True)
-class Table:
+class DimensionTable:
     """
-    The rows of one view of a dimension's table in the order the data gives
+    The rows of one view of a dimension table in the order the data gives
     them: per column of the view, the position of each row's label in the
     column's dimension, one row per key tuple.
 
@@ -740,7 +750,7 @@ class Table:
     _columns: dict[str, xr.DataArray] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
-    _held: dict[frozenset[str], Table] = field(
+    _held: dict[frozenset[str], DimensionTable] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
 
@@ -758,22 +768,22 @@ class Table:
         return () if flat is None else flat.key
 
     @functools.cached_property
-    def flat(self) -> Table | None:
+    def flat(self) -> DimensionTable | None:
         """The same rows keyed by the members of the dimension, as :attr:`mathspec.program.DimensionTable.flat` declares them, ``None`` without members."""
         view = self.declared.flat
         if view is None:
             return None
         shape = [len(self.coords[view.dim(m)]) for m in view.key]
         at = _ravel([self.positions[m] for m in view.key], shape)
-        return Table(view, self.positions, self.coords, at)
+        return DimensionTable(view, self.positions, self.coords, at)
 
-    def view(self, dims: Iterable[str]) -> Table:
+    def view(self, dims: Iterable[str]) -> DimensionTable:
         """The view a read at *dims* uses, as :meth:`mathspec.program.DimensionTable.view` picks it: this one where *dims* has its key, the flat one otherwise."""
         if self.flat is None or set(self.declared.key) <= set(dims):
             return self
         return self.flat
 
-    def held(self, roles: Iterable[str]) -> Table:
+    def held(self, roles: Iterable[str]) -> DimensionTable:
         """This view without the rows that a mapping among *roles* gives no label: the rows a read of *roles* finds."""
         partial = frozenset(roles) & set(self.declared.partial)
         if not partial:
@@ -785,7 +795,7 @@ class Table:
             self._held[partial] = (
                 self
                 if bool(kept.all())
-                else Table(
+                else DimensionTable(
                     self.declared,
                     {r: p.filter(kept) for r, p in self.positions.items()},
                     self.coords,
@@ -847,8 +857,8 @@ def _tables(
     keys: frozenset[str],
     coords: Mapping[str, pd.Index],
     placed: Mapping[str, Mapping[str, pl.Series]],
-) -> dict[str, Table]:
-    """The table of each dimension with an alias, members or mappings, read off its labels and, for each mapping, off the mapping's source; an alias reads those of its dimension."""
+) -> dict[str, DimensionTable]:
+    """The dimension table of each dimension with an alias, members or mappings, read off its labels and, for each mapping, off the mapping's source; an alias reads those of its dimension."""
     out = {
         name: _implied(program, name, declared, coords, placed)
         for name, declared in program.dimension_tables.items()
@@ -869,7 +879,7 @@ def _tables(
             else {r: p.gather(table.positions[alias]) for r, p in mapped[alias].items()}
         )
         if positions:
-            out[name] = Table(
+            out[name] = DimensionTable(
                 table.declared, {**table.positions, **positions}, coords, table.at
             )
     return out
@@ -881,9 +891,9 @@ def _implied(
     declared: ms.DimensionTable,
     coords: Mapping[str, pd.Index],
     placed: Mapping[str, Mapping[str, pl.Series]],
-) -> Table:
+) -> DimensionTable:
     """
-    The table of the dimension *name* without its mappings: a row for each of
+    The dimension table of *name* without its mappings: a row for each of
     its labels, in their order, which sends a label to the same label of its
     aliased dimension and of each of its aliases, and a tuple to each of its
     member labels, at the positions *placed* holds.
@@ -898,7 +908,7 @@ def _implied(
         positions[other] = pl.Series(coords[other].get_indexer(labels))
     for member, pos in placed.get(name, {}).items():
         positions[member] = pos.cast(pl.Int64)
-    return Table(declared, positions, coords, at)
+    return DimensionTable(declared, positions, coords, at)
 
 
 def _mapping(
@@ -999,6 +1009,17 @@ def _holes(column: Column) -> np.ndarray:
     return column.is_null().to_numpy()
 
 
+def _infinite(column: Column) -> np.ndarray:
+    """Where *column* holds inf or -inf."""
+    if isinstance(column, pd.Series):
+        if column.dtype.kind != "f":
+            return np.zeros(len(column), dtype=bool)
+        return np.isinf(column.to_numpy(dtype=float, na_value=np.nan))
+    if not column.dtype.is_float():
+        return np.zeros(len(column), dtype=bool)
+    return column.is_infinite().fill_null(False).to_numpy()
+
+
 def _rows_at(frame: Frame, columns: Sequence[str], mask: np.ndarray) -> list[tuple]:
     """The rows of *columns* of *frame* where *mask* holds, as tuples of labels."""
     if isinstance(frame, pl.DataFrame):
@@ -1047,7 +1068,7 @@ def _as_array(
     coords: Mapping[str, pd.Index],
     tuples: Tuples,
 ) -> Callable[[], Parameter]:
-    """*obj* checked as the data of parameter *name*, and the call laying it out on *coords*; *tuples* holds the table of each of its dimensions with members."""
+    """*obj* checked as the data of parameter *name*, and the call laying it out on *coords*; *tuples* holds the dimension table of each of its dimensions with members."""
     obj = _pandas(obj)
     dims = declared.dims
     if isinstance(obj, xr.DataArray):
@@ -1080,6 +1101,10 @@ def _from_scalar(
         )
     value = np.asarray(obj)
     _check_value_dtype(name, declared.dtype, value.dtype)
+    if value.dtype.kind == "f" and np.isinf(value):
+        raise SpecDataError(
+            _INFINITE.format(what=f"parameter '{name}'", n=1, at="the only row")
+        )
     if declared.dtype == "float":
         value = value.astype(float)
     arr = xr.DataArray(value, name=name)
@@ -1096,6 +1121,12 @@ def _from_dense(
 ) -> Callable[[], Parameter]:
     dims = declared.dims
     _check_dense_dtype(name, declared.dtype, arr)
+    if arr.dtype.kind == "f" and bool(np.isinf(arr.values).any()):
+        infinite = arr.copy(data=np.isinf(arr.values))
+        shown_at = first_coordinates(infinite, 3, tuples)
+        n = int(infinite.sum())
+        what = f"parameter '{name}'"
+        raise SpecDataError(_INFINITE.format(what=what, n=n, at=shown_at))
     if set(arr.dims) != set(dims):
         raise SpecDataError(
             f"parameter '{name}' arrived as a DataArray over {list(arr.dims)}, and '{name}' is over "
@@ -1142,7 +1173,7 @@ def _positioned(name: str, arr: xr.DataArray, tuples: Tuples) -> xr.DataArray:
             raise SpecDataError(
                 f"parameter '{name}' arrived as a DataArray over '{dim}' without the labels "
                 f"of its members {over}. '{dim}' is labelled by the position of each tuple "
-                f"in its table, and a position alone may stand for another tuple. Carry "
+                f"in its dimension table, and a position alone may stand for another tuple. Carry "
                 f"the member labels as the coordinates {named} along '{dim}', as a built "
                 f"model does, stack the array over {over}, or pass a table."
             )
@@ -1230,6 +1261,12 @@ def _keyed(
             f"of a value is the absence of the row, and such a row says the coordinate exists and "
             f"denies it in the same breath. Drop those rows, or supply the values."
         )
+    infinite = functools.reduce(operator.or_, (_infinite(df[v]) for v in values))
+    if infinite.any():
+        rows = _rows_at(df, labelled, infinite)[:3]
+        shown_at = coordinates_shown(labelled, rows, tuples)
+        n = int(infinite.sum())
+        raise SpecDataError(_INFINITE.format(what=what, n=n, at=shown_at))
     onto = {d: coords[d] for d in dims}
     positions = []
     for d in dims:
@@ -1245,7 +1282,9 @@ def _keyed(
     return at
 
 
-def _tuple_positions(what: str, dim: str, df: Frame, table: Table) -> pl.Series:
+def _tuple_positions(
+    what: str, dim: str, df: Frame, table: DimensionTable
+) -> pl.Series:
     """The position in *dim* of the tuple each row of *df* names in its member columns, refusing one *dim* does not list."""
     over = table.members
     axes = [table.coords[m] for m in over]
@@ -1258,7 +1297,7 @@ def _tuple_positions(what: str, dim: str, df: Frame, table: Table) -> pl.Series:
         raise SpecDataError(
             f"{what} has row(s) at tuples of {list(over)} that '{dim}' does not "
             f"list: {coordinates_shown(over, _coordinates_of(unlisted.to_numpy(), axes), {})}. An "
-            f"entry over '{dim}' has a row only at a tuple its table lists. Drop the rows, or "
+            f"entry over '{dim}' has a row only at a tuple its dimension table lists. Drop the rows, or "
             f"add the tuples to sources['{dim}']."
         )
     return at
@@ -1426,7 +1465,7 @@ class Reading(NamedTuple):
     absent: xr.DataArray
 
 
-def reading(declared: ms.Parameter, tables: Mapping[str, Table]) -> Reading:
+def reading(declared: ms.Parameter, tables: Mapping[str, DimensionTable]) -> Reading:
     """What a missing row of *declared* reads as, the label a mapping of its ``by:`` table gives choosing the reading where its ``missing:`` reads by label."""
     missing = declared.missing
     if isinstance(missing, ms.MissingBy):
@@ -1446,7 +1485,7 @@ def fill(
     program: ms.Program,
     name: str,
     parameter: Parameter,
-    tables: Mapping[str, Table],
+    tables: Mapping[str, DimensionTable],
     admitted: xr.DataArray | None = None,
 ) -> xr.DataArray:
     """
@@ -1486,12 +1525,20 @@ def _check_value_dtype(
     if str(dtype.kind) in _ACCEPTED_KINDS[declared]:
         return
     arrived = _kind_name(dtype)
+    declarable = get_args(
+        ms.DimensionDtype if what == "dimension" else ms.ParameterDtype
+    )
+    instead = (
+        f"  Or declare what the data has: {{dtype: {arrived}}}"
+        if arrived in declarable
+        else f"  A {what} cannot declare '{arrived}': its dtype is one of {shown(declarable)}"
+    )
     raise SpecDataError(
         f"{what} '{name}' is declared '{declared}' and its values arrived as '{arrived}'. "
         f"A declared dtype is a claim about the values, and it is checked here: the file says what "
         f"the values are, or the values are not attached.\n"
         f"  Cast the values to {declared}, if the declaration is what you meant\n"
-        f"  Or declare what the data has: {{dtype: {arrived}}}"
+        f"{instead}"
     )
 
 

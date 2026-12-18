@@ -12,9 +12,8 @@ store once, when its declaration is added to the model.
 
 :class:`Unsupported` names what a table does not hold: a window sum or a
 power of a term, a product of two terms the data leaves standing, a division
-by a term or by zero, infinite data beside a term, a lookup of a term through
-an empty table, and a variable, data or a table row off the master
-coordinates. The builder takes every declaration from this path and builds
+by a term or by zero, a lookup of a term through an empty table, and a
+variable, data or a table row off the master coordinates. The builder takes every declaration from this path and builds
 one that raises it with :func:`linopy.spec.evaluator.evaluate` instead;
 :func:`eager_only` turns the path off.
 """
@@ -235,7 +234,7 @@ def _is_zero(values: np.ndarray) -> bool:
     return not np.nan_to_num(values).any()
 
 
-def _positions(table: attach.Table, roles: Mapping[str, str]) -> Positions:
+def _positions(table: attach.DimensionTable, roles: Mapping[str, str]) -> Positions:
     """The position of each row of *table* along each dimension of *roles*, as the table holds it for the column that dimension names."""
     return {d: table.positions[r].to_numpy() for d, r in roles.items()}
 
@@ -445,8 +444,6 @@ class Evaluator:
         """*table* times *data*, or with *divide* over it: a factor on each term, spread onto the dims it lacks; a hole in *data* is an absence."""
         data = self.aligned(data)
         values = np.asarray(data.values, dtype=float, order="C")
-        if np.isinf(values).any():
-            raise Unsupported("infinite data beside a term")
         holes = np.isnan(values)
         if holes.any():
             values = np.where(holes, 1.0, values)

@@ -41,19 +41,11 @@
     options:
       heading_level: 2
 
-::: linopy.Relation
+::: linopy.Mapping
     options:
       heading_level: 2
       members: false
 
-::: linopy.Relation.group_of
-    options:
-      heading_level: 2
-
-::: linopy.Relation.members
-    options:
-      heading_level: 2
-
-::: linopy.Relation.groups
+::: linopy.Mapping.read
     options:
       heading_level: 2
