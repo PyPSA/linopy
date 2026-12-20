@@ -338,7 +338,7 @@ def test_a_trailing_sum_wider_than_its_axis_wraps_onto_the_whole_axis() -> None:
             "sum-back-in-groups",
             {**mapped(TT, s=["a", "a", "b", None])},
             [1, 1, 0, np.nan],
-            id="member-in-no-group-keeps-no-row",
+            id="label-in-no-group-keeps-no-row",
         ),
         pytest.param(
             "sum-back-group-width",
@@ -409,7 +409,7 @@ def test_an_empty_group_on_the_constant_side_is_a_zero_and_not_a_gap() -> None:
 
 
 def test_a_mapping_that_gives_no_label_leaves_every_group_at_the_empty_sum() -> None:
-    """Filtering to the mapped members leaves nothing, and nothing is what xarray will not group."""
+    """Filtering to the mapped labels leaves nothing, and nothing is what xarray will not group."""
     spec = with_(
         GROUPED_SPEC,
         variables={
@@ -459,7 +459,7 @@ def test_a_quadratic_term_sums_by_group_and_stays_quadratic() -> None:
     [({}, True), ({"where": "bus == 'south'"}, False)],
     ids=["read", "group-masked-out"],
 )
-def test_a_member_with_no_value_is_refused_where_its_group_is_read(
+def test_a_missing_row_is_refused_where_its_group_is_read(
     where: dict[str, str], refused: bool
 ) -> None:
     limit = {**GROUPED_SPEC["constraints"]["import_limit"], **where}
@@ -931,7 +931,7 @@ WHERE_CASES: dict[str, tuple[str, str, list[Any]]] = {
     "position": ("x", "position(t) == -1", [3]),
     "position-in-groups": ("x", "position(t, within=t[s]) == 0", [0, 2]),
     "bool-parameter": ("x", "flag", [0]),
-    "float-parameter-present-and-finite": ("x", "cost", [0, 2]),
+    "float-parameter-present": ("x", "cost", [0, 1, 2]),
     "str-parameter": ("x", "label", [1, 2]),
     "parameter-comparison": ("x", "cost > 2", [2, 1]),
     "condition": ("x", "late", [2, 3]),
@@ -1067,7 +1067,7 @@ def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
     assert "cap" not in m.constraints
 
 
-def test_a_window_width_no_member_carries_is_a_window_of_nothing() -> None:
+def test_a_window_width_no_label_carries_is_a_window_of_nothing() -> None:
     data = {**OPERATOR_DATA, **mapped(TT, s=[None] * 4)}
     m = solved(operator_spec(), data)
     folded = evaluate(operator_spec(), m, "probe_sum_back_group_width")[

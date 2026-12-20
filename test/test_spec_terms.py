@@ -164,7 +164,6 @@ DATA: dict[str, Any] = {
     "g": G,
     "p": xr.DataArray([2.0, 4.0, 8.0], coords=[E]),
     "q": Q,
-    "r": Q.where(Q != 0, np.inf).fillna(1.0),
     "lag": xr.DataArray([0, 1, 2], coords=[E]),
     "w": xr.DataArray([[1.0, 2.0, np.nan, 4.0], [5.0, 6.0, 7.0, 8.0]], coords=[G, TT]),
 }
@@ -183,7 +182,6 @@ def row(dims: list[str], expression: str) -> dict[str, Any]:
             "p": {"dims": ["e"]},
             "q": {"dims": ["e", "t"], "missing": "absent"},
             "w": {"dims": ["g", "t"], "missing": "absent"},
-            "r": {"dims": ["e", "t"]},
             "lag": {"dims": ["e"], "dtype": "int"},
         },
         "variables": {
@@ -280,7 +278,6 @@ def test_tz_aware_mapping_labels_build_on_the_term_path(
 
 EAGER: dict[str, dict[str, Any]] = {
     "a-window-sum": row(["e", "t"], "sum_back(y, along=t, window=2) + x <= 1"),
-    "infinite-data-beside-a-term": row(["e", "t"], "y + r * x <= 1"),
     "a-product-of-two-terms": with_(
         row(["e"], "x <= 1"),
         objective={"sense": "minimize", "expression": "sum(x * x)"},
@@ -311,6 +308,17 @@ def test_eager_only_leaves_a_build_in_another_thread_on_the_term_path() -> None:
 def test_a_row_of_zero_weights_builds_alike_on_both_paths(expression: str) -> None:
     """The term path drops a zero weight the eager path keeps, which leaves the row constant on one path only."""
     assert_built_alike(row(["e", "t"], expression), DATA)
+
+
+@pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])
+def test_a_constant_a_lookup_scales_past_the_float_range_is_refused_on_both_paths(
+    build: Callable[..., Model],
+) -> None:
+    with pytest.raises(
+        SpecDataError,
+        match=r"constraint 'row': the multiply of 'w' is not finite at e='e1', t=1",
+    ):
+        build(row(["e", "t"], "(u + 1e308) * at(w, by=e[g]) <= 1"), DATA)
 
 
 @pytest.mark.parametrize("build", [Model.from_spec, eager], ids=["terms", "eager"])

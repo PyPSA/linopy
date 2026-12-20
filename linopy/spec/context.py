@@ -21,7 +21,7 @@ from mathspec import program as ms
 
 from linopy.expressions import LinearExpression, QuadraticExpression
 from linopy.model import Model
-from linopy.spec.attach import Parameter, Table, member_tables
+from linopy.spec.attach import DimensionTable, Parameter, member_tables
 from linopy.variables import Variable
 
 Term = Variable | LinearExpression | QuadraticExpression
@@ -135,7 +135,7 @@ class Context:
     reads off the primal. A ``refused`` or ``absent`` missing row is a NaN
     hole, which a comparison reads as false. ``rows``
     narrows the finiteness check to the rows a constraint builds, and
-    ``subject`` names what is being built in its refusals. ``memo`` is
+    ``entry`` names what is being built in its refusals. ``memo`` is
     shared by every context replaced from one. ``rename`` gives the model
     name of a variable or constraint the program declares. ``dim_order``
     names the dims :meth:`frame` puts first.
@@ -144,21 +144,21 @@ class Context:
     model: Model
     program: ms.Program
     coords: Mapping[str, pd.Index]
-    tables: Mapping[str, Table]
+    tables: Mapping[str, DimensionTable]
     parameter: Callable[[str], Parameter]
     solved: bool = False
     rows: xr.DataArray | None = None
-    subject: str = "the spec"
+    entry: str = "the spec"
     memo: Memo = field(default_factory=Memo, compare=False, repr=False)
     rename: Callable[[str], str] = field(default=str, compare=False, repr=False)
     dim_order: tuple[str, ...] = ()
 
     @property
-    def tuples(self) -> dict[str, Table]:
-        """The table of each dimension with members, by its name."""
+    def tuples(self) -> dict[str, DimensionTable]:
+        """The dimension table of each dimension with members, by its name."""
         return member_tables(self.program, self.tables)
 
-    def joined(self, columns: ms.JoinColumns) -> Table:
+    def joined(self, columns: ms.JoinColumns) -> DimensionTable:
         """The rows of the table *columns* names, in the view the call reads, that have a label in every column it reads."""
         table = self.tables[columns.name].view(columns.table.key)
         return table.held((*columns.joined, *columns.grouped))

@@ -17,7 +17,7 @@ from __future__ import annotations
 import pandas as pd
 
 import linopy
-from benchmarks.registry import BenchSpec, register
+from benchmarks.registry import BenchSpec, new_model, register
 
 SIZES = (10, 250)
 N_TIME = 168
@@ -29,7 +29,7 @@ def build_storage(n_storage: int) -> linopy.Model:
     storages = pd.RangeIndex(n_storage, name="storage")
     time = pd.RangeIndex(N_TIME, name="time")
 
-    m = linopy.Model()
+    m = new_model()
     soc = m.add_variables(lower=0, upper=100, coords=[storages, time], name="soc")
     charge = m.add_variables(lower=0, upper=50, coords=[storages, time], name="charge")
     discharge = m.add_variables(

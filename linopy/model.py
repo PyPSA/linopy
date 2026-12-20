@@ -292,7 +292,7 @@ class Model:
         force_dim_names: bool = False,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
-        sparse: bool = False,
+        sparse: bool = True,
     ) -> None:
         """
         Initialize the linopy model.
@@ -305,7 +305,8 @@ class Model:
             directory.
         chunk : int, optional
             Chunksize used when assigning data, this can speed up large
-            programs while keeping memory-usage low. The default is None.
+            programs while keeping memory-usage low. Requires
+            ``sparse=False``. The default is None.
         force_dim_names : bool
             Whether assigned variables, constraints and data should always have
             custom dimension names, i.e. not matching dimension names "dim_0",
@@ -329,8 +330,9 @@ class Model:
             (``Model.store_cls``), from :meth:`Variable.to_linexpr` on:
             arithmetic, ``groupby(...).sum()``, ``@``/``dot`` and the
             constraint lhs held by ``add_constraints``. Variables stay dense.
-            Requires no ``chunk``. See :mod:`linopy.csr`. The default is
-            False.
+            ``Model(sparse=False)`` builds every expression on the dense
+            xarray store instead, which ``chunk`` requires. See
+            :mod:`linopy.csr`. The default is True.
 
         Returns
         -------
@@ -524,8 +526,8 @@ class Model:
             parameter is a pandas or polars ``DataFrame`` with exactly one
             column per dimension and its values under its own name, a
             ``DataArray`` over its dimensions, or one number if it has none.
-            A mapping is keyed ``<dimension>.<mapping>`` and is a table with
-            the dimension's column and the label each row maps to under the
+            A mapping is keyed ``<subject>.<mapping>`` and is a table with
+            the subject's column and the label each row maps to under the
             mapping's name; a label without a row maps to nothing, which only
             ``missing: absent`` admits. A table exporting the Arrow stream
             interface, e.g. a pyarrow Table or a DuckDB relation, is read into
@@ -661,7 +663,10 @@ class Model:
         Set the chunk sizes of the model.
         """
         if value and self._sparse:
-            raise ValueError("A sparse model does not support `chunk`.")
+            raise ValueError(
+                "A sparse model does not support `chunk`: pass "
+                "`Model(sparse=False, chunk=...)`."
+            )
         self._chunk = value
 
     @property
@@ -688,7 +693,7 @@ class Model:
     def sparse(self) -> bool:
         """
         Whether the model is built on the sparse (CSR) path, set once by
-        ``Model(sparse=True)``.
+        ``Model(sparse=...)``.
         """
         return self._sparse
 
@@ -1554,7 +1559,9 @@ class Model:
             raise ValueError(f"binary_val must be 0 or 1, got {binary_val}.")
 
         name = self._resolve_constraint_name(name, prefix="indcon")
-        if sign is not None:
+        if isinstance(sign, str):
+            sign = maybe_replace_sign(sign)
+        elif sign is not None:
             sign = maybe_replace_signs(as_dataarray(sign))
 
         base = self._constraint_from_lhs(lhs, sign, rhs)

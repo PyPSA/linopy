@@ -255,7 +255,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
 
 def _tuples(declared: ms.Dimension, labels: dict[str, pd.Index]) -> pd.DataFrame:
     """
-    The table of a dimension with members: every other combination of their
+    The tuples of a dimension with members: every other combination of their
     labels, those whose positions add up to an even number, and every one
     where it declares ``missing: refused``.
     """

@@ -173,7 +173,7 @@ def _sum(
 def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
     """
     *node* and *ctx* for its operand, a sum over members of an operand spread
-    onto them read as the sum through the table of the dimension that it
+    onto them read as the sum through the dimension table that it
     equals: each tuple adds to the group of the members the sum keeps, so no
     grid over every combination of the members is built.
     """
@@ -297,10 +297,9 @@ def _combine(node: _Binary, ctx: Context) -> Value:
     left, right = evaluate(first, ctx), evaluate(second, ctx)
     kind = type(node).__name__.lower()
     if isinstance(left, Term) or isinstance(right, Term):
-        left, right = _off_rows(left, ctx), _off_rows(right, ctx)
-        if isinstance(node, ms.Add):
-            a, b = constant_of(left), constant_of(right)
-            refuse_made(kind, (node,), op, a, b, ctx)
+        divisor = isinstance(node, ms.Divide)
+        left, right = _off_rows(left, ctx), _off_rows(right, ctx, divisor)
+        refuse_made(kind, (node,), op, constant_of(left), constant_of(right), ctx)
         made = op(*_paired(left, right))
         return _without_dead_terms(made) if isinstance(node, ms.Multiply) else made
     if not isinstance(left, xr.DataArray) and not isinstance(right, xr.DataArray):
@@ -332,24 +331,28 @@ def _without_dead_terms(made: Value) -> Value:
     return LinearExpression.from_constant(made.model, data.const)
 
 
-def _off_rows(value: Value, ctx: Context) -> Value:
-    """*value* with an infinity no built row reads set to zero, so a term's zero there does not make a NaN that core linopy refuses."""
+def _off_rows(value: Value, ctx: Context, divisor: bool = False) -> Value:
+    """
+    *value* made harmless where no built row reads it, so a term beside it
+    does not make a NaN or an infinity that core linopy refuses: an infinity
+    set to zero, or, for the *divisor* of a term, a zero or an infinity set to one.
+    """
     if (
         ctx.rows is None
         or not isinstance(value, xr.DataArray)
         or value.dtype.kind not in "fc"
     ):
         return value
-    infinite = np.isinf(value)
-    if not bool(infinite.any()):
+    harmful = np.isinf(value) | (value == 0) if divisor else np.isinf(value)
+    if not bool(harmful.any()):
         return value
     other = [d for d in ctx.rows.dims if d not in value.dims]
     read = ctx.rows.any(other) if other else ctx.rows
-    off = infinite & ~read
+    off = harmful & ~read
     if not bool(off.any()):
         return value
     ctx.memo.masked += 1
-    return value.where(~off, 0.0)
+    return value.where(~off, 1.0 if divisor else 0.0)
 
 
 def _paired(left: Value, right: Value) -> tuple[Value, Value]:
@@ -387,8 +390,7 @@ def refuse_made(
     made = cast(xr.DataArray, operators.binary(op, left, right))
     if made.dtype.kind not in "fc" or bool(np.isfinite(made.values).all()):
         return made
-    nan_made = made.isnull() & left.notnull() & right.notnull()
-    bad = nan_made | (np.isinf(made) & _finite(left) & _finite(right))
+    bad = made.copy(data=~np.isfinite(made.values)) & left.notnull() & right.notnull()
     if widen is not None:
         bad = widen(bad)
     if ctx.rows is not None and bool(bad.any()):
@@ -398,19 +400,13 @@ def refuse_made(
         return made
     named = ", ".join(f"'{p}'" for p in sorted(ms.parameters_of(*nodes)))
     raise SpecDataError(
-        f"{ctx.subject}: the {kind} of {named} is not finite at "
+        f"{ctx.entry}: the {kind} of {named} is not finite at "
         f"{first_coordinates(bad, 3, ctx.tuples)}, though its operands are present. A NaN made there "
         f"would read as an absence and silently drop the row; an infinity would "
         f"stand in the problem.\n"
         f"  Mask the coordinates out with a where, or supply data the arithmetic "
         f"is defined on."
     )
-
-
-def _finite(arr: xr.DataArray) -> xr.DataArray:
-    if arr.dtype.kind in "fc":
-        return arr.notnull() & np.isfinite(arr.fillna(0.0))
-    return xr.ones_like(arr, dtype=bool)
 
 
 def carried(term: Term, data: xr.DataArray) -> tuple[Term, xr.DataArray]:
@@ -504,7 +500,7 @@ def _partition(partition: ms.Partition | None, ctx: Context) -> xr.DataArray | N
 
 
 def refuse_holes(
-    subject: str,
+    entry: str,
     nodes: Sequence[ms.Expression],
     ctx: Context,
     rows: xr.DataArray | None = None,
@@ -531,7 +527,7 @@ def refuse_holes(
         found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
         if bool(found.any()):
             raise SpecDataError(
-                f"{subject} reads parameter '{name}' at "
+                f"{entry} reads parameter '{name}' at "
                 f"{first_coordinates(found, 3, ctx.tuples)}, "
                 f"where it has no row and missing: reads it as refused. A refused row "
                 f"needs data wherever a declaration reads it.\n"

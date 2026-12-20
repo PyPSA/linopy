@@ -1523,6 +1523,7 @@ class _PwlLinks:
 
 def _build_links(model: Model, inputs: _PwlInputs) -> _PwlLinks:
     """Stack ``inputs`` into the link representation."""
+    from linopy.constraints import model_store
     from linopy.expressions import LinearExpression
 
     eq_expr: LinearExpression | None = None
@@ -1531,7 +1532,8 @@ def _build_links(model: Model, inputs: _PwlInputs) -> _PwlLinks:
         eq_data = _stack_along_link(
             [e.data for e in inputs.pinned_exprs], inputs.pinned_coords
         )
-        eq_expr = LinearExpression(eq_data, model)
+        stacked = LinearExpression(eq_data, model)._store
+        eq_expr = LinearExpression._from_store(model_store(stacked, model), model)
         eq_bp = _stack_along_link(inputs.pinned_bps, inputs.pinned_coords)
 
     return _PwlLinks(

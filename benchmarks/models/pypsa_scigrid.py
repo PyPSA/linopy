@@ -32,5 +32,6 @@ SPEC = register(
         build=build_pypsa_scigrid,
         sweep=SIZES,
         requires=("pypsa",),
+        fixed_layout=True,
     )
 )

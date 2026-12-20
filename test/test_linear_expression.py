@@ -35,6 +35,8 @@ from linopy.expressions import ScalarLinearExpression
 from linopy.testing import assert_linequal, assert_quadequal
 from linopy.variables import ScalarVariable
 
+dense = pytest.mark.parametrize("m", [False], ids=["dense"], indirect=True)
+
 
 def test_empty_linexpr(m: Model) -> None:
     LinearExpression(None, m)
@@ -385,6 +387,7 @@ def test_linear_expression_from_rule(m: Model, x: Variable, y: Variable) -> None
 
     expr = LinearExpression.from_rule(m, bound, x.coords)
     assert isinstance(expr, LinearExpression)
+    assert expr.is_sparse == m.sparse
     assert expr.nterm == 3
     repr(expr)  # test repr
 
@@ -400,6 +403,7 @@ def test_linear_expression_from_rule_with_return_none(
 
     expr = LinearExpression.from_rule(m, bound, x.coords)
     assert isinstance(expr, LinearExpression)
+    assert expr.is_sparse == m.sparse
     assert (expr.vars[0] == -1).all()
     assert (expr.vars[1] != -1).all()
     assert expr.coeffs[0].isnull().all()
@@ -462,6 +466,7 @@ def test_linear_expression_substraction(
 
 
 @pytest.mark.parametrize("dim", ["line", ["line", "cycle"], None])
+@dense
 def test_linear_expression_sum_with_empty_sibling_dim(
     m: Model, dim: str | list[str] | None
 ) -> None:
@@ -482,6 +487,7 @@ def test_linear_expression_sum_with_empty_sibling_dim(
     assert quad.nterm == summed.nterm
 
 
+@dense
 def test_linear_expression_sum_drop_zeros(z: Variable) -> None:
     coeff = xr.zeros_like(z.labels)
     coeff[1, 0] = 3
@@ -505,6 +511,7 @@ def test_linear_expression_sum_drop_zeros(z: Variable) -> None:
     assert res.nterm == 2
 
 
+@dense
 def test_densify_terms_compacts_rows_in_order(
     x: Variable, y: Variable, z: Variable
 ) -> None:
@@ -527,6 +534,7 @@ def test_densify_terms_no_zeros_is_noop(x: Variable, y: Variable) -> None:
     assert expr.densify_terms() is expr
 
 
+@dense
 def test_densify_terms_scalar_and_all_zero(x: Variable) -> None:
     res = (0 * x + x).sum(drop_zeros=True)
     assert res.nterm == 2
@@ -733,6 +741,7 @@ def matmul_backed(expr: LinearExpression, backing: str, other: Any) -> LinearExp
 backings = pytest.mark.parametrize("backing", ["dense", "csr"])
 
 
+@dense
 @backings
 def test_matmul_contracts_only_shared_dims(z: Variable, backing: str) -> None:
     """
@@ -756,6 +765,7 @@ def test_matmul_contracts_only_shared_dims(z: Variable, backing: str) -> None:
     assert_matmul_equal(res, (expr * b).sum("dim_1"))
 
 
+@dense
 @backings
 def test_matmul_contracts_all_dims_when_const_covers_them(
     z: Variable, backing: str
@@ -778,6 +788,7 @@ def test_matmul_contracts_all_dims_when_const_covers_them(
     assert_matmul_equal(res, (expr * b).sum(["dim_0", "dim_1"]))
 
 
+@dense
 @backings
 def test_matmul_sparse_operand_drops_zero_terms(z: Variable, backing: str) -> None:
     """
@@ -797,6 +808,7 @@ def test_matmul_sparse_operand_drops_zero_terms(z: Variable, backing: str) -> No
     assert_matmul_equal(res, (expr * b).sum("dim_1").densify_terms())
 
 
+@dense
 @backings
 def test_matmul_dense_operand_keeps_all_terms(z: Variable, backing: str) -> None:
     """A constant without zeros contracts to the full term dimension, untouched."""
@@ -813,6 +825,7 @@ def test_matmul_dense_operand_keeps_all_terms(z: Variable, backing: str) -> None
     assert_matmul_equal(res, (expr * b).sum("dim_1"))
 
 
+@dense
 @backings
 def test_matmul_all_zero_operand_yields_no_terms(z: Variable, backing: str) -> None:
     """An all-zero constant contracts to the zero expression, not a crash (#748)."""
@@ -829,6 +842,7 @@ def test_matmul_all_zero_operand_yields_no_terms(z: Variable, backing: str) -> N
     assert (res.const == 0).all()
 
 
+@dense
 @backings
 def test_matmul_full_contraction_with_zero_operand(x: Variable, backing: str) -> None:
     """
@@ -843,6 +857,7 @@ def test_matmul_full_contraction_with_zero_operand(x: Variable, backing: str) ->
     assert_matmul_equal(res, (x * b).sum("dim_0").densify_terms())
 
 
+@dense
 @backings
 def test_matmul_sums_duplicate_variables(x: Variable, backing: str) -> None:
     """A variable repeated across contracted cells collapses to one summed term."""
@@ -1824,7 +1839,7 @@ def test_linear_expression_groupby_from_variable(v: Variable) -> None:
 @pytest.fixture
 def groupby_ctx() -> SimpleNamespace:
     """Shared 60-element building blocks for the groupby-sum case table."""
-    m = Model()
+    m = Model(sparse=False)
     rng = np.random.default_rng(0)
     idx = pd.RangeIndex(60, name="elem")
     other = pd.Index(list("abc"), name="other")
@@ -1895,6 +1910,7 @@ class TestGroupbySumKernel:
     coords on the grouped dim) get concrete, hand-pinned layout tests.
     """
 
+    @dense
     def test_skewed_unsorted_groups(self, v: Variable) -> None:
         """
         The kernel must match the xarray fallback for groups that are unsorted,
@@ -1922,6 +1938,7 @@ class TestGroupbySumKernel:
             assert (vars_of_group >= 0).sum() == len(members) * expr.nterm
             assert grouped.const.sel(letter=letter).item() == 5 * len(members)
 
+    @dense
     @pytest.mark.parametrize("chunks", [{"dim_2": 5}, {"dim_2": 5, "_term": 1}])
     def test_chunked_runs_lazily(self, v: Variable, chunks: dict) -> None:
         """
@@ -1942,6 +1959,7 @@ class TestGroupbySumKernel:
         assert grouped_chunked.nterm == grouped.nterm
         assert_linequal(grouped_chunked, grouped)
 
+    @dense
     def test_nan_groups_raise(self, v: Variable) -> None:
         expr = 1 * v
         groups = pd.Series(
@@ -1956,7 +1974,7 @@ class TestGroupbySumKernel:
         order within a group, fill at the end of a short group's block, the
         ``(g, _term)`` dim order, and the per-group constant sum.
         """
-        m = Model()
+        m = Model(sparse=False)
         idx = pd.RangeIndex(4, name="elem")
         x = m.add_variables(coords=[idx], name="x")
         groups = pd.Series([0, 0, 1, 0], index=idx, name="g")
@@ -1981,7 +1999,7 @@ class TestGroupbySumKernel:
         Anchor the layout with a non-grouped dim and two input terms: the
         ``(nterm, max_size)`` interleaving and per-slice padding must hold.
         """
-        m = Model()
+        m = Model(sparse=False)
         other = pd.Index(list("ab"), name="other")
         idx = pd.RangeIndex(4, name="elem")
         y = m.add_variables(coords=[other, idx], name="y")
@@ -2018,7 +2036,7 @@ class TestGroupbySumKernel:
         Anchor the layout for a quadratic: the ``_factor`` axis must scatter
         through to the padded result alongside the term positions.
         """
-        m = Model()
+        m = Model(sparse=False)
         idx = pd.RangeIndex(4, name="elem")
         x = m.add_variables(coords=[idx], name="x")
         y = m.add_variables(coords=[idx], name="y")
@@ -2045,7 +2063,7 @@ class TestGroupbySumKernel:
 
     def test_empty_groups(self) -> None:
         """An empty group dimension produces an empty, well-formed result."""
-        m = Model()
+        m = Model(sparse=False)
         idx = pd.RangeIndex(0, name="elem")
         x = m.add_variables(coords=[idx], name="x")
         groups = pd.Series([], index=idx, name="g", dtype=int)
@@ -2077,7 +2095,7 @@ class TestGroupbySumKernel:
         groups. The fallback diverges here, so the expected live-variable sets
         are pinned by hand; runs on numpy and the lazy (dask) kernel.
         """
-        m = Model()
+        m = Model(sparse=False)
         other = pd.Index(["a", "b"], name="other")
         idx = pd.RangeIndex(5, name="elem")
         # mask out (a, elem 2), (b, elem 0) and (b, elem 4)
@@ -2121,7 +2139,7 @@ class TestGroupbySumKernel:
         on the surviving dimensions are kept. The fallback diverges here; runs on
         numpy and the lazy (dask) kernel.
         """
-        m = Model()
+        m = Model(sparse=False)
         other = pd.Index(["a", "b"], name="other")
         idx = pd.RangeIndex(4, name="elem")
         y = m.add_variables(coords=[other, idx], name="y")
@@ -2156,7 +2174,7 @@ class TestGroupbySumKernel:
         the short group, and the per-group constant is the members' sum. Runs on
         numpy and the lazy (dask) kernel.
         """
-        m = Model()
+        m = Model(sparse=False)
         idx = pd.RangeIndex(4, name="elem")
         x = m.add_variables(coords=[idx], name="x")
         y = m.add_variables(coords=[idx], name="y")
@@ -2261,6 +2279,7 @@ def test_linear_expression_from_constant_scalar(m: Model) -> None:
     assert (expr.const == 10).all()
 
 
+@dense
 def test_linear_expression_from_constant_1D(m: Model) -> None:
     arr = pd.Series(index=pd.Index([0, 1], name="t"), data=[10, 20])
     expr = LinearExpression.from_constant(model=m, constant=arr)
@@ -2484,9 +2503,7 @@ def test_simplify_cancellation(x: Variable) -> None:
     expr = x - x
     simplified = expr.simplify()
 
-    assert simplified.nterm == 0, f"Expected 0 terms, got {simplified.nterm}"
-    assert simplified.coeffs.values.size == 0
-    assert simplified.vars.values.size == 0
+    assert not simplified.has_terms.any()
 
 
 def test_simplify_partial_cancellation(x: Variable, y: Variable) -> None:
@@ -2587,7 +2604,7 @@ def test_constant_only_expression_mul_linexpr_with_vars_and_const(
 
 
 def test_variable_names() -> None:
-    m = Model()
+    m = Model(sparse=False)
     time = pd.Index(range(3), name="time")
 
     a = m.add_variables(name="a", coords=[time])
@@ -2611,7 +2628,7 @@ def test_variable_names() -> None:
 
 
 def test_nterm() -> None:
-    m = Model()
+    m = Model(sparse=False)
     time = pd.Index(range(3), name="time")
     all_false = xr.DataArray(False, coords=[time])
     not_0 = xr.DataArray([False, True, True], coords=[time])
@@ -2915,7 +2932,7 @@ class TestJoinParameter:
 class TestOuterJoinFill:
     @pytest.fixture
     def operands(self) -> dict[str, Any]:
-        m = Model()
+        m = Model(sparse=False)
         full = m.add_variables(coords=[pd.Index([0, 1], name="i")], name="full")
         part = m.add_variables(coords=[pd.Index([1], name="i")], name="part")
         return {
@@ -3193,3 +3210,36 @@ class TestOuterJoinFill:
         assert list(result.indexes["i"]) == [0, 1, 2]
         assert np.isnan(result.const.sel(i=0).item())
         assert result.const.sel(i=2).item() == 2.0
+
+
+@pytest.mark.parametrize("quadratic", [False, True], ids=["linear", "quadratic"])
+def test_broadcast_like_keeps_const_off_helper_dims(
+    backend: Model, quadratic: bool
+) -> None:
+    t, n = pd.RangeIndex(2, name="t"), pd.RangeIndex(3, name="n")
+    x = backend.add_variables(coords=[t, n], name="x")
+    expr = ((x * x if quadratic else x) + 1).sum("n")
+    res = expr.broadcast_like(xr.DataArray(np.ones((2, 3)), coords=[t, n]))
+    assert set(res.const.dims) == {"t", "n"}
+    assert (res.const == 3).all()
+
+
+def test_linear_expression_from_rule_matches_across_layouts() -> None:
+    i, j = pd.RangeIndex(4, name="i"), pd.Index(["a", "b"], name="j")
+
+    def build(sparse: bool) -> LinearExpression:
+        m = Model(sparse=sparse)
+        x = m.add_variables(coords=[i, j], name="x")
+
+        def rule(m: Model, i: int, j: str) -> ScalarLinearExpression | None:
+            if i == 0:
+                return None
+            if i == 1:
+                return 2 * x.at[i, j]
+            return 2 * x.at[i, j] + 3 * x.at[i - 1, j] - x.at[i, j]
+
+        return LinearExpression.from_rule(m, rule, [i, j])
+
+    sparse = build(sparse=True)
+    assert sparse.is_sparse
+    assert_linequal(sparse, build(sparse=False))

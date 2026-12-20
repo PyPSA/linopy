@@ -198,7 +198,9 @@ class MatrixWindow:
         self._model = model
         self._matrices = matrices
         self._A = matrices.A
-        frame = {f.name: vars(matrices)[f.name] for f in fields(Matrices)}
+        frame: dict[str, Any] = {
+            f.name: vars(matrices)[f.name] for f in fields(Matrices)
+        }
         frame["A"] = None
         self._frame = Matrices(**frame)
         self._dims = {d for item in model._coordinate_carriers() for d in item.sizes}
