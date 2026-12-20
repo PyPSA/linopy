@@ -1245,11 +1245,12 @@ TUPLE_LEVEL_SUFFIX = "__level"
 
 
 def _holds_tuples(var: xr.Variable) -> bool:
-    """Whether *var* holds tuples only, e.g. ``(period, timestep)`` labels."""
+    """Whether *var* holds tuples, e.g. ``(period, timestep)`` labels, or missing values."""
     if var.dtype != object or not var.size:
         return False
     values = np.ravel(var.values)
-    return isinstance(values[0], tuple) and all(isinstance(v, tuple) for v in values)
+    is_tuple = [isinstance(v, tuple) for v in values]
+    return any(is_tuple) and all(t or pd.isna(v) for t, v in zip(is_tuple, values))
 
 
 def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
@@ -1258,22 +1259,37 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
 
     netCDF has no data type for tuples. The elements go to
     ``<name>__level<i>`` and the length of the tuples to ``TUPLE_ATTR``.
-    Reverse with :func:`_tuples_from_levels`.
+    A missing value gets the position -1. Reverse with
+    :func:`_tuples_from_levels`.
 
     Raises
     ------
     TypeError
         The tuples differ in length, or one element mixes types, e.g. ``str``
         and ``int``.
+    ValueError
+        A variable named ``<name>__level<i>`` already exists.
     """
     levels: dict[Hashable, xr.Variable] = {}
     for name, var in ds.variables.items():
         if not _holds_tuples(var):
             continue
-        tuples: list[tuple[Any, ...]] = np.ravel(var.values).tolist()
+        entries: list[Any] = np.ravel(var.values).tolist()
+        valid = np.array([isinstance(e, tuple) for e in entries])
+        first = entries[int(valid.argmax())]
+        # a missing value borrows the elements of the first tuple
+        tuples: list[tuple[Any, ...]] = [
+            e if ok else first for e, ok in zip(entries, valid)
+        ]
         if len({len(t) for t in tuples}) != 1:
             raise TypeError(f"Cannot write '{name}' holding tuples of unequal length.")
         for i, elements in enumerate(zip(*tuples)):
+            level_name = f"{name}{TUPLE_LEVEL_SUFFIX}{i}"
+            if level_name in ds.variables:
+                raise ValueError(
+                    f"Cannot write '{name}' holding tuples: '{level_name}' "
+                    "already exists."
+                )
             level = pd.Index(elements)
             values: Any = level.to_numpy()
             if isinstance(level, pd.DatetimeIndex) and var.ndim == 1:
@@ -1288,9 +1304,9 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
                 values = values.astype(str)
             if var.ndim != 1:
                 values = values.reshape(var.shape)
-            levels[f"{name}{TUPLE_LEVEL_SUFFIX}{i}"] = xr.Variable(var.dims, values)
-        positions = np.arange(var.size).reshape(var.shape)
-        attrs = var.attrs | {TUPLE_ATTR: len(tuples[0])}
+            levels[level_name] = xr.Variable(var.dims, values)
+        positions = np.where(valid, np.arange(var.size), -1).reshape(var.shape)
+        attrs = var.attrs | {TUPLE_ATTR: len(first)}
         levels[name] = xr.Variable(var.dims, positions, attrs, var.encoding)
     is_coord = {k: str(k).split(TUPLE_LEVEL_SUFFIX)[0] in ds.coords for k in levels}
     coords = {k: v for k, v in levels.items() if is_coord[k]}
@@ -1308,12 +1324,16 @@ def _tuples_from_levels(ds: xr.Dataset) -> xr.Dataset:
         attrs = dict(var.attrs)
         names = [f"{name}{TUPLE_LEVEL_SUFFIX}{i}" for i in range(attrs.pop(TUPLE_ATTR))]
         elements = [pd.Index(np.ravel(ds.variables[n].values)).tolist() for n in names]
-        index = pd.Index(list(zip(*elements)), tupleize_cols=False, name=name)
+        tuples: list[Any] = list(zip(*elements))
+        for i in np.flatnonzero(np.ravel(var.values) < 0):
+            tuples[i] = np.nan
+        index = pd.Index(tuples, tupleize_cols=False, name=name)
         if var.dims == (name,):
             restored[name] = xr.Variable(var.dims, index, attrs)
         else:
-            values = index.to_numpy().reshape(var.shape)
-            restored[name] = xr.Variable(var.dims, values, attrs)
+            values = np.empty(len(tuples), dtype=object)
+            values[:] = tuples
+            restored[name] = xr.Variable(var.dims, values.reshape(var.shape), attrs)
         drop += names
     return _replace_variables(ds.drop_vars(drop), restored)
 

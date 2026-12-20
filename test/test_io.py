@@ -313,6 +313,38 @@ def test_model_to_netcdf_tuple_labels_invalid(
         m.to_netcdf(tmp_path / "invalid.nc")
 
 
+@pytest.mark.parametrize("missing", [np.nan, None])
+def test_model_to_netcdf_tuple_parameter_with_missing(
+    missing: float | None, tmp_path: Path
+) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.RangeIndex(4, name="row")], name="x")
+    pairs = np.empty(4, dtype=object)
+    pairs[:] = [("a", 1), missing, ("b", 2), ("a", 1)]
+    m.parameters["pairs"] = ("row", pairs)
+    m.to_netcdf(fn := tmp_path / "pairs.nc")
+
+    read = read_netcdf(fn).parameters["pairs"].values
+    assert read.tolist()[::2] == [("a", 1), ("b", 2)]
+    assert read[3] == ("a", 1)
+    assert pd.isna(read[1])
+
+
+def test_model_to_netcdf_tuple_level_name_collision(tmp_path: Path) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.RangeIndex(2, name="row")], name="x")
+    pairs = np.empty(2, dtype=object)
+    pairs[:] = [("a", 1), ("b", 2)]
+    m.parameters["pairs"] = ("row", pairs)
+    m.parameters["pairs__level0"] = ("row", [100, 200])
+    original = m.parameters.copy(deep=True)
+
+    with pytest.raises(ValueError, match="pairs__level0' already exists"):
+        m.to_netcdf(fn := tmp_path / "pairs.nc")
+    assert not fn.exists()
+    xr.testing.assert_identical(m.parameters, original)
+
+
 def test_read_netcdf_pre_1_0_file_raises() -> None:
     with pytest.raises(ValueError, match="linopy <1.0"):
         read_netcdf(Path(__file__).parent / "data" / "pre-1.0-model.nc")
