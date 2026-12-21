@@ -482,7 +482,10 @@ m.add_piecewise_formulation(
 
 A continuous gate in \[0, 1\], e.g. a relaxed commitment status, scales
 the curve with the share that is on: at `commit=0.5` power operates in
-\[15, 50\] and fuel = 0.5 · f(power / 0.5).
+\[15, 50\] and fuel = 0.5 · f(power / 0.5). This holds for
+`method="incremental"` and `method="sos2"`. Disjunctive curves
+(`segments(...)`) need a binary gate; a fractional one makes the model
+infeasible.
 
 Not supported with `method="lp"` (gating needs a binary). Use
 `method="auto"`, or *Chord expressions as a building block* for

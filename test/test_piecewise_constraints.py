@@ -1645,6 +1645,46 @@ class TestActiveParameter:
         )
         assert f"pwl0{PWL_ACTIVE_BOUND_SUFFIX}" in m.constraints
 
+    @pytest.mark.parametrize(
+        "gate, uses_gate",
+        [
+            ("binary", False),
+            ("binary_expression", False),
+            ("binary_padded", False),
+            ("continuous", True),
+            ("binary_sum", True),
+        ],
+    )
+    def test_incremental_order_row_by_gate_kind(
+        self, gate: str, uses_gate: bool
+    ) -> None:
+        """
+        A binary gate keeps the tight row ``z[k+1] <= delta[k]``; only a
+        gate that can be fractional enters the order row (#1211).
+        """
+        m = Model()
+        gens = pd.Index(["a", "b"], name="gen")
+        x = m.add_variables(coords=[gens], name="x")
+        y = m.add_variables(coords=[gens], name="y")
+        u = m.add_variables(binary=True, coords=[gens], name="u")
+        s = m.add_variables(lower=0, upper=1, coords=[gens], name="s")
+        active = {
+            "binary": u,
+            "binary_expression": 1 * u,
+            "binary_padded": u.sel(gen=["a"]).reindex(gen=gens).fillna(1),
+            "continuous": s,
+            "binary_sum": 0.5 * u + 0.5 * s,
+        }[gate]
+        m.add_piecewise_formulation(
+            (x, [0, 50, 100]),
+            (y, [0, 10, 50]),
+            active=active,
+            method="incremental",
+        )
+        order_vars = m.constraints[f"pwl0{PWL_BINARY_ORDER_SUFFIX}"].vars.values
+        gate_labels = np.concatenate([u.labels.values, s.labels.values])
+        assert bool(np.isin(order_vars, gate_labels).any()) is uses_gate
+
 
 # ===========================================================================
 # Solver integration -- active parameter
@@ -1760,6 +1800,30 @@ class TestSolverActive:
         )
         m.add_objective(y, sense=sense)
         status, _ = m.solve(solver_name=solver_name)
+        assert status == "ok"
+        expected = share * np.interp(x_fixed / share, [0, 50, 100], y_points)
+        np.testing.assert_allclose(float(y.solution.values), expected, atol=1e-4)
+
+    @pytest.mark.skipif(not _sos2_solvers, reason="no SOS2-capable solver available")
+    @pytest.mark.parametrize("y_points", [[0, 10, 150], [0, 100, 150]])
+    @pytest.mark.parametrize("sense", ["min", "max"])
+    def test_sos2_fractional_active_follows_scaled_curve(
+        self, y_points: list[float], sense: str
+    ) -> None:
+        """SOS2 scales the curve with a fractional gate as well (#1211)."""
+        share, x_fixed = 0.5, 30.0
+        m = Model()
+        x = m.add_variables(lower=x_fixed, upper=x_fixed, name="x")
+        y = m.add_variables(lower=0, name="y")
+        s = m.add_variables(lower=share, upper=share, name="s")
+        m.add_piecewise_formulation(
+            (x, [0, 50, 100]),
+            (y, y_points),
+            active=s,
+            method="sos2",
+        )
+        m.add_objective(y, sense=sense)
+        status, _ = m.solve(solver_name=_sos2_solvers[0])
         assert status == "ok"
         expected = share * np.interp(x_fixed / share, [0, 50, 100], y_points)
         np.testing.assert_allclose(float(y.solution.values), expected, atol=1e-4)
