@@ -302,6 +302,7 @@ def test_model_to_netcdf_tuple_labels(level: str, sparse: bool, tmp_path: Path) 
     [
         ([(1, "a"), (2,)], "unequal length"),
         ([(1, "a"), ("b", 2)], "mixed types"),
+        ([(1, "a"), "b"], "other values"),
     ],
 )
 def test_model_to_netcdf_tuple_labels_invalid(
@@ -324,10 +325,9 @@ def test_model_to_netcdf_tuple_parameter_with_missing(
     m.parameters["pairs"] = ("row", pairs)
     m.to_netcdf(fn := tmp_path / "pairs.nc")
 
-    read = read_netcdf(fn).parameters["pairs"].values
-    assert read.tolist()[::2] == [("a", 1), ("b", 2)]
-    assert read[3] == ("a", 1)
-    assert pd.isna(read[1])
+    read = read_netcdf(fn).parameters["pairs"].values.tolist()
+    assert pd.isna(read.pop(1))
+    assert read == [("a", 1), ("b", 2), ("a", 1)]
 
 
 def test_model_to_netcdf_tuple_level_name_collision(tmp_path: Path) -> None:
