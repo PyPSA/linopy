@@ -1811,6 +1811,7 @@ def _add_incremental(
         # Piece k+1 opens only once piece k is filled up to the gate, so a
         # fractional ``active`` scales the whole curve (#1211). A binary gate
         # keeps the tighter row ``z[k+1] <= delta[k]``.
+        filled: Variable | LinearExpression
         if active is None or _is_binary_gate(model, active):
             filled = delta_lo
         else:
