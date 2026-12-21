@@ -40,12 +40,14 @@ from linopy.constants import (
     PWL_SELECT_SUFFIX,
     SEGMENT_DIM,
 )
+from linopy.expressions import LinearExpression
 from linopy.piecewise import _slopes_to_points
 from linopy.solver_capabilities import (
     SolverFeature,
     get_available_solvers_with_feature,
     solver_supports,
 )
+from linopy.variables import Variable
 
 if TYPE_CHECKING:
     from linopy.piecewise import BreaksLike, _PwlInputs
@@ -1668,17 +1670,17 @@ class TestActiveParameter:
         y = m.add_variables(coords=[gens], name="y")
         u = m.add_variables(binary=True, coords=[gens], name="u")
         s = m.add_variables(lower=0, upper=1, coords=[gens], name="s")
-        active = {
+        gates: dict[str, Variable | LinearExpression] = {
             "binary": u,
             "binary_expression": 1 * u,
             "binary_padded": u.sel(gen=["a"]).reindex(gen=gens).fillna(1),
             "continuous": s,
             "binary_sum": 0.5 * u + 0.5 * s,
-        }[gate]
+        }
         m.add_piecewise_formulation(
             (x, [0, 50, 100]),
             (y, [0, 10, 50]),
-            active=active,
+            active=gates[gate],
             method="incremental",
         )
         order_vars = m.constraints[f"pwl0{PWL_BINARY_ORDER_SUFFIX}"].vars.values
