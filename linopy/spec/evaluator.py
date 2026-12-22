@@ -1,0 +1,673 @@
+"""The recursive evaluator: one expression node to its linopy term, array or number."""
+
+from __future__ import annotations
+
+import functools
+import operator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
+from typing import TypeAlias, TypeVar, assert_never, cast
+
+import numpy as np
+import xarray as xr
+from mathspec import program as ms
+
+from linopy.constants import FACTOR_DIM
+from linopy.expressions import LinearExpression, QuadraticExpression
+from linopy.spec import operators
+from linopy.spec.attach import member_coords, reading
+from linopy.spec.context import (
+    Array,
+    Context,
+    Term,
+    Value,
+    as_expression,
+    is_empty,
+    widened,
+)
+from linopy.spec.errors import SpecDataError, first_coordinates
+from linopy.spec.where import admitted, evaluate_where, groups_of, looked_up
+from linopy.variables import Variable
+
+_Binary: TypeAlias = ms.Add | ms.Multiply | ms.Divide | ms.Power
+_OPERATORS: dict[type, Callable[[Value, Value], Value]] = {
+    ms.Add: operator.add,
+    ms.Multiply: operator.mul,
+    ms.Divide: operator.truediv,
+    ms.Power: operator.pow,
+}
+_Framed = TypeVar(
+    "_Framed", bound=xr.DataArray | LinearExpression | QuadraticExpression
+)
+
+
+def fold(name: str, ctx: Context) -> xr.DataArray:
+    """The named expression *name* as data, folded over the solution and the parameters *ctx* holds, framed as declared, with the member coordinates of each dimension with members."""
+    declared = ctx.program.expressions[name]
+    refuse_holes(f"expression '{name}'", [declared.expression], ctx)
+    value = evaluate(declared.expression, ctx)
+    if not isinstance(value, xr.DataArray):
+        return xr.DataArray(float(cast(float, value)), name=name)
+    framed = (
+        without_strays(value).rename(name).transpose(*ctx.frame(declared.dims), ...)
+    )
+    return framed.assign_coords(member_coords(ctx.tuples, framed.dims))
+
+
+def without_strays(value: _Framed) -> _Framed:
+    """*value* without the non-dimension coordinates a lookup leaves beside its dimensions, which no file keeps."""
+    stray = [c for c in value.coords if c not in value.dims]
+    return cast(_Framed, value.drop_vars(stray)) if stray else value
+
+
+def evaluate(node: ms.Expression, ctx: Context) -> Value:
+    """One node as a linopy term, an array or a number, each node evaluated once per context."""
+    if isinstance(node, ms.Constant):
+        return node.value
+    pinned = isinstance(
+        node, ms.ExpressionReference | ms.VariableReference | ms.ParameterReference
+    )
+    if isinstance(node, ms.ExpressionReference):
+        node = node.body
+    return ctx.memo.evaluated(node, lambda: _evaluated(node, ctx), pinned=pinned)
+
+
+def _evaluated(node: ms.Expression, ctx: Context) -> Value:
+    if isinstance(node, ms.ExpressionReference):
+        return evaluate(node.body, ctx)
+    if isinstance(node, ms.Constant):
+        return node.value
+    if isinstance(node, ms.VariableReference):
+        return _variable(node.name, ctx)
+    if isinstance(node, ms.Dual):
+        return _dual(node.constraint, ctx)
+    if isinstance(node, ms.ParameterReference):
+        return ctx.parameter(node.name).values
+    if not ctx.solved and _sums_nothing(node, ctx) and ms.carries_variable(node):
+        return _nothing_summed(node, ctx)
+    if isinstance(node, ms.Negate):
+        return -evaluate(node.operand, ctx)
+    if isinstance(node, _Binary):
+        return _combine(node, ctx)
+    if isinstance(node, ms.Sum):
+        return _sum(node, ctx)
+    if isinstance(node, ms.Join):
+        read = looked_up(_operand(node.operand, widened(node, ctx)), node.columns, ctx)
+        return read if node.fill is None else as_expression(read).fillna(node.fill)
+    if isinstance(node, ms.Translate):
+        return _moved(node, _operand(node.operand, widened(node, ctx)), ctx, node.fill)
+    if isinstance(node, ms.WindowSum):
+        return _moved(node, _operand(node.operand, widened(node, ctx)), ctx, None)
+    if isinstance(node, ms.Cases):
+        return _cases(node, ctx)
+    assert_never(node)
+
+
+def _sums_nothing(node: ms.Expression, ctx: Context) -> bool:
+    """Whether *node* is over a dimension without a coordinate, or sums an operand that is."""
+    return is_empty((node.operand if isinstance(node, ms.Sum) else node).dims, ctx)
+
+
+def _nothing_summed(node: ms.Expression, ctx: Context) -> LinearExpression:
+    """
+    A term over a dimension without a coordinate, or a sum of one: the constant zero.
+
+    No term under it is built, but what it reads beside its terms is evaluated
+    all the same, so its data is read, checked and refused as anywhere else.
+    """
+    _data_under(node, ctx)
+    return operators.constant_term(ctx.model, _zeros(node, ctx))
+
+
+def _data_under(node: ms.Expression, ctx: Context) -> None:
+    """
+    Evaluate what *node* reads beside its terms: the operands that hold no
+    variable, the conditions of its cases, the amount and partition of a
+    shift or window. A use of every other operand is consumed unbuilt.
+    """
+    if isinstance(node, ms.Cases):
+        for region, rows in _regions(node, ctx):
+            _data_of(region.value, _narrowed(ctx, rows))
+        return
+    if isinstance(node, ms.Translate | ms.WindowSum):
+        _partition(node.partition, ctx)
+        _amount(_amount_of(node), ctx)
+    inner = widened(node, ctx)
+    for operand in ms.children(node):
+        _data_of(operand, inner)
+
+
+def _data_of(operand: ms.Expression, ctx: Context) -> None:
+    """Evaluate *operand* if it holds no variable, else what it reads beside its terms."""
+    if not ms.carries_variable(operand):
+        evaluate(operand, ctx)
+        return
+    ctx.memo.used(operand)
+    _data_under(operand, ctx)
+
+
+def _sum(
+    node: ms.Sum, ctx: Context, of: Callable[[ms.Expression], Array] | None = None
+) -> Array:
+    """
+    A sum over its axes: the join axes a table opens are closed by grouping
+    the operand through the table, the plain ones by summing them away.
+    *of* evaluates an operand, :func:`evaluate` when not given.
+    """
+    node, inner = through_spread(node, ctx)
+    operand = node.operand
+    join = operand if isinstance(operand, ms.Join) and operand.columns.axes else None
+    if join is not None:
+        inner = widened(join, inner)
+    value = functools.partial(_operand, ctx=inner) if of is None else of
+    plain = [axis.dimension for axis in node.over if axis.column is None]
+    if join is None:
+        summed = value(operand)
+    else:
+        summed = _through(value(join.operand), join.columns, ctx)
+    for dimension in plain:
+        summed = operators.sum_over(summed, dimension)
+    return summed
+
+
+def through_spread(node: ms.Sum, ctx: Context) -> tuple[ms.Sum, Context]:
+    """
+    *node* and *ctx* for its operand, a sum over members of an operand spread
+    onto them read as the sum through the dimension table that it
+    equals: each tuple adds to the group of the members the sum keeps, so no
+    grid over every combination of the members is built.
+    """
+    inner = widened(node, ctx)
+    spread = node.operand
+    if not (isinstance(spread, ms.Join) and spread.columns.spreads) or spread.fill:
+        return node, inner
+    columns = spread.columns
+    plain = {axis.dimension for axis in node.over if axis.column is None}
+    summed = set(columns.grouped_dims) & plain
+    if not summed:
+        return node, inner
+    inner = widened(spread, inner)
+    (dim,) = columns.joined_dims
+    over = tuple(axis for axis in node.over if axis.dimension not in summed)
+    kept = tuple(r for r in columns.grouped if columns.dim(r) not in summed)
+    if not kept:
+        return replace(node, operand=spread.operand, over=(ms.Axis(dim), *over)), inner
+    grouped = replace(columns, grouped=kept, spreads=False)
+    dims = tuple(sorted(set(spread.dims) - summed))
+    join = replace(spread, columns=grouped, dims=dims)
+    return replace(node, operand=join, over=(*grouped.axes, *over)), inner
+
+
+def _through(array: Array, columns: ms.JoinColumns, ctx: Context) -> Array:
+    """*array* summed through the rows of the table *columns* names, joined and grouped as the call says."""
+    table = ctx.joined(columns)
+    joined = {columns.dim(r): table.labels(r) for r in columns.joined}
+    grouped = {columns.dim(r): table.labels(r) for r in columns.grouped}
+    onto = {d: ctx.coords[d] for d in grouped}
+    return operators.grouped_sum(array, joined, grouped, onto)
+
+
+def _variable(name: str, ctx: Context) -> Value:
+    variable = ctx.model.variables[ctx.rename(name)]
+    missing = ctx.program.variables[name].missing
+    if not ctx.solved:
+        return variable if missing == "absent" else variable.fillna(missing)
+    if "solution" not in variable.data:
+        raise AttributeError(
+            f"variable '{name}' has no solution yet: solve the model before reading a named expression"
+        )
+    solution = variable.solution
+    _refuse_other_tuples(solution, f"variable '{name}'", ctx)
+    return solution if missing == "absent" else solution.fillna(missing)
+
+
+def _dual(constraint: str, ctx: Context) -> xr.DataArray:
+    """
+    The dual of *constraint* as the spec reads it: the rate the objective rises
+    with the right side of the written comparison. The builder gathers the
+    variables onto the left, flipping a row written with them on the right,
+    and such a row's dual is negated back.
+    """
+    if not ctx.solved:
+        raise TypeError(
+            f"the dual of constraint '{constraint}' has no symbolic form, read `.solution`"
+        )
+    built = ctx.model.constraints.data
+    renamed = ctx.rename(constraint)
+    reported: xr.DataArray | None = None
+    if renamed in built:
+        reported = built[renamed]._dual
+        if reported is not None:
+            _refuse_other_tuples(reported, f"constraint '{constraint}'", ctx)
+    elif any(c._dual is not None for c in built.values()):
+        dims = ctx.frame(ctx.program.constraints[constraint].dims)
+        shape = [len(ctx.coords[d]) for d in dims]
+        coords = {d: ctx.coords[d] for d in dims}
+        reported = xr.DataArray(np.full(shape, np.nan), coords, dims=dims)
+    if reported is None:
+        raise AttributeError(
+            f"constraint '{constraint}' has no dual yet: solve the model, with a solver "
+            f"and a problem that report duals, before reading one"
+        )
+    return -reported if flipped(ctx.program.constraints[constraint]) else reported
+
+
+def _refuse_other_tuples(arr: xr.DataArray, what: str, ctx: Context) -> None:
+    """
+    Refuse *arr*, read off the model for *what*, where it lies on other tuples
+    of a dimension with members than the data: a position stands for a tuple
+    only in the table it was taken from.
+    """
+    for name, (dim, labels) in member_coords(ctx.tuples, arr.dims).items():
+        held = arr.coords.get(name)
+        if held is None or not np.array_equal(held.values, labels):
+            raise SpecDataError(
+                f"{what} lies on other '{dim}' tuples than the data: the model was "
+                f"built from another '{dim}' table, or from one in another row order. "
+                f"Pass the data the model was built from."
+            )
+
+
+def flipped(constraint: ms.Constraint) -> bool:
+    """Whether the builder gathers the constraint's variables from its right side onto the left."""
+    return not ms.carries_variable(constraint.lhs)
+
+
+def _operands(node: _Binary) -> tuple[ms.Expression, ms.Expression]:
+    if isinstance(node, ms.Divide):
+        return node.numerator, node.divisor
+    if isinstance(node, ms.Power):
+        return node.base, node.exponent
+    return node.left, node.right
+
+
+def _combine(node: _Binary, ctx: Context) -> Value:
+    """
+    The operands of *node* combined by its operator.
+
+    Two arrays have to agree on their shared coordinates, and the data they
+    make has to be finite wherever both are: a NaN made of present data would
+    read as an absence and silently drop the row, an infinity would stand in
+    the problem. A hole beside a term becomes the term's absence.
+    """
+    op = _OPERATORS[type(node)]
+    first, second = _operands(node)
+    if isinstance(node, ms.Add) and isinstance(second, ms.Negate):
+        op, second = operator.sub, second.operand
+    left, right = evaluate(first, ctx), evaluate(second, ctx)
+    kind = type(node).__name__.lower()
+    if isinstance(left, Term) or isinstance(right, Term):
+        divisor = isinstance(node, ms.Divide)
+        left, right = _off_rows(left, ctx), _off_rows(right, ctx, divisor)
+        refuse_made(kind, (node,), op, constant_of(left), constant_of(right), ctx)
+        made = op(*_paired(left, right))
+        return _without_dead_terms(made) if isinstance(node, ms.Multiply) else made
+    if not isinstance(left, xr.DataArray) and not isinstance(right, xr.DataArray):
+        return op(left, right)
+    a, b = xr.DataArray(left), xr.DataArray(right)
+    for dim in set(a.dims) & set(b.dims):
+        if not a.indexes[dim].equals(b.indexes[dim]):
+            raise SpecDataError(
+                f"operands are not aligned on '{dim}': {a.indexes[dim].tolist()[:5]} against "
+                f"{b.indexes[dim].tolist()[:5]}. Every operand is read on the master "
+                f"coordinates, so the data was attached against other labels than the model was built on."
+            )
+    return refuse_made(kind, (node,), op, a, b, ctx)
+
+
+def _without_dead_terms(made: Value) -> Value:
+    """
+    A quadratic *made* whose terms the data zeroes throughout, as its constant.
+
+    A quadratic has no sparse (CSR) backing, so one left standing densifies
+    every sparse term it meets; its constant is built on the model's store.
+    """
+    if not isinstance(made, QuadraticExpression):
+        return made
+    data = made.data
+    live = (data.coeffs != 0) & (data.vars != -1).any(FACTOR_DIM)
+    if bool(live.any()):
+        return made
+    return LinearExpression.from_constant(made.model, data.const)
+
+
+def _off_rows(value: Value, ctx: Context, divisor: bool = False) -> Value:
+    """
+    *value* made harmless where no built row reads it, so a term beside it
+    does not make a NaN or an infinity that core linopy refuses: an infinity
+    set to zero, or, for the *divisor* of a term, a zero or an infinity set to one.
+    """
+    if (
+        ctx.rows is None
+        or not isinstance(value, xr.DataArray)
+        or value.dtype.kind not in "fc"
+    ):
+        return value
+    harmful = np.isinf(value) | (value == 0) if divisor else np.isinf(value)
+    if not bool(harmful.any()):
+        return value
+    other = [d for d in ctx.rows.dims if d not in value.dims]
+    read = ctx.rows.any(other) if other else ctx.rows
+    off = harmful & ~read
+    if not bool(off.any()):
+        return value
+    ctx.memo.masked += 1
+    return value.where(~off, 1.0 if divisor else 0.0)
+
+
+def _paired(left: Value, right: Value) -> tuple[Value, Value]:
+    """*left* and *right* to combine, a hole in data beside a term becoming the term's absence."""
+    if isinstance(left, xr.DataArray) and isinstance(right, Term):
+        right, left = carried(right, left)
+    elif isinstance(right, xr.DataArray) and isinstance(left, Term):
+        left, right = carried(left, right)
+    return left, right
+
+
+def constant_of(value: Value) -> xr.DataArray:
+    """The constant part of *value*: a term's constant, or the data itself."""
+    if isinstance(value, Variable):
+        return xr.DataArray(0.0)
+    if isinstance(value, Term):
+        return value.const
+    return xr.DataArray(value)
+
+
+def refuse_made(
+    kind: str,
+    nodes: Sequence[ms.Expression],
+    op: Callable[[Value, Value], Value],
+    left: xr.DataArray,
+    right: xr.DataArray,
+    ctx: Context,
+    widen: Callable[[xr.DataArray], xr.DataArray] | None = None,
+) -> xr.DataArray:
+    """
+    *op* of *left* and *right*, refused wherever it is not finite though both
+    are present, the parameters *nodes* read named. *widen* puts the refused
+    coordinates on the rows of the expression the operands stand in for.
+    """
+    made = cast(xr.DataArray, operators.binary(op, left, right))
+    if made.dtype.kind not in "fc" or bool(np.isfinite(made.values).all()):
+        return made
+    bad = made.copy(data=~np.isfinite(made.values)) & left.notnull() & right.notnull()
+    if widen is not None:
+        bad = widen(bad)
+    if ctx.rows is not None and bool(bad.any()):
+        ctx.memo.masked += 1
+        bad = bad & ctx.rows
+    if not bool(bad.any()):
+        return made
+    named = ", ".join(f"'{p}'" for p in sorted(ms.parameters_of(*nodes)))
+    raise SpecDataError(
+        f"{ctx.entry}: the {kind} of {named} is not finite at "
+        f"{first_coordinates(bad, 3, ctx.tuples)}, though its operands are present. A NaN made there "
+        f"would read as an absence and silently drop the row; an infinity would "
+        f"stand in the problem.\n"
+        f"  Mask the coordinates out with a where, or supply data the arithmetic "
+        f"is defined on."
+    )
+
+
+def carried(term: Term, data: xr.DataArray) -> tuple[Term, xr.DataArray]:
+    """A hole an operator left in *data* is an absence the term takes: the slot leaves the row, and the hole reads as a harmless one."""
+    if not bool(data.isnull().any()):
+        return term, data
+    return term.where(data.notnull()), data.fillna(1.0)
+
+
+def _operand(node: ms.Expression, ctx: Context) -> Array:
+    """An operand the language gives dims, so never a bare number."""
+    return cast(Array, evaluate(node, ctx))
+
+
+def _in_region(value: Value, rows: xr.DataArray) -> Value:
+    """*value* where the region holds and a hard zero everywhere else: a fill, so absence inside the region stands."""
+    if isinstance(value, float | int):
+        return rows * value
+    return as_expression(value).where(rows, 0)
+
+
+def _cases(node: ms.Cases, ctx: Context) -> Value:
+    """
+    The cases of *node* added up, each its value where it applies and a hard
+    zero elsewhere.
+
+    A case's value is evaluated and checked only where it applies. A case
+    that applies nowhere is not evaluated, as its value is never read: a
+    zero over the dimensions of *node* stands in for it.
+    """
+    parts = [
+        _in_region(evaluate(region.value, _narrowed(ctx, rows)), rows)
+        for region, rows in _regions(node, ctx)
+    ]
+    if len(parts) < len(node.regions):
+        parts.append(_zeros(node, ctx))
+    total = functools.reduce(lambda a, b: operator.add(*_paired(a, b)), parts)
+    if not ctx.solved and ms.carries_variable(node) and isinstance(total, xr.DataArray):
+        return operators.constant_term(ctx.model, total)
+    return total
+
+
+def _regions(node: ms.Cases, ctx: Context) -> Iterator[tuple[ms.Region, xr.DataArray]]:
+    """The cases of *node* that apply somewhere, each with where it applies; a use of every other is consumed unread."""
+    for region in node.regions:
+        rows = evaluate_where(region.when, ctx)
+        if bool(rows.any()):
+            yield region, rows
+        else:
+            ctx.memo.skipped(region.value)
+
+
+def _narrowed(ctx: Context, rows: xr.DataArray) -> Context:
+    """*ctx* checking only the rows *rows* keeps of the ones it checks, so a case's value is refused only where it applies, as :func:`_marks` reads it."""
+    return replace(ctx, rows=rows if ctx.rows is None else ctx.rows & rows)
+
+
+def _amount(amount: int | str, ctx: Context) -> operators.Amount:
+    """An amount, a ``refused`` hole moving nothing: no live row reads it, as :func:`refuse_holes` checks."""
+    if not isinstance(amount, str):
+        return amount
+    values, present = ctx.parameter(amount)
+    declared = ctx.program.parameters[amount]
+    if "refused" not in declared.readings:
+        return values
+    return values.where(present | ~reading(declared, ctx.tables).refused, 0)
+
+
+def _moved(
+    node: ms.Translate | ms.WindowSum, operand: Array, ctx: Context, fill: float | None
+) -> Array:
+    """*operand* shifted or summed back the way *node* says, a vacated row of a shift *fill*."""
+    by = _partition(node.partition, ctx)
+    amount = _amount(_amount_of(node), ctx)
+    if isinstance(node, ms.Translate):
+        return operators.shift(
+            operand, over=node.along, offset=amount, wrap=node.wrap, fill=fill, by=by
+        )
+    return operators.sum_back(
+        operand, over=node.along, within=amount, wrap=node.wrap, by=by
+    )
+
+
+def _amount_of(node: ms.Translate | ms.WindowSum) -> int | str:
+    return node.offset if isinstance(node, ms.Translate) else node.width
+
+
+def _partition(partition: ms.Partition | None, ctx: Context) -> xr.DataArray | None:
+    """The groups a windowed operator stays inside, named for the dimension its group column is over."""
+    return None if partition is None else groups_of(partition, ctx)
+
+
+def refuse_holes(
+    entry: str,
+    nodes: Sequence[ms.Expression],
+    ctx: Context,
+    rows: xr.DataArray | None = None,
+) -> None:
+    """
+    Refuse a missing row that ``missing:`` reads as ``refused`` and a row of *nodes* reads.
+
+    *nodes* are read together, as the sides of a comparison: a row exists
+    where *rows* keeps it, every row when not given, and none of *nodes* is
+    absent there. A hole is read where it reaches such a row through the
+    operators that move and gather data on the way, unless a term it meets
+    is absent there: a masked variable or an ``absent`` parameter row takes
+    the hole's term with it, as in :func:`evaluate`. A condition never reads
+    a row: a missing row compares as false there, whatever its ``missing:``.
+    Outside a parameter's ``where:`` it is absent, so no row there is missing.
+    """
+    live = xr.DataArray(True) if rows is None else rows
+    for name in sorted(_read_parameters(nodes)):
+        present = ctx.parameter(name).present
+        declared = ctx.program.parameters[name]
+        if "refused" not in declared.readings or bool(present.all()):
+            continue
+        holes = ~present & admitted(name, ctx) & reading(declared, ctx.tables).refused
+        found = _read_holes(holes, functools.partial(_reads, nodes, name, live, ctx))
+        if bool(found.any()):
+            raise SpecDataError(
+                f"{entry} reads parameter '{name}' at "
+                f"{first_coordinates(found, 3, ctx.tuples)}, "
+                f"where it has no row and missing: reads it as refused. A refused row "
+                f"needs data wherever a declaration reads it.\n"
+                f"  Supply the row, mask the coordinate out with a where:, or say what a "
+                f"missing row means with missing:."
+            )
+
+
+def _reads(
+    nodes: Sequence[ms.Expression],
+    name: str,
+    live: xr.DataArray,
+    ctx: Context,
+    holes: xr.DataArray,
+) -> bool:
+    """Whether a row of *nodes* that *live* keeps reads one of *holes* of parameter *name*."""
+    marks = functools.reduce(operator.add, (_marks(n, name, holes, ctx) for n in nodes))
+    return bool(((marks > 0) & live).any())
+
+
+def _read_parameters(nodes: Sequence[ms.Expression]) -> set[str]:
+    """Every parameter *nodes* read, the ones naming a shift or window amount included."""
+    amounts = (
+        _amount_of(node)
+        for node in ms.walk(*nodes)
+        if isinstance(node, ms.Translate | ms.WindowSum)
+    )
+    return set(ms.parameters_of(*nodes)) | {a for a in amounts if isinstance(a, str)}
+
+
+def _read_holes(
+    holes: xr.DataArray, reads: Callable[[xr.DataArray], bool], n: int = 3
+) -> xr.DataArray:
+    """The first *n* of *holes* that *reads* finds read, found by halving the candidates."""
+    found: list[int] = []
+    pending = [np.flatnonzero(holes.values)]
+    while pending and len(found) < n:
+        positions = pending.pop()
+        if not reads(_only(holes, positions)):
+            continue
+        if len(positions) == 1:
+            found.append(int(positions[0]))
+            continue
+        half = len(positions) // 2
+        pending += [positions[half:], positions[:half]]
+    return _only(holes, found)
+
+
+def _only(holes: xr.DataArray, positions: Sequence[int] | np.ndarray) -> xr.DataArray:
+    picked = np.zeros(holes.size, dtype=bool)
+    picked[positions] = True
+    return holes.copy(data=picked.reshape(holes.shape))
+
+
+def _marks(
+    node: ms.Expression, name: str, holes: xr.DataArray, ctx: Context
+) -> xr.DataArray:
+    """
+    Where *node* reads one of *holes*, the missing rows of parameter *name*:
+    positive there, zero elsewhere, NaN where *node* is absent.
+
+    Absence spreads as it does in :func:`evaluate`: through every arithmetic
+    operator, a shift and a lookup, but not out of a sum or a window. A case
+    reads its value inside its region only. A parameter amount reads its own
+    row at every row the operator gives.
+    """
+
+    def of(operand: ms.Expression) -> xr.DataArray:
+        return _marks(operand, name, holes, ctx)
+
+    if isinstance(node, ms.ParameterReference):
+        return _parameter_marks(node, name, holes, ctx)
+    if isinstance(node, ms.VariableReference):
+        labels = ctx.model.variables[ctx.rename(node.name)].labels
+        zeros = xr.zeros_like(labels, dtype=float)
+        if ctx.program.variables[node.name].missing != "absent":
+            return zeros
+        return zeros.where(labels != -1)
+    if isinstance(node, ms.Constant | ms.Dual):
+        return _zeros(node, ctx)
+    if isinstance(node, ms.ExpressionReference):
+        return of(node.body)
+    if isinstance(node, ms.Negate):
+        return of(node.operand)
+    if isinstance(node, _Binary):
+        left, right = (of(operand) for operand in _operands(node))
+        return left + right
+    if isinstance(node, ms.Sum):
+        return cast(xr.DataArray, _sum(node, ctx, lambda o: of(o).fillna(0.0)))
+    if isinstance(node, ms.Join):
+        marks = cast(xr.DataArray, looked_up(of(node.operand), node.columns, ctx))
+        return marks if node.fill is None else marks.fillna(0.0)
+    if isinstance(node, ms.Translate | ms.WindowSum):
+        operand = of(node.operand)
+        if isinstance(node, ms.WindowSum):
+            operand = operand.fillna(0.0)
+        fill = None if isinstance(node, ms.Translate) and node.fill is None else 0.0
+        moved = cast(xr.DataArray, _moved(node, operand, ctx, fill))
+        amount = _amount_marks(node, name, holes, ctx)
+        return (moved.fillna(0.0) + amount).where(moved.notnull() | (amount > 0))
+    if isinstance(node, ms.Cases):
+        regions = (
+            of(region.value).where(evaluate_where(region.when, ctx), 0.0)
+            for region in node.regions
+        )
+        return functools.reduce(operator.add, regions)
+    assert_never(node)
+
+
+def _parameter_marks(
+    node: ms.ParameterReference, name: str, holes: xr.DataArray, ctx: Context
+) -> xr.DataArray:
+    """*holes* on parameter *name*, NaN where a parameter is absent: a missing ``absent`` row, or outside its ``where:``."""
+    declared = ctx.program.parameters[node.name]
+    if node.name == name:
+        return holes.astype(float).where(admitted(name, ctx))
+    if "absent" not in declared.readings and declared.where is None:
+        return _zeros(node, ctx)
+    present = ctx.parameter(node.name).present
+    absent = reading(declared, ctx.tables).absent
+    exists = admitted(node.name, ctx) & (present | ~absent)
+    return xr.zeros_like(present, dtype=float).where(exists)
+
+
+def _zeros(node: ms.Expression, ctx: Context) -> xr.DataArray:
+    return xr.DataArray(
+        np.zeros([len(ctx.coords[d]) for d in node.dims]),
+        coords={d: ctx.coords[d] for d in node.dims},
+        dims=node.dims,
+    )
+
+
+def _amount_marks(
+    node: ms.Translate | ms.WindowSum, name: str, holes: xr.DataArray, ctx: Context
+) -> xr.DataArray:
+    """The marks a parameter amount leaves on the rows it gives, read per group under its partition."""
+    if _amount_of(node) != name:
+        return xr.DataArray(0.0)
+    marks = holes.astype(float)
+    by = _partition(node.partition, ctx)
+    if by is None:
+        return marks
+    return cast(xr.DataArray, operators.per_group(marks, by)).fillna(0.0)

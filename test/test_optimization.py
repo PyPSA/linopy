@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -17,7 +18,7 @@ import pytest
 import xarray as xr
 from xarray.testing import assert_allclose, assert_equal
 
-from linopy import GREATER_EQUAL, LESS_EQUAL, Model, solvers
+from linopy import GREATER_EQUAL, LESS_EQUAL, Model, Variable, solvers
 from linopy.common import to_path
 from linopy.expressions import LinearExpression
 from linopy.solver_capabilities import (
@@ -119,7 +120,7 @@ def model_anonymous_constraint() -> Model:
 
 @pytest.fixture
 def model_chunked() -> Model:
-    m = Model(chunk="auto")
+    m = Model(chunk="auto", sparse=False)
 
     x = m.add_variables(name="x")
     y = m.add_variables(name="y")
@@ -182,21 +183,6 @@ def model_with_duplicated_variables() -> Model:
 
     m.add_constraints(x + x, GREATER_EQUAL, 10)
     m.objective = 1 * x
-
-    return m
-
-
-@pytest.fixture
-def model_with_non_aligned_variables() -> Model:
-    m = Model()
-
-    lower = pd.Series(0, range(10))
-    x = m.add_variables(lower=lower, coords=[lower.index], name="x")
-    lower = pd.Series(0, range(8))
-    y = m.add_variables(lower=lower, coords=[lower.index], name="y")
-
-    m.add_constraints(x + y, GREATER_EQUAL, 10.5)
-    m.objective = 1 * x + 0.5 * y
 
     return m
 
@@ -307,10 +293,10 @@ def modified_model() -> Model:
     x = m.add_variables(coords=[lower.index], name="x", binary=True)
     y = m.add_variables(lower, name="y")
 
-    c = m.add_constraints(x + y, GREATER_EQUAL, 10, freeze=False)
+    c = m.add_constraints(x + y, GREATER_EQUAL, 10)
 
-    y.lower = 9
-    c.lhs = 2 * x + y
+    y.update(lower=9)
+    c.update(lhs=2 * x + y)
     m.objective = 2 * x + y
 
     return m
@@ -501,6 +487,18 @@ def test_mock_solve(model_maximization: Model) -> None:
     assert (x_solution == 0).all()
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_solve_sanitize_zeros_warns_and_keeps_terms(value: bool) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_constraints(1e-11 * x >= 0, name="tiny")
+    m.add_objective(x)
+
+    with pytest.warns(FutureWarning, match="`sanitize_zeros` is no longer supported"):
+        m.solve(mock_solve=True, sanitize_zeros=value)
+    assert m.constraints["tiny"].coeffs.item() == 1e-11
+
+
 @pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS is not installed")
 def test_mock_solve_clears_existing_solver_state(model: Model) -> None:
     status, condition = model.solve(solver_name="highs", io_api="direct")
@@ -619,39 +617,8 @@ def test_duplicated_variables(
     assert all(np.isclose(model_with_duplicated_variables.solution["x"], 5, rtol=tol))
 
 
-@pytest.mark.legacy
-@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_non_aligned_variables(
-    model_with_non_aligned_variables: Model,
-    solver: str,
-    io_api: str,
-    explicit_coordinate_names: bool,
-) -> None:
-    """
-    Legacy-only: var+var on the same dim with different coords (see
-    convention.md §8). Under v1, the model construction itself raises.
-    """
-    status, condition = model_with_non_aligned_variables.solve(
-        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
-    )
-    assert status == "ok"
-
-    tol = GPU_SOL_TOL if solver in gpu_solvers else CPU_SOL_TOL
-
-    with pytest.warns(UserWarning):
-        assert np.isclose(
-            model_with_non_aligned_variables.solution["x"][0], 0, rtol=tol
-        )
-        assert np.isclose(
-            model_with_non_aligned_variables.solution["x"][-1], 10.5, rtol=tol
-        )
-        assert np.isclose(
-            model_with_non_aligned_variables.solution["y"][0], 10.5, rtol=tol
-        )
-        assert np.isnan(model_with_non_aligned_variables.solution["y"][-1])
-
-        for dtype in model_with_non_aligned_variables.solution.dtypes.values():
-            assert np.issubdtype(dtype, np.floating)
+def _problem_name(io_api: str) -> str:
+    return "problem.mps" if io_api == "mps" else "problem.lp"
 
 
 @pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
@@ -667,7 +634,7 @@ def test_set_files(
             solver,
             io_api=io_api,
             explicit_coordinate_names=explicit_coordinate_names,
-            problem_fn=tmp_path / "problem.lp",
+            problem_fn=tmp_path / _problem_name(io_api),
             solution_fn=tmp_path / "solution.sol",
             log_fn=tmp_path / "logging.log",
             keep_files=False,
@@ -688,14 +655,14 @@ def test_set_files_and_keep_files(
             solver,
             io_api=io_api,
             explicit_coordinate_names=explicit_coordinate_names,
-            problem_fn=tmp_path / "problem.lp",
+            problem_fn=tmp_path / _problem_name(io_api),
             solution_fn=tmp_path / "solution.sol",
             log_fn=tmp_path / "logging.log",
             keep_files=True,
         )
         assert status == "ok"
         if io_api != "direct" and solver != "xpress":
-            assert (tmp_path / "problem.lp").exists()
+            assert (tmp_path / _problem_name(io_api)).exists()
             assert (tmp_path / "solution.sol").exists()
         assert (tmp_path / "logging.log").exists()
 
@@ -720,9 +687,6 @@ def test_infeasible_model(
     assert "infeasible" in condition
 
     if solver in ["gurobi", "xpress", "highs"]:
-        # ignore deprecated warning
-        with pytest.warns(DeprecationWarning):
-            model.compute_set_of_infeasible_constraints()
         model.compute_infeasibilities()
         formatted = model.format_infeasibilities()
         assert isinstance(formatted, str)
@@ -730,6 +694,66 @@ def test_infeasible_model(
     else:
         with pytest.raises((NotImplementedError, ImportError)):
             model.compute_infeasibilities()
+
+
+EMPTY_ROWS: dict[str, Callable[[Variable], Any]] = {
+    "zero-times-x": lambda x: 0 * x >= 5,
+    "zero-coeff": lambda x: xr.DataArray([0, 1], coords=[x.indexes["i"]]) * x >= 5,
+    "constant": lambda x: LinearExpression(12, x.model) == 13,
+    "all-absent-sum": lambda x: (
+        x.where(xr.DataArray([False, True], coords=[x.indexes["i"]])).sum("j") >= 5
+    ),
+}
+
+
+def add_empty_row(m: Model, case: str) -> Variable:
+    coords = [pd.RangeIndex(2, name="i"), pd.RangeIndex(2, name="j")]
+    x = m.add_variables(lower=0, upper=10, coords=coords, name="x")
+    m.add_constraints(EMPTY_ROWS[case](x), name="con")
+    m.add_objective(x.sum())
+    return x
+
+
+@pytest.mark.parametrize("case", EMPTY_ROWS)
+@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
+def test_empty_row_that_cannot_hold_makes_the_model_infeasible(
+    case: str, solver: str, io_api: str, explicit_coordinate_names: bool
+) -> None:
+    m = Model()
+    add_empty_row(m, case)
+    status, condition = m.solve(
+        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
+    )
+    assert status == "warning"
+    assert "infeasible" in condition
+
+
+@pytest.mark.skipif("highs" not in direct_solvers, reason="highspy not installed")
+def test_empty_row_that_cannot_hold_makes_a_sparse_model_infeasible() -> None:
+    m = Model(sparse=True)
+    add_empty_row(m, "all-absent-sum")
+    assert m.solve("highs", io_api="direct") == ("warning", "infeasible")
+
+
+@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
+def test_empty_row_that_holds_reaches_the_solver(
+    solver: str, io_api: str, explicit_coordinate_names: bool
+) -> None:
+    m = Model()
+    i = pd.RangeIndex(2, name="i")
+    x = m.add_variables(lower=0, upper=10, coords=[i], name="x")
+    rhs = xr.DataArray([-5, 5], coords=[i])
+    m.add_constraints(xr.DataArray([0, 1], coords=[i]) * x >= rhs, name="con")
+    m.add_objective(x.sum())
+
+    status, _ = m.solve(
+        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
+    )
+
+    assert status == "ok"
+    assert m.ncons == 2
+    np.testing.assert_allclose(x.solution, [0, 5])
+    assert m.constraints["con"].dual[0] == pytest.approx(0, abs=1e-6)
 
 
 @pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
@@ -854,6 +878,25 @@ def test_milp_model(
         report = milp_model.solver.report
         assert report is not None
         assert report.dual_bound is not None
+
+
+@pytest.mark.parametrize(
+    "solver,io_api,explicit_coordinate_names",
+    [p for p in params if p[0] not in ["mindopt"]],
+)
+def test_infeasible_milp_model(
+    milp_model: Model, solver: str, io_api: str, explicit_coordinate_names: bool
+) -> None:
+    if solver not in feasible_mip_solvers:
+        pytest.skip(f"{solver} does not support MIP")
+
+    milp_model.add_constraints(milp_model.variables["x"] <= -1)
+
+    status, condition = milp_model.solve(
+        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
+    )
+    assert status == "warning"
+    assert "infeasible" in condition
 
 
 @pytest.mark.parametrize(
@@ -1018,55 +1061,23 @@ def test_modified_model(
     assert (modified_model.solution.y == 10).all()
 
 
-@pytest.mark.legacy
 @pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_masked_variable_model(
+def test_masked_variable_model_drops_constraint(
     masked_variable_model: Model,
     solver: str,
     io_api: str,
     explicit_coordinate_names: bool,
 ) -> None:
     """
-    Legacy-only: asserts that ``x + y >= 10`` with ``y`` masked still
-    binds ``x >= 10`` at the masked slots — which only works because
-    legacy collapses the absent ``y`` to 0. Under v1 §6 the absence in
-    ``y`` propagates into the constraint and the constraint is dropped
-    at the masked slots, so ``x`` is free to be 0 there. The v1 way to
-    express the legacy intent is ``x + y.fillna(0) >= 10``.
-    """
-    masked_variable_model.solve(
-        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
-    )
-    x = masked_variable_model.variables.x
-    y = masked_variable_model.variables.y
-    assert y.solution[-2:].isnull().all()
-    assert y.solution[:-2].notnull().all()
-    assert x.solution.notnull().all()
-    tol = GPU_SOL_TOL if solver in gpu_solvers else CPU_SOL_TOL
-    assert (np.isclose(x.solution[-2:], 10, rtol=tol)).all()
-    # Squeeze in solution getter for expressions with masked variables
-    assert_equal(x.add(y).solution, x.solution + y.solution.fillna(0))
-
-
-@pytest.mark.v1
-@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_masked_variable_model_v1_drops_constraint(
-    masked_variable_model: Model,
-    solver: str,
-    io_api: str,
-    explicit_coordinate_names: bool,
-) -> None:
-    """
-    v1 counterpart of ``test_masked_variable_model``. Under §6 the
-    absence of ``y`` at the last two slots propagates into ``x + y``
+    Under §6 the absence of ``y`` at the last two slots propagates into ``x + y``
     and from there into the constraint, so the constraint drops at
     those slots — ``x`` is no longer pinned to 10 there and the
     objective ``2x + y`` drives it to 0 where it's still bound.
 
     Pin two things together:
     1. Model structure: con0 is masked at the absent slots (its label
-       is -1, no row emitted to the solver). This is the v1 invariant
-       that distinguishes us from legacy and is solver-independent.
+       is -1, no row emitted to the solver). This invariant is
+       solver-independent.
     2. Solver outcome on the bound slots: ``x[:8]`` solves to 0 (the
        constraint binds via ``y[:8] = 10``). ``x[-2:]`` is solver-
        dependent — some solvers presolve away free variables and the
@@ -1086,17 +1097,15 @@ def test_masked_variable_model_v1_drops_constraint(
     assert (np.isclose(x.solution[:-2], 0, atol=tol)).all()
 
 
-@pytest.mark.v1
 @pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_masked_variable_model_v1_fillna_binds(
+def test_masked_variable_model_fillna_binds(
     solver: str,
     io_api: str,
     explicit_coordinate_names: bool,
 ) -> None:
     """
-    §7 escape hatch under v1: ``x + y.fillna(0) >= 10`` revives the
-    masked slots as a present zero, so the constraint binds and the
-    legacy outcome (``x[-2:] == 10``) is recovered. The placement of
+    §7 escape hatch: ``x + y.fillna(0) >= 10`` revives the masked
+    slots as a present zero, so the constraint binds and ``x[-2:] == 10``. The placement of
     ``fillna`` is the caller's explicit statement of intent.
     """
     m = Model()
@@ -1110,6 +1119,27 @@ def test_masked_variable_model_v1_fillna_binds(
     m.solve(solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names)
     tol = GPU_SOL_TOL if solver in gpu_solvers else CPU_SOL_TOL
     assert (np.isclose(m.variables.x.solution[-2:], 10, rtol=tol)).all()
+
+
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
+def test_objective_without_live_terms(
+    solver: str,
+    io_api: str,
+    explicit_coordinate_names: bool,
+    masked: bool,
+) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, upper=1, name="x")
+    z = m.add_variables(lower=0, coords=[range(2)], mask=pd.Series([False, False]))
+    m.add_constraints(x >= 1)
+    m.add_objective(z.sum() if masked else 0 * x)
+    status, _ = m.solve(
+        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
+    )
+    assert status == "ok"
+    assert np.isclose(m.objective.value or 0, 0)
+    assert np.isclose(x.solution.item(), 1)
 
 
 @pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
@@ -1370,75 +1400,6 @@ def test_solver_classes_direct(
     elif not solver_supports(solver, SolverFeature.DIRECT_API):
         with pytest.raises(NotImplementedError):
             solver_.solve_problem(model=model)
-
-
-@pytest.fixture
-def auto_mask_variable_model() -> Model:
-    """Model with auto_mask=True and NaN in variable bounds."""
-    m = Model(auto_mask=True)
-
-    x = m.add_variables(lower=0, coords=[range(10)], name="x")
-    lower = pd.Series([0.0] * 8 + [np.nan, np.nan], range(10))
-    y = m.add_variables(lower=lower, name="y")  # NaN bounds auto-masked
-
-    m.add_constraints(x + y, GREATER_EQUAL, 10)
-    m.add_constraints(y, GREATER_EQUAL, 0)
-    m.add_objective(2 * x + y)
-    return m
-
-
-@pytest.fixture
-def auto_mask_constraint_model() -> Model:
-    """Model with auto_mask=True and NaN in constraint RHS."""
-    m = Model(auto_mask=True)
-
-    x = m.add_variables(lower=0, coords=[range(10)], name="x")
-    y = m.add_variables(lower=0, coords=[range(10)], name="y")
-
-    rhs = pd.Series([10.0] * 8 + [np.nan, np.nan], range(10))
-    m.add_constraints(x + y, GREATER_EQUAL, rhs)  # NaN rhs auto-masked
-    m.add_constraints(x + y, GREATER_EQUAL, 5)
-
-    m.add_objective(2 * x + y)
-    return m
-
-
-@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_auto_mask_variable_model(
-    auto_mask_variable_model: Model,
-    solver: str,
-    io_api: str,
-    explicit_coordinate_names: bool,
-) -> None:
-    """Test that auto_mask=True correctly masks variables with NaN bounds."""
-    auto_mask_variable_model.solve(
-        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
-    )
-    y = auto_mask_variable_model.variables.y
-    # Same assertions as test_masked_variable_model
-    assert y.solution[-2:].isnull().all()
-    assert y.solution[:-2].notnull().all()
-
-
-@pytest.mark.legacy
-@pytest.mark.parametrize("solver,io_api,explicit_coordinate_names", params)
-def test_auto_mask_constraint_model(
-    auto_mask_constraint_model: Model,
-    solver: str,
-    io_api: str,
-    explicit_coordinate_names: bool,
-) -> None:
-    """
-    Test that auto_mask=True correctly masks constraints with NaN RHS.
-
-    Legacy-only: v1 forbids NaN constraint RHS (see convention.md §5/§12).
-    """
-    auto_mask_constraint_model.solve(
-        solver, io_api=io_api, explicit_coordinate_names=explicit_coordinate_names
-    )
-    # Same assertions as test_masked_constraint_model
-    assert (auto_mask_constraint_model.solution.y[:-2] == 10).all()
-    assert (auto_mask_constraint_model.solution.y[-2:] == 5).all()
 
 
 # def init_model_large():

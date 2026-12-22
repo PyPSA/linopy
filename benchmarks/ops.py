@@ -30,6 +30,7 @@ import pandas as pd
 import xarray as xr
 
 import linopy
+from benchmarks.registry import new_model
 
 # --- size profiles ----------------------------------------------------------
 
@@ -64,7 +65,7 @@ def _coords(dims: tuple[str, ...], shape: tuple[int, ...]) -> dict[str, pd.Index
 
 def var(profile: Profile, name: str = "x") -> linopy.Variable:
     """A variable spanning the profile's dimensions."""
-    m = linopy.Model()
+    m = new_model()
     return m.add_variables(
         coords=list(_coords(profile.dims, profile.shape).values()),
         dims=list(profile.dims),
@@ -92,7 +93,7 @@ def extra_array(_: Profile) -> xr.DataArray:
 
 def extra_var(profile: Profile, name: str = "z") -> linopy.Variable:
     """A variable on a *new* dim — for var+var broadcast."""
-    m = linopy.Model()
+    m = new_model()
     return m.add_variables(
         coords=[pd.RangeIndex(EXTRA_LEN, name=EXTRA_DIM)], dims=[EXTRA_DIM], name=name
     )

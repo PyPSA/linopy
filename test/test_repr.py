@@ -37,11 +37,12 @@ f_mask[:3] = False
 f = m.add_variables(0, upper[5:], name="f", mask=f_mask)
 
 
-multiindex = pd.MultiIndex.from_product(
-    [list("asdfhjkg"), list("asdfghj")], names=["level_0", "level_1"]
+levels = pd.MultiIndex.from_product([list("asdfhjkg"), list("asdfghj")])
+g = m.add_variables(coords=[pd.RangeIndex(len(levels), name="multi")], name="g")
+g = g.assign_coords(
+    level_0=("multi", levels.get_level_values(0)),
+    level_1=("multi", levels.get_level_values(1)),
 )
-multiindex.name = "multi"
-g = m.add_variables(coords=[multiindex], name="g")
 
 # create linear expression for each variable
 lu = 1 * u
@@ -184,6 +185,21 @@ def test_print_options(obj: Variable | LinearExpression | Constraint) -> None:
     obj.print(display_max_rows=20)
 
 
+def test_truncated_expression_repr_prints_constant_once() -> None:
+    expr = (np.arange(1, 11) * x).sum() + 5
+    assert repr(expr).splitlines()[-1] == (
+        "+1 x[0] + 2 x[1] + 3 x[2] ... +8 x[7] + 9 x[8] + 10 x[9] + 5"
+    )
+
+
+def test_truncated_quadratic_expression_repr_shows_last_terms() -> None:
+    expr = (np.arange(1, 11) * x * a).sum()
+    assert repr(expr).splitlines()[-1] == (
+        "+1 x[0] a[0] + 2 x[1] a[1] + 3 x[2] a[2] ... "
+        "+8 x[7] a[7] + 9 x[8] a[8] + 10 x[9] a[9]"
+    )
+
+
 def test_format_labels() -> None:
     assert m.variables.format_labels([1, 2, 3])
     assert m.constraints.format_labels([1, 2, 3])
@@ -208,7 +224,7 @@ def test_repr_with_transposed_dataset_dim_order() -> None:
     labels = np.tile(x.labels.values, (2, 1))[..., None]
     ds = xr.Dataset(
         {
-            "coeffs": (dims, np.ones(labels.shape)),
+            "coeffs": (dims, np.ones(labels.shape, dtype=int)),
             "vars": (dims, labels),
             "const": (dims[:2], np.zeros(labels.shape[:2])),
         },
@@ -220,3 +236,44 @@ def test_repr_with_transposed_dataset_dim_order() -> None:
     assert expr.coord_sizes == {"dim_1": 2, "dim_0": 10}
     assert repr(expr).startswith("LinearExpression [dim_1: 2, dim_0: 10]:")
     repr(expr >= 0)
+
+
+def test_repr_shows_annotating_aux_coord_next_to_index() -> None:
+    # vectorised selection leaves a non-unique ``week`` aux coord along ``day``
+    m = Model()
+    x = m.add_variables(name="x", coords={"day": range(14)})
+    peak = m.add_variables(name="peak", coords={"week": ["week1", "week2"]})
+    day_to_week = xr.DataArray(
+        ["week1" if i <= 6 else "week2" for i in range(14)],
+        coords={"day": range(14)},
+    )
+    peak_of_day = peak.sel(week=day_to_week, drop=True)
+    assert "week" in peak_of_day.coords
+
+    con = m.add_constraints(x <= peak_of_day, name="c")
+    for obj in (peak_of_day, x - peak_of_day, con):
+        lines = repr(obj).splitlines()
+        assert "day (aux: week): 14" in lines[0]
+        assert lines[2].startswith("[0 (week1)]:")
+        assert lines[-1].startswith("[13 (week2)]:")
+    assert "x[13]" in repr(con).splitlines()[-1]
+    assert "peak[week2]" in repr(con).splitlines()[-1]
+
+
+def test_repr_shows_annotating_aux_coord_beside_other_dims() -> None:
+    m = Model()
+    x = m.add_variables(
+        name="x", coords={"day": range(2), "node": ["n1", "n2"]}
+    ).assign_coords(week=("day", ["w1", "w1"]))
+    lines = repr(x).splitlines()
+    assert lines[0] == "Variable (day (aux: week): 2, node: 2)"
+    assert lines[2].startswith("[0 (w1), n1]: x[0, n1]")
+
+
+def test_repr_term_labels_ignore_non_unique_aux_coord() -> None:
+    m = Model()
+    x = m.add_variables(name="x", coords={"day": range(4)})
+    x.data.coords["week"] = ("day", ["w1", "w1", "w2", "w2"])
+    con = m.add_constraints(x.sum() >= 0, name="c")
+    assert "x[3]" in repr(con)
+    assert "x[w2]" not in repr(con)

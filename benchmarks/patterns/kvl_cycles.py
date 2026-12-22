@@ -18,7 +18,7 @@ import pandas as pd
 import xarray as xr
 
 import linopy
-from benchmarks.registry import SEVERITIES, BenchSpec, register_pattern
+from benchmarks.registry import SEVERITIES, BenchSpec, new_model, register_pattern
 
 N_BRANCH = 300
 N_CYCLE = 100
@@ -54,7 +54,7 @@ def build_kvl_cycles(severity: int) -> linopy.Model:
     cycles = pd.RangeIndex(N_CYCLE, name="cycle")
     time = pd.RangeIndex(N_TIME, name="time")
 
-    m = linopy.Model()
+    m = new_model()
     flow = m.add_variables(lower=-100, upper=100, coords=[time, branches], name="flow")
     cycle_matrix = _cycle_matrix(severity, branches, cycles)
     kvl = (flow * cycle_matrix).sum("branch")

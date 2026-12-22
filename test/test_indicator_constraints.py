@@ -7,12 +7,12 @@ import pandas as pd
 import pytest
 
 import linopy
-from linopy import Model, available_solvers
-from linopy.constraints import Constraint, CSRConstraint
+from linopy import Constraint, Model, SolverFeature, available_solvers, licensed_solvers
+from linopy.solver_capabilities import solver_supports
 from linopy.variables import Variable
 
 requires_gurobi = pytest.mark.skipif(
-    "gurobi" not in available_solvers, reason="Gurobi not installed"
+    "gurobi" not in licensed_solvers, reason="Gurobi not installed"
 )
 
 
@@ -184,18 +184,13 @@ class TestContainer:
     def test_regular_constraint_has_no_indicator_fields(
         self, mbx: tuple[Model, Variable, Variable]
     ) -> None:
-        """Regular constraints report no indicator metadata, frozen or not."""
+        """Regular constraints report no indicator metadata, sparse or not."""
         m, _, x = mbx
-        m.add_constraints(x <= 5, name="c")
-        con = m.constraints["c"]
-        assert not con.is_indicator
-        assert con.binary_var is None
-        assert con.binary_val is None
-
-        frozen = con.freeze()
-        assert not frozen.is_indicator
-        assert frozen.binary_var is None
-        assert frozen.binary_val is None
+        con = m.add_constraints(x <= 5, name="c")
+        for c in (con, con.to_sparse()):
+            assert not c.is_indicator
+            assert c.binary_var is None
+            assert c.binary_val is None
 
     def test_with_coords(
         self, coords_mbx: tuple[Model, Variable, Variable, pd.RangeIndex]
@@ -207,24 +202,20 @@ class TestContainer:
 
 
 class TestPersistence:
-    """Indicator metadata survives freeze, copy, and netCDF round-trips."""
+    """Indicator metadata survives store conversion, copy, and netCDF round-trips."""
 
-    def test_freeze_roundtrip(self, mbx: tuple[Model, Variable, Variable]) -> None:
-        """is_indicator and binary fields survive freeze and freeze->mutable."""
+    @pytest.mark.parametrize("to", ["to_sparse", "to_dense"])
+    def test_store_conversion_roundtrip(
+        self, mbx: tuple[Model, Variable, Variable], to: str
+    ) -> None:
+        """is_indicator and binary fields survive converting the lhs store."""
         m, b, x = mbx
-        m.add_indicator_constraints(b, 1, x, "<=", 5, name="ic0")
-
-        frozen = m.constraints["ic0"].freeze()
-        assert isinstance(frozen, CSRConstraint)
-        assert frozen.is_indicator
-        assert frozen.binary_var is not None
-        assert frozen.binary_val == 1
-
-        mutable = frozen.mutable()
-        assert isinstance(mutable, Constraint)
-        assert mutable.is_indicator
-        assert mutable.binary_var is not None
-        assert np.all(mutable.binary_val == 1)
+        con = m.add_indicator_constraints(b, 1, x, "<=", 5, name="ic0")
+        converted = getattr(con.to_sparse(), to)()
+        assert converted.lhs.is_sparse == (to == "to_sparse")
+        assert converted.is_indicator
+        assert converted.binary_var is not None
+        assert np.all(converted.binary_val == 1)
 
     def test_copy_preserves(self, mbx: tuple[Model, Variable, Variable]) -> None:
         """Model.copy preserves is_indicator and the binary fields."""
@@ -236,9 +227,7 @@ class TestPersistence:
         assert ic.binary_var is not None
         assert np.all(ic.binary_val == 1)
 
-    @pytest.mark.parametrize(
-        "sparse", [False, pytest.param(True, marks=pytest.mark.v1)]
-    )
+    @pytest.mark.parametrize("sparse", [False, True])
     def test_netcdf_roundtrip(self, tmp_path: Path, sparse: bool) -> None:
         """is_indicator and binary fields survive a netCDF round-trip."""
         m = Model(sparse=sparse)
@@ -255,7 +244,6 @@ class TestPersistence:
         assert ic.binary_var is not None
         assert np.all(ic.binary_val == 1)
 
-    @pytest.mark.v1
     def test_array_binval_roundtrip(self, tmp_path: Path) -> None:
         """A coords-based indicator has per-element binary_val that round-trips."""
         m = Model(sparse=True)
@@ -264,10 +252,10 @@ class TestPersistence:
         x = m.add_variables(coords=[idx], lower=0, upper=10, name="x")
         m.add_indicator_constraints(b, 1, x, "<=", 5, name="ic0")
 
-        frozen = m.constraints["ic0"]
-        assert isinstance(frozen, CSRConstraint)
-        assert isinstance(frozen.binary_val, np.ndarray) and frozen.binary_val.ndim == 1
-        assert "binary_val" in frozen.data
+        con = m.constraints["ic0"]
+        assert con.lhs.is_sparse
+        assert isinstance(con.binary_val, np.ndarray) and con.binary_val.ndim == 1
+        assert "binary_val" in con.data
 
         fn = tmp_path / "model.nc"
         m.to_netcdf(fn)
@@ -348,6 +336,15 @@ class TestLPFile:
         assert "s.t." in content
         assert "= 1 ->" in content
 
+    def test_mps_raises(
+        self, mbx: tuple[Model, Variable, Variable], tmp_path: Path
+    ) -> None:
+        """MPS export refuses indicators instead of dropping them."""
+        m, b, x = mbx
+        m.add_indicator_constraints(b, 1, x, "<=", 5, name="ic0")
+        with pytest.raises(NotImplementedError, match="Indicator constraints"):
+            m.to_file(tmp_path / "test.mps")
+
 
 class TestSolve:
     """Solving models with indicator constraints."""
@@ -385,6 +382,18 @@ class TestSolve:
         assert np.isclose(m.objective.value, expected, atol=1e-6)
 
     @requires_gurobi
+    @pytest.mark.parametrize("io_api", ["lp", "direct"])
+    def test_gurobi_enforces_empty_lhs(
+        self, mbx: tuple[Model, Variable, Variable], io_api: str
+    ) -> None:
+        """An active trigger on ``0 * x >= 5`` cannot hold, so b stays 0."""
+        m, b, x = mbx
+        m.add_indicator_constraints(b, 1, 0 * x, ">=", 5, name="ic0")
+        m.add_objective(-1 * b)
+        m.solve(solver_name="gurobi", io_api=io_api)
+        assert b.solution.item() == 0
+
+    @requires_gurobi
     def test_gurobi_multiple(self) -> None:
         """Multiple indicators combine: x <= min(10, 5) = 5."""
         m = Model()
@@ -399,6 +408,24 @@ class TestSolve:
         m.solve(solver_name="gurobi")
         assert m.objective.value is not None
         assert np.isclose(m.objective.value, 5, atol=1e-6)
+
+    @pytest.mark.parametrize(
+        "solver",
+        [
+            s
+            for s in licensed_solvers
+            if solver_supports(s, SolverFeature.INDICATOR_CONSTRAINTS)
+        ],
+    )
+    def test_mps_solve_raises(
+        self, mbx: tuple[Model, Variable, Variable], solver: str
+    ) -> None:
+        """Solving via MPS raises instead of ignoring the indicator."""
+        m, b, x = mbx
+        m.add_indicator_constraints(b, 1, x, "<=", 5, name="ic0")
+        m.add_objective(x, sense="max")
+        with pytest.raises(NotImplementedError, match="Indicator constraints"):
+            m.solve(solver_name=solver, io_api="mps")
 
     def test_unsupported_solver_raises(
         self, mbx: tuple[Model, Variable, Variable]

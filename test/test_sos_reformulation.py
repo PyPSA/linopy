@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from linopy import Model, Variable, available_solvers
+from linopy import Model, Variable, licensed_solvers
 from linopy.constants import SOS_TYPE_ATTR
 from linopy.remote import RemoteHandler
 from linopy.sos_reformulation import (
@@ -165,8 +165,7 @@ class TestSOS2Reformulation:
 
         # Check auxiliary variables and constraints were added
         assert "_test_x_z" in m.variables
-        assert "_test_x_upper_first" in m.constraints
-        assert "_test_x_upper_last" in m.constraints
+        assert "_test_x_upper" in m.constraints
         assert "_test_x_card" in m.constraints
 
         # Segment indicators should have n-1 elements
@@ -205,9 +204,47 @@ class TestSOS2Reformulation:
         reformulate_sos2(m, x, "_test_")
         m.remove_sos_constraints(x)
 
-        assert "_test_x_upper_first" in m.constraints
-        assert "_test_x_upper_mid" in m.constraints
-        assert "_test_x_upper_last" in m.constraints
+        upper = m.constraints["_test_x_upper"]
+        z = m.variables["_test_x_z"].labels.values
+        terms = [sorted(v for v in row if v != -1) for row in upper.vars.values]
+        assert terms == [
+            sorted([x.labels.values[0], z[0]]),
+            sorted([x.labels.values[1], z[0], z[1]]),
+            sorted([x.labels.values[2], z[1], z[2]]),
+            sorted([x.labels.values[3], z[2]]),
+        ], "each member is bounded by the segments on either side of it"
+
+    @pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
+    def test_sos2_masked_slots_per_set(self) -> None:
+        """
+        Active members around masked slots are adjacent, set by set (#1242).
+
+        ``sos_dim`` is the second dimension. Set ``a`` keeps only its first
+        and last slot, which are then adjacent; set ``b`` keeps one active
+        slot, which is free.
+        """
+        m = Model()
+        j = pd.Index(["a", "b"], name="j")
+        i = pd.Index([0, 1, 2, 3], name="i")
+        mask = xr.DataArray(
+            [[True, False, False, True], [False, False, True, False]],
+            coords=[j, i],
+        )
+        x = m.add_variables(lower=0, upper=1, coords=[j, i], mask=mask, name="x")
+        m.add_sos_constraints(x, sos_type=2, sos_dim="i")
+        coefs = xr.DataArray(
+            [[-2.0, 0.0, 0.0, -1.0], [0.0, 0.0, -2.0, 0.0]], coords=[j, i]
+        )
+        m.add_objective((x * coefs).sum())
+
+        m.solve("highs", reformulate_sos=True)
+
+        assert m.objective.value == pytest.approx(-5.0)
+        np.testing.assert_allclose(
+            x.solution.values,
+            [[1.0, np.nan, np.nan, 1.0], [np.nan, np.nan, 1.0, np.nan]],
+            atol=1e-6,
+        )
 
     def test_sos2_multidimensional(self) -> None:
         m = Model()
@@ -426,7 +463,7 @@ class TestApplyUndoSOSReformulation:
             m.to_netcdf(tmp_path / "m.nc")
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestSolverPathSOSCheck:
     """Solver._build() must raise on SOS-bearing model with non-SOS solver."""
 
@@ -443,7 +480,7 @@ class TestSolverPathSOSCheck:
             solvers.Solver.from_name("highs", m, io_api="lp")
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestSolveAutoUndoOnFailure:
     """Model.solve must auto-undo SOS reformulation when build/solve raises."""
 
@@ -475,7 +512,7 @@ class TestSolveAutoUndoOnFailure:
         m.solve(solver_name="highs", reformulate_sos=True)
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestSolveWithReformulation:
     """Tests for solving with SOS reformulation."""
 
@@ -485,13 +522,13 @@ class TestSolveWithReformulation:
             pytest.param(
                 "gurobi",
                 marks=pytest.mark.skipif(
-                    "gurobi" not in available_solvers, reason="Gurobi not installed"
+                    "gurobi" not in licensed_solvers, reason="Gurobi not installed"
                 ),
             ),
             pytest.param(
                 "highs",
                 marks=pytest.mark.skipif(
-                    "highs" not in available_solvers, reason="HiGHS not installed"
+                    "highs" not in licensed_solvers, reason="HiGHS not installed"
                 ),
             ),
         ],
@@ -651,7 +688,7 @@ class TestSolveWithReformulation:
                 assert abs(nonzero_indices[1] - nonzero_indices[0]) == 1
 
 
-@pytest.mark.skipif("gurobi" not in available_solvers, reason="Gurobi not installed")
+@pytest.mark.skipif("gurobi" not in licensed_solvers, reason="Gurobi not installed")
 class TestEquivalenceWithGurobi:
     """Tests comparing reformulated solutions with native Gurobi SOS."""
 
@@ -677,7 +714,7 @@ class TestEquivalenceWithGurobi:
         m2.add_sos_constraints(x2, sos_type=1, sos_dim="i")
         m2.add_objective(x2 * np.array([1, 2, 3]), sense="max")
 
-        if "highs" in available_solvers:
+        if "highs" in licensed_solvers:
             m2.solve(solver_name="highs", reformulate_sos=True)
             assert m1.objective.value is not None
             assert m2.objective.value is not None
@@ -705,7 +742,7 @@ class TestEquivalenceWithGurobi:
         m2.add_sos_constraints(x2, sos_type=2, sos_dim="i")
         m2.add_objective(x2 * np.array([1, 2, 3]), sense="max")
 
-        if "highs" in available_solvers:
+        if "highs" in licensed_solvers:
             m2.solve(solver_name="highs", reformulate_sos=True)
             assert m1.objective.value is not None
             assert m2.objective.value is not None
@@ -788,7 +825,7 @@ class TestEdgeCases:
         assert "big_m_upper" not in x.attrs
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestCustomBigM:
     """Tests for custom Big-M functionality."""
 
@@ -853,7 +890,7 @@ class TestCustomBigM:
         assert np.isclose(obj1, obj2, atol=1e-5)
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestNoSosConstraints:
     def test_reformulate_sos_true_with_no_sos(self) -> None:
         m = Model()
@@ -991,7 +1028,7 @@ class TestUndoReformulation:
         assert list(m.variables.sos) == ["x"]
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestUnsortedCoords:
     def test_sos2_unsorted_coords_matches_sorted(self) -> None:
         coeffs = np.array([1, 2, 3])
@@ -1032,7 +1069,7 @@ class TestUnsortedCoords:
         assert np.isclose(m.objective.value, 3, atol=1e-5)
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestAutoReformulation:
     """Tests for reformulate_sos='auto' functionality."""
 
@@ -1084,9 +1121,7 @@ class TestAutoReformulation:
         assert any("Reformulating SOS" in msg for msg in caplog.messages)
         assert not any("supports SOS natively" in msg for msg in caplog.messages)
 
-    @pytest.mark.skipif(
-        "gurobi" not in available_solvers, reason="Gurobi not installed"
-    )
+    @pytest.mark.skipif("gurobi" not in licensed_solvers, reason="Gurobi not installed")
     def test_auto_passes_through_native_sos_without_reformulation(self) -> None:
         import gurobipy
 
@@ -1172,7 +1207,7 @@ class TestResolveSOSReformulation:
             self._sos_model()._resolve_sos_reformulation(None, "auto")
 
 
-@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
 class TestRemoteBracket:
     """
     Model.solve(remote=...) must bracket SOS reformulation around the remote
@@ -1192,7 +1227,7 @@ class TestRemoteBracket:
         self, observed: dict[str, object], tmp_path: Path
     ) -> RemoteHandler:
         """
-        Non-OetcHandler stand-in with the SSH-shaped `solve_on_remote`.
+        Stand-in with the SSH-shaped `solve_on_remote`.
 
         Records whether the model arrives in reformulated form, then runs
         `model.to_netcdf(...)` and `read_netcdf(...)` (naturally — no

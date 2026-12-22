@@ -2,43 +2,17 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import pytest
 
-from benchmarks.registry import iter_params, spec_param_id
+from benchmarks.registry import LAYOUT, LAYOUTS, iter_params, spec_param_id
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     import linopy
     from benchmarks.registry import BenchSpec
-
-
-@pytest.fixture(autouse=True)
-def _bench_semantics() -> Iterator[None]:
-    """
-    Force the arithmetic semantics for the whole run from
-    ``LINOPY_BENCH_SEMANTICS`` (``legacy`` / ``v1``), restoring after.
-
-    The memory-report job runs the build twice — once at the default (legacy),
-    once with this set to ``v1`` — to A/B the v1 cost. Leaving it unset keeps the
-    default, so the node ids the legacy run and the CodSpeed run produce are
-    identical (``test_build[…]``, no suffix): CodSpeed keeps its per-id history
-    against master, and the two report JSONs line up under ``benchmem compare``.
-    """
-    import linopy
-
-    mode = os.environ.get("LINOPY_BENCH_SEMANTICS")
-    if not mode:
-        yield
-        return
-    old = linopy.options["semantics"]
-    linopy.options["semantics"] = mode
-    try:
-        yield
-    finally:
-        linopy.options["semantics"] = old
 
 
 # Test modules the CodSpeed instruments measure (edit to change coverage).
@@ -86,14 +60,50 @@ def pytest_collection_modifyitems(
             items[:] = [i for i in items if i.path.stem in CODSPEED_MODULES]
 
 
+def layouts(
+    argnames: tuple[str, ...],
+    rows: Sequence[tuple[object, ...]],
+    ids: Sequence[str],
+    fixed: Sequence[bool] | None = None,
+) -> pytest.MarkDecorator:
+    """
+    Parametrize ``rows`` on each layout in :data:`LAYOUTS`. A dense case keeps
+    the bare id, so it matches its CodSpeed baseline; a sparse case appends
+    ``-sparse``. A row marked ``fixed`` picks its own layout and runs once.
+    """
+    fixed = fixed or [False] * len(rows)
+    params = [
+        (row, case_id, layout)
+        for row, case_id, is_fixed in zip(rows, ids, fixed, strict=True)
+        for layout in LAYOUTS
+        if layout == "dense" or not is_fixed
+    ]
+    return pytest.mark.parametrize(
+        (*argnames, "layout"),
+        [(*row, layout) for row, _, layout in params],
+        ids=[i if layout == "dense" else f"{i}-{layout}" for _, i, layout in params],
+        indirect=["layout"],
+    )
+
+
 def cases(phase: str) -> pytest.MarkDecorator:
     """Parametrize a phase driver over every ``(spec, n)`` that phase runs."""
     params = iter_params(phase)
-    return pytest.mark.parametrize(
+    return layouts(
         ("spec", "n"),
         params,
-        ids=[spec_param_id(s.name, s.axis, v) for s, v in params],
+        [spec_param_id(s.name, s.axis, v) for s, v in params],
+        [s.fixed_layout for s, _ in params],
     )
+
+
+@pytest.fixture(autouse=True)
+def layout(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Build the case's models on its layout; a case without one runs dense."""
+    name = getattr(request, "param", "dense")
+    token = LAYOUT.set(name)
+    yield name
+    LAYOUT.reset(token)
 
 
 def require(spec: BenchSpec) -> None:

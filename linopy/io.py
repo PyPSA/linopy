@@ -11,18 +11,16 @@ import logging
 import shutil
 import time
 import warnings
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable, Hashable
 from importlib.metadata import version
 from io import BufferedWriter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import polars as pl
-import scipy.sparse
 import xarray as xr
 from tqdm import tqdm
 
@@ -31,32 +29,40 @@ from linopy.common import (
     sos_weights,
     to_polars,
 )
-from linopy.constants import CONCAT_DIM, FACTOR_DIM, SOS_DIM_ATTR, SOS_TYPE_ATTR
+from linopy.constants import SOS_DIM_ATTR, SOS_TYPE_ATTR
+from linopy.constraints import Constraint
+from linopy.matrices import _indicator_rows
 from linopy.objective import Objective, linear_part
 from linopy.scaling import constraint_scaling_lookup, variable_scaling_lookup
-
-Buffer = TypeVar("Buffer", np.ndarray, scipy.sparse.sparray)
+from linopy.semantics import warn_outside_linopy
+from linopy.store import Store
 
 if TYPE_CHECKING:
     from cuopt.linear_programming import DataModel as cuoptDataModel
     from cupdlpx import Model as cupdlpxModel
     from highspy.highs import Highs
 
+    from linopy.expressions import LinearExpression, QuadraticExpression
+    from linopy.matrices import Matrices
     from linopy.model import Model
+    from linopy.solvers import Printers, SosSet
     from linopy.variables import Variable
 
 
 logger = logging.getLogger(__name__)
 
 NETCDF_VERSION_ATTR = "_linopy_version"
+NETCDF_LAYOUT_ATTR = "_linopy_netcdf_layout"
+NETCDF_LAYOUT = 1
 EXPR_TYPE_ATTR = "_linopy_expr_type"
 CONTAINER_ORDER_ATTR = "_linopy_{}_order"
+TZ_ATTR = "_linopy_tz"
 
-
-ufunc_kwargs = dict(vectorize=True)
-concat_kwargs = dict(dim=CONCAT_DIM, coords="minimal")
 
 TQDM_COLOR = "#80bfff"
+
+# Lowest value HiGHS accepts for its option `small_matrix_value`.
+HIGHS_MIN_SMALL_MATRIX_VALUE = 1e-12
 
 
 name_sanitizer = str.maketrans("-+*^[] ", "_______")
@@ -119,23 +125,30 @@ def _lookup_positive_labels(lookup: np.ndarray, labels: np.ndarray) -> np.ndarra
     return values
 
 
+def _non_identity(lookup: np.ndarray) -> np.ndarray | None:
+    """Return the scaling lookup, or None if all factors are 1."""
+    return None if (lookup == 1).all() else lookup
+
+
 def _scale_objective_dataframe(
-    df: pl.DataFrame, variable_scaling: np.ndarray, objective_scaling: float
+    df: pl.DataFrame, variable_scaling: np.ndarray | None, objective_scaling: float
 ) -> pl.DataFrame:
     """Apply column scaling and row-like objective scaling to objective terms."""
     if df.is_empty():
         return df
 
-    if "vars" in df.columns:
-        scales = _lookup_positive_labels(variable_scaling, df["vars"].to_numpy())
-    else:
-        scale1 = _lookup_positive_labels(variable_scaling, df["vars1"].to_numpy())
-        scale2 = _lookup_positive_labels(variable_scaling, df["vars2"].to_numpy())
-        scales = scale1 * scale2
+    if variable_scaling is not None:
+        if "vars" in df.columns:
+            scales = _lookup_positive_labels(variable_scaling, df["vars"].to_numpy())
+        else:
+            scale1 = _lookup_positive_labels(variable_scaling, df["vars1"].to_numpy())
+            scale2 = _lookup_positive_labels(variable_scaling, df["vars2"].to_numpy())
+            scales = scale1 * scale2
+        df = df.with_columns(pl.col("coeffs") / pl.Series(scales))
 
-    return df.with_columns(
-        (pl.col("coeffs") / pl.Series(scales) * objective_scaling).alias("coeffs")
-    )
+    if objective_scaling != 1:
+        df = df.with_columns(pl.col("coeffs") * objective_scaling)
+    return df
 
 
 def _scale_bounds_dataframe(
@@ -154,19 +167,22 @@ def _scale_bounds_dataframe(
 
 def _scale_constraint_dataframe(
     df: pl.DataFrame,
-    variable_scaling: np.ndarray,
-    constraint_scaling: np.ndarray,
+    variable_scaling: np.ndarray | None,
+    constraint_scaling: np.ndarray | None,
 ) -> pl.DataFrame:
     """Divide by column scaling and multiply by row scaling."""
-    if df.is_empty():
-        return df
-    row_scales = _lookup_positive_labels(constraint_scaling, df["labels"].to_numpy())
-    var_scales = _lookup_positive_labels(variable_scaling, df["vars"].to_numpy())
-    row_scale_series = pl.Series(row_scales)
-    return df.with_columns(
-        (pl.col("coeffs") / pl.Series(var_scales) * row_scale_series).alias("coeffs"),
-        (pl.col("rhs") * row_scale_series).alias("rhs"),
-    )
+    if variable_scaling is not None:
+        var_scales = _lookup_positive_labels(variable_scaling, df["vars"].to_numpy())
+        df = df.with_columns(pl.col("coeffs") / pl.Series(var_scales))
+    if constraint_scaling is not None:
+        row_scales = _lookup_positive_labels(
+            constraint_scaling, df["labels"].to_numpy()
+        )
+        row_scale_series = pl.Series(row_scales)
+        df = df.with_columns(
+            pl.col("coeffs") * row_scale_series, pl.col("rhs") * row_scale_series
+        )
+    return df
 
 
 def format_coord(coord: str) -> str:
@@ -194,8 +210,8 @@ def get_printers_scalar(
 
         def _fmt_con(cons: Any) -> str:
             name, coord = m.constraints.get_label_position(cons)
-            name = clean_name(name)  # type: ignore
-            return f"{name}{format_coord(coord)}#{cons}"  # type: ignore
+            name = clean_name(name)
+            return f"{name}{format_coord(coord)}#{cons}"
 
         def print_variables(labels: np.ndarray) -> list[str]:
             return np.vectorize(_fmt_var)(labels).tolist()
@@ -228,8 +244,8 @@ def get_printers(
 
         def print_constraint(cons: Any) -> str:
             name, coord = m.constraints.get_label_position(cons)
-            name = clean_name(name)  # type: ignore
-            return f"{name}{format_coord(coord)}#{cons}"  # type: ignore
+            name = clean_name(name)
+            return f"{name}{format_coord(coord)}#{cons}"
 
         def print_variable_series(series: pl.Series) -> tuple[pl.Expr, pl.Series]:
             return pl.lit(" "), series.map_elements(
@@ -278,9 +294,20 @@ def objective_write_quadratic_terms(
     f.write(b"] / 2\n")
 
 
+def _zero_objective_term(m: Model) -> pl.DataFrame:
+    """
+    A zero-coefficient term on the first live variable.
+
+    LP readers such as GLPK reject an objective section without terms.
+    """
+    vars = m.variables.label_index.vlabels[:1]
+    return pl.DataFrame({"coeffs": np.zeros(len(vars)), "vars": vars})
+
+
 def objective_to_file(
     m: Model,
     f: BufferedWriter,
+    variable_scaling: np.ndarray | None,
     progress: bool = False,
     explicit_coordinate_names: bool = False,
 ) -> None:
@@ -293,14 +320,18 @@ def objective_to_file(
     print_variable, _ = get_printers(
         m, explicit_coordinate_names=explicit_coordinate_names
     )
-    variable_scaling = variable_scaling_lookup(m)
 
     sense = m.objective.sense
     f.write(f"{sense}\n\nobj:\n\n".encode())
+    if m.objective.expression.is_constant:
+        objective_write_linear_terms(f, _zero_objective_term(m), print_variable)
+        return
     df = m.objective.to_polars()
 
     if m.is_linear:
         df = _scale_objective_dataframe(df, variable_scaling, m.objective.scaling)
+        if df.is_empty():
+            df = _zero_objective_term(m)
         objective_write_linear_terms(f, df, print_variable)
 
     elif m.is_quadratic:
@@ -325,6 +356,7 @@ def _binary_has_nondefault_bounds(var: Variable) -> bool:
 def bounds_to_file(
     m: Model,
     f: BufferedWriter,
+    variable_scaling: np.ndarray | None,
     progress: bool = False,
     slice_size: int = 2_000_000,
     explicit_coordinate_names: bool = False,
@@ -348,7 +380,6 @@ def bounds_to_file(
     print_variable, _ = get_printers(
         m, explicit_coordinate_names=explicit_coordinate_names
     )
-    variable_scaling = variable_scaling_lookup(m)
 
     f.write(b"\n\nbounds\n\n")
     if progress:
@@ -362,7 +393,8 @@ def bounds_to_file(
         var = m.variables[name]
         for var_slice in var.iterate_slices(slice_size):
             df = var_slice.to_polars()
-            df = _scale_bounds_dataframe(df, variable_scaling)
+            if variable_scaling is not None:
+                df = _scale_bounds_dataframe(df, variable_scaling)
 
             columns = [
                 *signed_number(pl.col("lower")),
@@ -557,6 +589,7 @@ def sos_to_file(
 def indicator_constraints_to_file(
     m: Model,
     f: BufferedWriter,
+    variable_scaling: np.ndarray,
     explicit_coordinate_names: bool = False,
 ) -> None:
     """
@@ -574,44 +607,33 @@ def indicator_constraints_to_file(
     print_variable_scalar, _ = get_printers_scalar(
         m, explicit_coordinate_names=explicit_coordinate_names
     )
-    variable_scaling = variable_scaling_lookup(m)
 
     for con in m.constraints.indicator.data.values():
-        ic_data = con.data
-        labels_flat = ic_data.labels.values.flatten()
-        binary_var_flat = ic_data.binary_var.values.flatten()
-        binary_val_flat = np.broadcast_to(
-            ic_data.binary_val.values, labels_flat.shape
-        ).flatten()
-        coeffs_flat = ic_data.coeffs.values.reshape(len(labels_flat), -1)
-        vars_flat = ic_data.vars.values.reshape(len(labels_flat), -1)
-        sign_flat = np.broadcast_to(ic_data.sign.values, labels_flat.shape).flatten()
-        rhs_flat = np.broadcast_to(ic_data.rhs.values, labels_flat.shape).flatten()
-        scaling_flat = np.broadcast_to(
-            ic_data.scaling.values, labels_flat.shape
-        ).flatten()
+        labels = con._label_values()
+        active = con.active_row_mask()
+        counts, vars_, coeffs = con.lhs._store.terms(active=active)
+        ends = np.cumsum(counts)
+        binary_var, binary_val = _indicator_rows(con, active)
+        sign = np.broadcast_to(con.sign.values, labels.shape).reshape(-1)
+        rhs = np.broadcast_to(con.rhs.values, labels.shape).reshape(-1)
+        scaling = np.broadcast_to(con.scaling.values, labels.shape).reshape(-1)
 
-        for i in range(len(labels_flat)):
-            if labels_flat[i] == -1:
-                continue
-
-            row_scale = float(scaling_flat[i])
-            bvar_name = print_variable_scalar(binary_var_flat[i : i + 1])[0]
-            valid = vars_flat[i] != -1
-            var_names = print_variable_scalar(vars_flat[i][valid])
+        for j, i in enumerate(np.flatnonzero(active)):
+            row_scale = float(scaling[i])
+            bvar_name = print_variable_scalar(binary_var[j : j + 1])[0]
+            row = slice(ends[i] - counts[i], ends[i])
+            var_names = print_variable_scalar(vars_[row])
 
             terms = []
-            for coeff, var_label, var_name in zip(
-                coeffs_flat[i][valid], vars_flat[i][valid], var_names
-            ):
+            for coeff, var_label, var_name in zip(coeffs[row], vars_[row], var_names):
                 coeff = float(coeff) / variable_scaling[int(var_label)] * row_scale
                 prefix = "+" if coeff >= 0 else ""
                 terms.append(f"{prefix}{coeff} {var_name}")
 
             lhs_str = " ".join(terms)
             line = (
-                f"ic{labels_flat[i]}: {bvar_name} = {int(binary_val_flat[i])} -> "
-                f"{lhs_str} {sign_flat[i]} {float(rhs_flat[i]) * row_scale}\n"
+                f"ic{labels[i]}: {bvar_name} = {binary_val[j]} -> "
+                f"{lhs_str} {sign[i]} {float(rhs[i]) * row_scale}\n"
             )
             f.write(line.encode())
 
@@ -619,8 +641,9 @@ def indicator_constraints_to_file(
 def constraints_to_file(
     m: Model,
     f: BufferedWriter,
+    variable_scaling: np.ndarray | None,
+    constraint_scaling: np.ndarray | None,
     progress: bool = False,
-    lazy: bool = False,
     slice_size: int = 2_000_000,
     explicit_coordinate_names: bool = False,
 ) -> None:
@@ -631,8 +654,14 @@ def constraints_to_file(
     print_variable, print_constraint = get_printers(
         m, explicit_coordinate_names=explicit_coordinate_names
     )
-    variable_scaling = variable_scaling_lookup(m)
-    constraint_scaling = constraint_scaling_lookup(m)
+    scaled = variable_scaling is not None or constraint_scaling is not None
+    vlabels = m.variables.label_index.vlabels
+    if not vlabels.size and m.constraints.ncons:
+        raise ValueError(
+            "The model has constraint rows without a term, but no variable "
+            "to write them with."
+        )
+    empty_var = int(vlabels[0]) if vlabels.size else None
 
     f.write(b"\n\ns.t.\n\n")
     names = list(regular)
@@ -643,48 +672,53 @@ def constraints_to_file(
             colour=TQDM_COLOR,
         )
 
-    # to make this even faster, we can use polars expression
-    # https://docs.pola.rs/user-guide/expressions/plugins/#output-data-types
     for name in names:
         con = regular[name]
-        for con_slice in con.iterate_slices(slice_size):
-            df = con_slice.to_polars()
-            df = _scale_constraint_dataframe(df, variable_scaling, constraint_scaling)
-
+        for part in con.iterate_slices(slice_size):
+            df = part.to_polars(empty_var=empty_var)
             if df.height == 0:
                 continue
+            if scaled:
+                df = _scale_constraint_dataframe(
+                    df, variable_scaling, constraint_scaling
+                )
+            if not df["labels"].is_sorted():
+                df = df.sort("labels", maintain_order=True)
+            _write_constraint_rows(df, f, print_constraint, print_variable)
 
-            # Sort by labels and mark first/last occurrences
-            df = df.sort("labels").with_columns(
+
+def _write_constraint_rows(
+    df: pl.DataFrame,
+    f: BufferedWriter,
+    print_constraint: Callable,
+    print_variable: Callable,
+) -> None:
+    labels = df["labels"].to_numpy()
+    first = np.empty(len(labels), dtype=bool)
+    first[0] = True
+    np.not_equal(labels[1:], labels[:-1], out=first[1:])
+    last = np.append(first[1:], True)
+    columns = [
+        pl.when(pl.Series(first)).then(
+            pl.concat_str(
+                [*print_constraint(pl.col("labels")), pl.lit(":\n")],
+                ignore_nulls=True,
+            )
+        ),
+        *signed_number(pl.col("coeffs")),
+        *print_variable(pl.col("vars")),
+        pl.when(pl.Series(last)).then(
+            pl.concat_str(
                 [
-                    pl.col("labels").is_first_distinct().alias("is_first_in_group"),
-                    (pl.col("labels") != pl.col("labels").shift(-1))
-                    .fill_null(True)
-                    .alias("is_last_in_group"),
+                    pl.lit("\n"),
+                    pl.col("sign"),
+                    pl.lit(" "),
+                    pl.col("rhs").cast(pl.String),
                 ]
             )
-
-            row_labels = print_constraint(pl.col("labels"))
-            col_labels = print_variable(pl.col("vars"))
-            columns = [
-                pl.when(pl.col("is_first_in_group")).then(row_labels[0]),
-                pl.when(pl.col("is_first_in_group")).then(row_labels[1]),
-                pl.when(pl.col("is_first_in_group")).then(pl.lit(":\n")).alias(":"),
-                *signed_number(pl.col("coeffs")),
-                col_labels[0],
-                col_labels[1],
-                pl.when(pl.col("is_last_in_group")).then(pl.lit("\n")),
-                pl.when(pl.col("is_last_in_group")).then(pl.col("sign")),
-                pl.when(pl.col("is_last_in_group")).then(pl.lit(" ")),
-                pl.when(pl.col("is_last_in_group")).then(pl.col("rhs").cast(pl.String)),
-            ]
-
-            _format_and_write(df, columns, f)
-
-            # in the future, we could use lazy dataframes when they support appending
-            # tp existent files
-            # formatted = df.lazy().select(pl.concat_str(columns, ignore_nulls=True))
-            # formatted.sink_csv(f,  **kwargs)
+        ),
+    ]
+    _format_and_write(df, columns, f)
 
 
 def to_lp_file(
@@ -697,13 +731,21 @@ def to_lp_file(
 ) -> None:
     with open(fn, mode="wb") as f:
         start = time.time()
+        variable_scaling = variable_scaling_lookup(m)
+        active_variable_scaling = _non_identity(variable_scaling)
 
         objective_to_file(
-            m, f, progress=progress, explicit_coordinate_names=explicit_coordinate_names
+            m,
+            f,
+            active_variable_scaling,
+            progress=progress,
+            explicit_coordinate_names=explicit_coordinate_names,
         )
         constraints_to_file(
             m,
             f=f,
+            variable_scaling=active_variable_scaling,
+            constraint_scaling=_non_identity(constraint_scaling_lookup(m)),
             progress=progress,
             slice_size=slice_size,
             explicit_coordinate_names=explicit_coordinate_names,
@@ -711,11 +753,13 @@ def to_lp_file(
         indicator_constraints_to_file(
             m,
             f=f,
+            variable_scaling=variable_scaling,
             explicit_coordinate_names=explicit_coordinate_names,
         )
         bounds_to_file(
             m,
             f=f,
+            variable_scaling=active_variable_scaling,
             progress=progress,
             slice_size=slice_size,
             explicit_coordinate_names=explicit_coordinate_names,
@@ -776,6 +820,13 @@ def to_file(
     if io_api is None:
         io_api = fn.suffix[1:]
 
+    expected_suffix = {"lp": ".lp", "lp-polars": ".lp", "mps": ".mps"}.get(io_api)
+    if expected_suffix is not None and fn.suffix.lower() != expected_suffix:
+        raise ValueError(
+            f"File '{fn}' does not match io_api='{io_api}': expected a "
+            f"'{expected_suffix}' file. Use a matching extension or io_api."
+        )
+
     if progress is None:
         progress = m._xCounter > 10_000
 
@@ -790,23 +841,64 @@ def to_file(
         )
 
     elif io_api == "mps":
-        if "highs" not in solvers.available_solvers:
-            raise RuntimeError(
-                "Package highspy not installed. This is required to exporting to MPS file."
-            )
-
-        # Use very fast highspy implementation
-        # Might be replaced by custom writer, however needs C/Rust bindings for performance
-        h = solvers.Highs._build_solver_model(
-            m, explicit_coordinate_names=explicit_coordinate_names, set_names=True
+        matrices_to_file(
+            m.matrices,
+            fn,
+            get_printers_scalar(m, explicit_coordinate_names=explicit_coordinate_names),
+            sos=list(solvers._iter_sos_sets(m)),
         )
-        h.writeModel(str(fn))
     else:
         raise ValueError(
             f"Invalid io_api '{io_api}'. Choose from 'lp', 'lp-polars' or 'mps'."
         )
 
     return fn
+
+
+def matrices_to_file(M: Matrices, fn: Path, names: Printers, sos: list[SosSet]) -> None:
+    """
+    Write ``M`` with HiGHS, as an LP or MPS file depending on the suffix of ``fn``.
+
+    Columns and rows are named by ``names`` applied to ``M.vlabels`` and
+    ``M.clabels``.
+    """
+    if "highs" not in solvers.available_solvers:
+        raise RuntimeError(
+            "Package highspy not installed. It is required to write matrices to file."
+        )
+    if M.indicator_b.size:
+        raise NotImplementedError(
+            "Indicator constraints cannot be written with HiGHS, which "
+            "linopy uses for MPS files. Use io_api='lp' or io_api='direct'."
+        )
+    # On passing a model, HiGHS drops matrix and Hessian entries with
+    # |value| <= small_matrix_value (default 1e-9) and rejects ones above
+    # large_matrix_value (default 1e15). The file must hold the model as it is,
+    # down to the lowest cut HiGHS allows.
+    for values, what in ((M.A, "constraint matrix"), (M.Q, "quadratic objective")):
+        if values is None:
+            continue
+        tiny = np.abs(values.data)
+        tiny = tiny[(tiny > 0) & (tiny <= HIGHS_MIN_SMALL_MATRIX_VALUE)]
+        if tiny.size:
+            warn_outside_linopy(
+                f"The {what} has {tiny.size} nonzero coefficient(s) with an "
+                f"absolute value in [{tiny.min():.3g}, {tiny.max():.3g}], at or "
+                f"below {HIGHS_MIN_SMALL_MATRIX_VALUE:g}. HiGHS, which linopy "
+                "uses for MPS files, cannot write them, so the file omits them. "
+                "Use io_api='lp' or io_api='direct' to keep them.",
+                UserWarning,
+            )
+    h = solvers.Highs._build_solver_model(
+        M,
+        names=names,
+        sos=sos,
+        options={
+            "small_matrix_value": HIGHS_MIN_SMALL_MATRIX_VALUE,
+            "large_matrix_value": np.inf,
+        },
+    )
+    h.writeModel(str(fn))
 
 
 def to_mosek(
@@ -1018,7 +1110,203 @@ def non_bool_dict(
     return {k: int(v) if isinstance(v, bool) else v for k, v in d.items()}
 
 
-def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
+DEFAULT_NETCDF_COMPRESSION: dict[str, Any] = {"zlib": True, "complevel": 3}
+
+
+CODED_ATTR = "_linopy_coded"
+CATEGORIES_SUFFIX = "__categories"
+CATEGORY_DIM_SUFFIX = "__category"
+
+
+def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Write each object-dtype data variable and non-index coordinate as int32 codes into its own categories.
+
+    A hole is ``-1``. A variable without any present value gets no categories
+    variable, since netCDF3 holds one zero-length (unlimited) dimension only.
+
+    Raises
+    ------
+    TypeError
+        A variable mixes values of different types, e.g. ``str`` and ``int``.
+    """
+    encoded = ds.copy()
+    for name, arr in _not_indexes(ds):
+        if arr.dtype != object:
+            continue
+        codes, categories = pd.factorize(arr.to_numpy().ravel())
+        inferred = pd.api.types.infer_dtype(categories, skipna=True)
+        if inferred.startswith("mixed"):
+            raise TypeError(
+                f"Cannot write object variable '{name}' holding mixed types ({inferred})."
+            )
+        encoded[name] = xr.Variable(
+            arr.dims,
+            codes.astype(np.int32).reshape(arr.shape),
+            attrs=arr.attrs | {CODED_ATTR: "object"},
+        )
+        if len(categories):
+            encoded[f"{name}{CATEGORIES_SUFFIX}"] = (
+                f"{name}{CATEGORY_DIM_SUFFIX}",
+                np.asarray(categories.tolist()),
+            )
+    return encoded
+
+
+def _decode_objects(ds: xr.Dataset) -> xr.Dataset:
+    """Restore the object-dtype variables :func:`_encode_objects` wrote, NaN at the holes."""
+    decoded = ds.copy()
+    for name, arr in _not_indexes(ds):
+        if arr.attrs.get(CODED_ATTR) != "object":
+            continue
+        table = f"{name}{CATEGORIES_SUFFIX}"
+        codes = arr.to_numpy()
+        values = np.full(codes.shape, np.nan, dtype=object)
+        if table in ds.data_vars:
+            categories = ds[table].to_numpy().astype(object)
+            values[codes >= 0] = categories[codes[codes >= 0]]
+            decoded = decoded.drop_vars(table)
+        attrs = {k: v for k, v in arr.attrs.items() if k != CODED_ATTR}
+        decoded[name] = xr.Variable(arr.dims, values, attrs=attrs)
+    return decoded
+
+
+def _not_indexes(ds: xr.Dataset) -> list[tuple[Hashable, xr.DataArray]]:
+    """The data variables of *ds* and its coordinates that are no index, which netCDF holds alike."""
+    coords = [(n, c) for n, c in ds.coords.items() if n not in ds.indexes]
+    return [*ds.data_vars.items(), *coords]
+
+
+def with_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:
+    to_rename = set([*ds.dims, *ds.coords, *ds])
+    ds = ds.rename({d: f"{prefix}-{d}" for d in to_rename})
+    ds.attrs = {f"{prefix}-{k}": v for k, v in ds.attrs.items()}
+    return ds
+
+
+def _tz_to_naive_utc(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Write timezone-aware datetimes as naive UTC with the zone in ``TZ_ATTR``.
+
+    netCDF has no timezone-aware datetime type. Reverse with
+    :func:`_tz_from_naive_utc`.
+    """
+    naive = {}
+    for name, var in ds.variables.items():
+        if var.dtype != object and not isinstance(var.dtype, pd.DatetimeTZDtype):
+            continue
+        idx = pd.Index(np.ravel(var.data))
+        if not isinstance(idx, pd.DatetimeIndex) or idx.tz is None:
+            continue
+        values = idx.tz_convert("UTC").tz_localize(None).to_numpy()
+        attrs = var.attrs | {TZ_ATTR: str(idx.tz)}
+        naive[name] = xr.Variable(
+            var.dims, values.reshape(var.shape), attrs, var.encoding
+        )
+    return _replace_variables(ds, naive)
+
+
+def _tz_from_naive_utc(ds: xr.Dataset) -> xr.Dataset:
+    """Localize the variables written by :func:`_tz_to_naive_utc`."""
+    aware = {}
+    for name, var in ds.variables.items():
+        if TZ_ATTR not in var.attrs:
+            continue
+        attrs = dict(var.attrs)
+        tz = attrs.pop(TZ_ATTR)
+        idx = pd.DatetimeIndex(np.ravel(var.values)).tz_localize("UTC").tz_convert(tz)
+        if var.dims == (name,):
+            aware[name] = xr.Variable(var.dims, idx, attrs)
+        else:
+            values = idx.astype(object).to_numpy().reshape(var.shape)
+            aware[name] = xr.Variable(var.dims, values, attrs)
+    return _replace_variables(ds, aware)
+
+
+def _replace_variables(
+    ds: xr.Dataset, variables: dict[Hashable, xr.Variable]
+) -> xr.Dataset:
+    coords = {k: v for k, v in variables.items() if k in ds.coords}
+    data = {k: v for k, v in variables.items() if k not in ds.coords}
+    return ds.assign_coords(coords).assign(data)
+
+
+TUPLE_ATTR = "_linopy_tuple"
+TUPLE_LEVEL_SUFFIX = "__level"
+TUPLE_DIM_SUFFIX = "__tuple"
+
+
+def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Write each variable holding tuples, e.g. ``(period, timestep)`` labels, as int32 codes into its distinct tuples.
+
+    netCDF has no data type for tuples. Element ``i`` of the distinct tuples
+    goes to ``<name>__level<i>``, their count to ``TUPLE_ATTR``. A missing
+    value is ``-1``. Reverse with :func:`_tuples_from_levels`.
+
+    Raises
+    ------
+    TypeError
+        The tuples differ in length, sit next to other values, or one element
+        mixes types, e.g. ``str`` and ``int``.
+    ValueError
+        A variable named ``<name>__level<i>`` already exists.
+    """
+    encoded: dict[Hashable, xr.Variable] = {}
+    for name, var in ds.variables.items():
+        values = np.ravel(var.values) if var.dtype == object else np.empty(0)
+        if not any(isinstance(v, tuple) for v in values):
+            continue
+        codes, uniques = pd.factorize(values)
+        lengths = {len(u) if isinstance(u, tuple) else None for u in uniques}
+        if len(lengths) != 1 or None in lengths:
+            raise TypeError(
+                f"Cannot write '{name}' holding tuples of unequal length or other values."
+            )
+        for i, elements in enumerate(zip(*uniques)):
+            level_name = f"{name}{TUPLE_LEVEL_SUFFIX}{i}"
+            if level_name in ds.variables:
+                raise ValueError(
+                    f"Cannot write '{name}': '{level_name}' already exists."
+                )
+            level: Any = pd.Index(elements)
+            if pd.api.types.is_string_dtype(level):
+                level = level.to_numpy(dtype=str)
+            elif level.dtype == object:
+                raise TypeError(
+                    f"Cannot write '{name}' holding tuples with mixed types at position {i}."
+                )
+            encoded[level_name] = xr.Variable(f"{name}{TUPLE_DIM_SUFFIX}", level)
+        attrs = var.attrs | {TUPLE_ATTR: len(uniques[0])}
+        codes = codes.astype(np.int32).reshape(var.shape)
+        encoded[name] = xr.Variable(var.dims, codes, attrs, var.encoding)
+    return _replace_variables(ds, encoded)
+
+
+def _tuples_from_levels(ds: xr.Dataset) -> xr.Dataset:
+    """Restore the tuples :func:`_tuples_to_levels` wrote, NaN at the holes."""
+    restored: dict[Hashable, xr.Variable] = {}
+    drop: list[str] = []
+    for name, var in ds.variables.items():
+        attrs = dict(var.attrs)
+        if (n_levels := attrs.pop(TUPLE_ATTR, None)) is None:
+            continue
+        names = [f"{name}{TUPLE_LEVEL_SUFFIX}{i}" for i in range(n_levels)]
+        levels = [pd.Index(ds.variables[k].values).tolist() for k in names]
+        uniques = np.empty(len(levels[0]) + 1, dtype=object)
+        uniques[:-1] = list(zip(*levels))
+        uniques[-1] = np.nan
+        values: Any = uniques[var.values]
+        if var.dims == (name,):
+            values = pd.Index(values, tupleize_cols=False, name=name)
+        restored[name] = xr.Variable(var.dims, values, attrs)
+        drop += names
+    return _replace_variables(ds.drop_vars(drop), restored)
+
+
+def to_netcdf(
+    m: Model, *args: Any, compression: dict[str, Any] | bool = True, **kwargs: Any
+) -> None:
     """
     Write out the model to a netcdf file.
 
@@ -1028,6 +1316,11 @@ def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
         Model to write out.
     *args
         Arguments passed to ``xarray.Dataset.to_netcdf``.
+    compression : dict or bool, default True
+        Encoding applied to every array in the file. ``True`` applies
+        ``{"zlib": True, "complevel": 3}``, ``False`` disables
+        compression. It is set as a fallback in each array's
+        ``.encoding``.
     **kwargs : TYPE
         Keyword arguments passed to ``xarray.Dataset.to_netcdf``.
 
@@ -1060,22 +1353,6 @@ def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
             stacklevel=2,
         )
 
-    def with_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:
-        to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: f"{prefix}-{d}" for d in to_rename})
-        ds.attrs = {f"{prefix}-{k}": v for k, v in ds.attrs.items()}
-
-        # Flatten multiindexes
-        for dim in ds.dims:
-            if isinstance(ds[dim].to_index(), pd.MultiIndex):
-                prefix_len = len(prefix) + 1  # leave original index level name
-                names = [n[prefix_len:] for n in ds[dim].to_index().names]
-                ds = ds.reset_index(dim)
-                # scipy netCDF3 backend cannot write unicode-array attrs.
-                ds.attrs[f"{dim}_multiindex"] = json.dumps(list(names))
-
-        return ds
-
     vars = [
         with_prefix(var.data, f"variables-{name}") for name, var in m.variables.items()
     ]
@@ -1085,7 +1362,7 @@ def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
     ]
     exprs = [
         with_prefix(
-            expr.data.assign_attrs(name=name, **{EXPR_TYPE_ATTR: expr.type}),
+            expr._to_netcdf_ds().assign_attrs(name=name, **{EXPR_TYPE_ATTR: expr.type}),
             f"expressions-{name}",
         )
         for name, expr in m.expressions.items()
@@ -1098,13 +1375,15 @@ def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
     if m.objective.value is not None:
         objective = objective.assign_attrs(value=m.objective.value)
     obj = [with_prefix(objective, "objective")]
-    params = [with_prefix(m.parameters, "parameters")]
+    parameters = _encode_objects(_tuples_to_levels(m.parameters))
+    params = [with_prefix(parameters, "parameters")]
 
     scalars = {k: getattr(m, k) for k in m.scalar_attrs}
-    scalars |= {"sparse": m.sparse, "freeze_constraints": m._freeze_constraints}
+    scalars["sparse"] = m.sparse
     ds = xr.merge(vars + cons + exprs + obj + params, combine_attrs="drop_conflicts")
     ds = ds.assign_attrs(scalars)
     ds.attrs[NETCDF_VERSION_ATTR] = version("linopy")
+    ds.attrs[NETCDF_LAYOUT_ATTR] = NETCDF_LAYOUT
     for kind, container in (
         ("variables", m.variables),
         ("expressions", m.expressions),
@@ -1130,7 +1409,13 @@ def to_netcdf(m: Model, *args: Any, **kwargs: Any) -> None:
     for k in ds:
         ds[k].attrs = non_bool_dict(ds[k].attrs)
 
-    ds.to_netcdf(*args, **kwargs)
+    if compression is True:
+        compression = DEFAULT_NETCDF_COMPRESSION
+    if compression:
+        for v in ds.variables.values():
+            v.encoding = compression | v.encoding
+
+    _tz_to_naive_utc(_tuples_to_levels(ds)).to_netcdf(*args, **kwargs)
 
 
 def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
@@ -1151,20 +1436,15 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
     Notes
     -----
     Variables, expressions and constraints are restored in the insertion
-    order stored by :func:`to_netcdf`. Files written by earlier versions
-    carry no order and are loaded in sorted name order.
+    order stored by :func:`to_netcdf`. Files written by linopy <1.0 raise
+    ``ValueError``.
 
     The SOS reformulation lifecycle token is not persisted by
     :func:`to_netcdf`. If the saved model was in reformulated form,
     the deserialized Model is too, but
     :meth:`Model.undo_sos_reformulation` is a no-op on it.
     """
-    from linopy.constraints import (
-        Constraint,
-        ConstraintBase,
-        Constraints,
-        CSRConstraint,
-    )
+    from linopy.constraints import Constraints
     from linopy.expressions import Expressions, LinearExpression, QuadraticExpression
     from linopy.model import Model
     from linopy.variables import Variable, Variables
@@ -1172,52 +1452,47 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
     if isinstance(path, str):
         path = Path(path)
 
-    ds = xr.load_dataset(path, **kwargs)
-    m = Model(sparse=bool(ds.attrs.get("sparse", False)))
-
-    def has_prefix(k: str, prefix: str) -> bool:
-        return k.rsplit("-", 1)[0] == prefix
+    ds = _tuples_from_levels(_tz_from_naive_utc(xr.load_dataset(path, **kwargs)))
+    if NETCDF_VERSION_ATTR not in ds.attrs:
+        raise ValueError(
+            f"{path} is not a linopy netcdf: it has no {NETCDF_VERSION_ATTR!r} "
+            "attribute."
+        )
+    if ds.attrs.get(NETCDF_LAYOUT_ATTR) != NETCDF_LAYOUT:
+        written_by = ds.attrs[NETCDF_VERSION_ATTR]
+        raise ValueError(
+            f"netcdf written by linopy <1.0 (version {written_by}) cannot be read; "
+            "rebuild the model and write it with linopy >=1.0."
+        )
+    m = Model(sparse=bool(ds.attrs["sparse"]))
 
     def remove_prefix(k: str, prefix: str) -> str:
         return k[len(prefix) + 1 :]
 
-    def parse_multiindex_attr(value: str | Iterable[str]) -> list[str]:
-        # str = JSON (new); iterable = legacy list from older linopy.
-        if isinstance(value, str):
-            return [str(n) for n in json.loads(value)]
-        return [str(n) for n in value]
-
     def get_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:
-        ds = ds[[k for k in ds if has_prefix(str(k), prefix)]]
-        multiindexes = []
-        for dim in ds.dims:
-            attr = ds.attrs.get(f"{dim}_multiindex")
-            if attr is None:
-                continue
-            for name in parse_multiindex_attr(attr):
-                multiindexes.append(prefix + "-" + name)
-        ds = ds.drop_vars(set(ds.coords) - set(ds.dims) - set(multiindexes))
+        owned = {c: ds.variables[c] for c in ds.coords if owners[str(c)] == prefix}
+        ds = ds[[k for k in ds if owners[str(k)] == prefix]].assign_coords(owned)
+        ds = ds.drop_vars(
+            [c for c in ds.coords if ds[c].ndim == 0 and owners[str(c)] != prefix]
+        )
         to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: remove_prefix(d, prefix) for d in to_rename})
+        ds = ds.rename({d: remove_prefix(str(d), prefix) for d in to_rename})
         ds.attrs = {
             remove_prefix(k, prefix): v
             for k, v in ds.attrs.items()
-            if has_prefix(k, prefix)
+            if owners[k] == prefix
         }
-
-        for dim in ds.dims:
-            if f"{dim}_multiindex" in ds.attrs:
-                names = parse_multiindex_attr(ds.attrs.pop(f"{dim}_multiindex"))
-                ds = ds.set_index({dim: names})  # type: ignore[dict-item]
-
         return ds
+
+    def read_expression(ds: xr.Dataset) -> LinearExpression | QuadraticExpression:
+        if ds.attrs[EXPR_TYPE_ATTR] == QuadraticExpression.__name__:
+            return QuadraticExpression(xr.Dataset(ds.data_vars, ds.coords), m)
+        return LinearExpression._from_store(Store.from_netcdf_vars(ds, m), m)
 
     def container_names(kind: str) -> list[str]:
         found = {str(k).rsplit("-", 1)[0] for k in ds if str(k).startswith(kind)}
-        order_attr = ds.attrs.get(CONTAINER_ORDER_ATTR.format(kind))
-        if order_attr is None:
-            return sorted(found)
-        ordered = [f"{kind}-{name}" for name in json.loads(order_attr)]
+        order = json.loads(ds.attrs[CONTAINER_ORDER_ATTR.format(kind)])
+        ordered = [f"{kind}-{name}" for name in order]
         if len(ordered) != len(found) or set(ordered) != found:
             mismatch = sorted(set(ordered) ^ found)
             raise ValueError(
@@ -1226,63 +1501,57 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             )
         return ordered
 
+    containers = {
+        kind: container_names(kind)
+        for kind in ("variables", "expressions", "constraints")
+    }
+    prefixes = {"objective", "parameters"}.union(*containers.values())
+
+    def owner(k: str) -> str | None:
+        while "-" in k:
+            k = k.rsplit("-", 1)[0]
+            if k in prefixes:
+                return k
+        return None
+
+    owners = {k: owner(k) for k in [*map(str, ds.variables), *ds.attrs]}
+
     variables = {}
-    for k in container_names("variables"):
+    for k in containers["variables"]:
         name = remove_prefix(k, "variables")
         variables[name] = Variable(get_prefix(ds, k), m, name)
 
     m._variables = Variables(variables, m)
 
     expressions: dict[str, LinearExpression | QuadraticExpression] = {}
-    for k in container_names("expressions"):
+    for k in containers["expressions"]:
         name = remove_prefix(k, "expressions")
-        expr_ds = get_prefix(ds, k)
-        expr_type = expr_ds.attrs.pop(EXPR_TYPE_ATTR, None)
-        expr_ds.attrs.pop("name", None)  # re-attached below, after construction
-        expr: LinearExpression | QuadraticExpression
-        if expr_type == "QuadraticExpression" or (
-            expr_type is None and FACTOR_DIM in expr_ds.dims
-        ):
-            expr = QuadraticExpression(expr_ds, m)
-        else:
-            expr = LinearExpression(expr_ds, m)
+        expr = read_expression(get_prefix(ds, k))
         expr.attrs["name"] = name
         expressions[name] = expr
 
     m._expressions = Expressions(expressions, m)
 
-    constraints: dict[str, ConstraintBase] = {}
-    for k in container_names("constraints"):
+    constraints: dict[str, Constraint] = {}
+    for k in containers["constraints"]:
         name = remove_prefix(k, "constraints")
-        con_ds = get_prefix(ds, k)
-        if con_ds.attrs.get("_linopy_format") == "csr":
-            constraints[name] = CSRConstraint.from_netcdf_ds(con_ds, m, name)
-        else:
-            constraints[name] = Constraint(con_ds, m, name)
+        constraints[name] = Constraint.from_netcdf_ds(get_prefix(ds, k), m, name)
     m._constraints = Constraints(constraints, m)
 
     objective = get_prefix(ds, "objective")
-    obj_type = objective.attrs.pop(EXPR_TYPE_ATTR, None)
-    obj_cls: type[LinearExpression] | type[QuadraticExpression] = (
-        QuadraticExpression
-        if obj_type == "QuadraticExpression"
-        or (obj_type is None and FACTOR_DIM in objective.dims)
-        else LinearExpression
-    )
     m.objective = Objective(
-        obj_cls(objective, m),
+        read_expression(objective),
         m,
-        objective.attrs.pop("sense"),
-        objective.attrs.pop("scaling", 1),
+        objective.attrs["sense"],
+        objective.attrs["scaling"],
     )
-    m.objective._value = objective.attrs.pop("value", None)
+    m.objective._value = objective.attrs.get("value")
 
-    m.parameters = get_prefix(ds, "parameters")
+    m.parameters = _decode_objects(get_prefix(ds, "parameters"))
 
     for k in m.scalar_attrs:
         if k in ds.attrs:
             setattr(m, k, ds.attrs[k])
-    m._freeze_constraints = bool(ds.attrs.get("freeze_constraints", False))
 
     if max(m._xCounter, m._cCounter) > np.iinfo(np.int32).max:
         m._dtypes["labels"] = np.int64
@@ -1342,13 +1611,8 @@ def copy(m: Model, include_solution: bool = False, deep: bool = True) -> Model:
     Model
         A deep or shallow copy of the model.
     """
-    from linopy.constraints import (
-        Constraint,
-        ConstraintBase,
-        Constraints,
-        CSRConstraint,
-    )
-    from linopy.expressions import Expressions, LinearExpression, QuadraticExpression
+    from linopy.constraints import Constraints
+    from linopy.expressions import Expressions, copy_expression
     from linopy.model import Model, Objective
     from linopy.variables import Variable, Variables
 
@@ -1357,7 +1621,6 @@ def copy(m: Model, include_solution: bool = False, deep: bool = True) -> Model:
     new_model = Model(
         chunk=m._chunk,
         force_dim_names=m._force_dim_names,
-        auto_mask=m._auto_mask,
         set_names_in_solver_io=m.set_names_in_solver_io,
         solver_dir=str(m._solver_dir),
         sparse=m.sparse,
@@ -1381,8 +1644,8 @@ def copy(m: Model, include_solution: bool = False, deep: bool = True) -> Model:
         name: str, expr: LinearExpression | QuadraticExpression
     ) -> LinearExpression | QuadraticExpression:
         # Expressions hold no solve artifacts, so include_solution is irrelevant.
-        new_expr = type(expr)(expr.data.copy(deep=deep), new_model)
-        new_expr.attrs["name"] = name  # __init__ resets the name to None
+        new_expr = copy_expression(expr, new_model, deep)
+        new_expr.attrs["name"] = name
         return new_expr
 
     new_model._expressions = Expressions(
@@ -1390,43 +1653,15 @@ def copy(m: Model, include_solution: bool = False, deep: bool = True) -> Model:
         new_model,
     )
 
-    def _buffer(value: Buffer) -> Buffer:
-        return value.copy() if deep else value
-
-    def _copy_con(name: str, con: ConstraintBase) -> ConstraintBase:
-        if isinstance(con, CSRConstraint):
-            buffer_types = (np.ndarray, scipy.sparse.sparray)
-            changes: dict[str, Any] = {"model": new_model}
-            if deep:
-                kwargs = con._init_kwargs().items()
-                changes |= {
-                    k: v.copy() for k, v in kwargs if isinstance(v, buffer_types)
-                }
-            if not include_solution:
-                changes["dual"] = None
-            return con._replace(**changes)
-        d = con.data
-        if not include_solution:
-            d = d[con.data_attrs]
-        return Constraint(d.copy(deep=deep), new_model, name)
-
     new_model._constraints = Constraints(
-        {name: _copy_con(name, con) for name, con in m.constraints.items()},
+        {
+            name: con._copy(new_model, deep, include_solution)
+            for name, con in m.constraints.items()
+        },
         new_model,
     )
 
-    expr = m.objective.expression
-    csr = expr._csr if isinstance(expr, LinearExpression) else None
-    obj_expr = (
-        type(expr)(expr.data.copy(deep=deep), new_model)
-        if csr is None
-        else LinearExpression._from_csr(
-            replace(
-                csr, csr=_buffer(csr.csr), const=_buffer(csr.const), model=new_model
-            ),
-            new_model,
-        )
-    )
+    obj_expr = copy_expression(m.objective.expression, new_model, deep)
     new_model._objective = Objective(
         obj_expr, new_model, m.objective.sense, m.objective.scaling
     )
@@ -1442,7 +1677,6 @@ def copy(m: Model, include_solution: bool = False, deep: bool = True) -> Model:
     for attr in m.scalar_attrs:
         if include_solution or attr not in SOLVE_STATE_ATTRS:
             setattr(new_model, attr, getattr(m, attr))
-    new_model._freeze_constraints = m._freeze_constraints
 
     if m._sos_reformulation_state is not None:
         new_model._sos_reformulation_state = _copy.deepcopy(m._sos_reformulation_state)

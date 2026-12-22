@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,7 @@ import xarray as xr
 from _pytest.logging import LogCaptureFixture
 
 from linopy import Model
+from linopy.constants import PerformanceWarning
 from linopy.dualization import (
     _build_label_to_flat_index_lookup,
     _build_obj_coeff_lookup,
@@ -140,6 +142,20 @@ def test_dualize_empty_model() -> None:
     m_dual = dualize(m)
     assert len(m_dual.variables) == 0
     assert len(m_dual.constraints) == 0
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_dual_keeps_primal_layout(sparse: bool) -> None:
+    m = Model(sparse=sparse)
+    x = m.add_variables(lower=0, coords=[pd.RangeIndex(3, name="i")], name="x")
+    m.add_constraints(x >= 1, name="c")
+    m.add_objective(x.sum())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        m_dual = dualize(m)
+
+    assert m_dual.sparse is sparse
 
 
 def test_only_lower_bound_lifted_to_dual_variable() -> None:
@@ -476,6 +492,22 @@ def test_strong_duality_simple() -> None:
     primal_obj = _solve(m)
     dual_obj = _solve(m.dualize())
     assert abs(primal_obj - dual_obj) < 1e-5
+
+
+@needs_solver
+def test_dual_of_an_empty_row_that_cannot_hold_is_unbounded() -> None:
+    m = Model()
+    i = pd.RangeIndex(2, name="i")
+    x = m.add_variables(lower=0, upper=10, coords=[i], name="x")
+    m.add_constraints(xr.DataArray([0, 1], coords=[i]) * x >= 5, name="c")
+    m.add_objective(x.sum())
+    dual = m.dualize()
+
+    m.solve(solver_name=_lp_solver, io_api="lp")
+    dual.solve(solver_name=_lp_solver, io_api="lp")
+
+    assert m.termination_condition == "infeasible"
+    assert dual.termination_condition in ("unbounded", "infeasible_or_unbounded")
 
 
 @needs_solver

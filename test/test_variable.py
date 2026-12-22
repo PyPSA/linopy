@@ -72,6 +72,18 @@ def test_variable_type() -> None:
     assert sc.type == "Semi-continuous Variable"
 
 
+_AUX = {"snapshot": np.arange(4), "aux": ("snapshot", [1, 1, 2, 2])}
+
+
+@pytest.mark.parametrize("coords", [_AUX, xr.Coordinates(_AUX)])
+@pytest.mark.parametrize("lower", [0, np.zeros(4)])
+def test_add_variables_keeps_non_dimension_coords(coords: Any, lower: Any) -> None:
+    x = Model().add_variables(lower=lower, coords=coords, name="x")
+    assert x.dims == ("snapshot",)
+    assert x.coords["aux"].dims == ("snapshot",)
+    assert x.coords["aux"].values.tolist() == [1, 1, 2, 2]
+
+
 def test_variable_labels(x: linopy.Variable) -> None:
     isinstance(x.labels, xr.DataArray)
 
@@ -143,47 +155,10 @@ def test_variable_lower_getter(z: linopy.Variable) -> None:
     assert z.lower.item() == 0
 
 
-def test_variable_upper_setter(z: linopy.Variable) -> None:
-    z.upper = 20
-    assert z.upper.item() == 20
-
-
-def test_variable_lower_setter(z: linopy.Variable) -> None:
-    z.lower = 8
-    assert z.lower == 8
-
-
-def test_variable_upper_setter_with_array(x: linopy.Variable) -> None:
-    idx = pd.RangeIndex(10, name="first")
-    upper = pd.Series(range(25, 35), index=idx)
-    x.upper = upper
-    assert isinstance(x.upper, xr.DataArray)
-    assert (x.upper == upper).all()
-
-
-def test_variable_upper_setter_with_array_invalid_dim(x: linopy.Variable) -> None:
-    with pytest.raises(ValueError):
-        upper = pd.Series(range(25, 35))
-        x.upper = upper
-
-
-def test_variable_upper_setter_with_non_constant(z: linopy.Variable) -> None:
-    with pytest.raises(TypeError):
-        z.upper = z
-
-
-def test_variable_lower_setter_with_array(x: linopy.Variable) -> None:
-    idx = pd.RangeIndex(10, name="first")
-    lower = pd.Series(range(15, 25), index=idx)
-    x.lower = lower
-    assert isinstance(x.lower, xr.DataArray)
-    assert (x.lower == lower).all()
-
-
-def test_variable_lower_setter_with_array_invalid_dim(x: linopy.Variable) -> None:
-    with pytest.raises(ValueError):
-        lower = pd.Series(range(15, 25))
-        x.lower = lower
+@pytest.mark.parametrize("bound", ["lower", "upper"])
+def test_variable_bound_setters_removed(z: linopy.Variable, bound: str) -> None:
+    with pytest.raises(AttributeError):
+        setattr(z, bound, 5)
 
 
 def test_variable_update_bounds(z: linopy.Variable) -> None:
@@ -220,9 +195,38 @@ def test_variable_update_returns_self(z: linopy.Variable) -> None:
     assert out is z
 
 
-def test_variable_update_array_invalid_dim(x: linopy.Variable) -> None:
-    with pytest.raises(ValueError):
-        x.update(lower=pd.Series(range(15, 25)))
+@pytest.mark.parametrize(
+    "lower",
+    [
+        pd.Series(range(15, 30)),
+        pd.Series(range(10), index=pd.RangeIndex(10, name="other")),
+        DataArray(np.ones((10, 2)), coords=[pd.RangeIndex(10, name="first"), [0, 1]]),
+        DataArray(range(10), coords=[pd.RangeIndex(5, 15, name="first")]),
+        DataArray(range(5), coords=[pd.RangeIndex(5, name="first")]),
+    ],
+    ids=["wrong-length", "wrong-dim", "extra-dim", "shifted-coords", "subset-coords"],
+)
+def test_variable_update_validates_like_add_variables(m: Model, lower: Any) -> None:
+    x = m.variables["x"]
+    with pytest.raises(ValueError) as added:
+        m.add_variables(lower=lower, coords=x.coords, name="w")
+    with pytest.raises(ValueError) as updated:
+        x.update(lower=lower)
+    assert str(updated.value) == str(added.value)
+
+
+def test_variable_update_rejects_coords_missing_on_masked_cells() -> None:
+    m = Model()
+    first = pd.RangeIndex(3, name="first")
+    x = m.add_variables(coords=[first], mask=DataArray([True, True, False], [first]))
+    with pytest.raises(ValueError, match="do not match coords"):
+        x.update(lower=DataArray([1.0, 2.0], coords=[pd.RangeIndex(2, name="first")]))
+
+
+def test_variable_update_reindexes_reordered_coords(x: linopy.Variable) -> None:
+    lower = pd.Series(range(10), index=pd.Index(range(9, -1, -1), name="first"))
+    x.update(lower=lower)
+    np.testing.assert_array_equal(x.lower.values, range(9, -1, -1))
 
 
 def test_variable_update_upper_only(z: linopy.Variable) -> None:
@@ -245,14 +249,9 @@ def test_variable_sum(x: linopy.Variable) -> None:
     assert res.nterm == 10
 
 
-def test_variable_sum_warn_using_dims(x: linopy.Variable) -> None:
-    with pytest.warns(DeprecationWarning):
-        x.sum(dims="first")
-
-
-def test_variable_sum_warn_unknown_kwargs(x: linopy.Variable) -> None:
-    with pytest.raises(ValueError):
-        x.sum(unknown_kwarg="first")
+def test_variable_sum_rejects_dims_kwarg(x: linopy.Variable) -> None:
+    with pytest.raises(TypeError):
+        x.sum(dims="first")  # type: ignore[call-arg]
 
 
 def test_fill_value() -> None:
@@ -285,6 +284,29 @@ def test_variable_where_with_solution(x: linopy.Variable) -> None:
     assert np.isnan(filtered.data["solution"][9])
 
 
+def test_variable_solution_setter(x: linopy.Variable) -> None:
+    assert "solution" not in x.data
+    first = x.labels.copy(deep=False, data=np.arange(10.0))
+    x.solution = first
+    assert_equal(x.data["solution"], first.rename("solution"))
+
+    # an on-grid value overwrites an existing solution
+    before = x.data
+    second = x.labels.copy(deep=False, data=np.arange(10.0) + 1)
+    x.solution = second
+    assert_equal(x.data["solution"], second.rename("solution"))
+    assert_equal(before["solution"], first.rename("solution"))
+
+    # an off-grid value is aligned and broadcast as before
+    x.solution = xr.DataArray([5.0, 6.0], coords={"first": [8, 9]})
+    assert np.isnan(x.data["solution"][0])
+    assert x.data["solution"][9] == 6.0
+
+    x.solution = 2.0
+    assert (x.data["solution"] == 2.0).all()
+    assert x.data["solution"].dims == x.dims
+
+
 def test_variable_shift(x: linopy.Variable) -> None:
     x = x.shift(first=3)
     assert isinstance(x, linopy.variables.Variable)
@@ -298,12 +320,28 @@ def test_variable_swap_dims(x: linopy.Variable) -> None:
     assert x.dims == ("second",)
 
 
-def test_variable_set_index(x: linopy.Variable) -> None:
-    x = x.assign_coords({"second": ("first", x.indexes["first"] + 100)})
-    x = x.set_index({"multi": ["first", "second"]})
-    assert isinstance(x, linopy.variables.Variable)
-    assert x.dims == ("multi",)
-    assert isinstance(x.indexes["multi"], pd.MultiIndex)
+def test_variable_drop_vars(backend: Model) -> None:
+    x = backend.add_variables(coords={"d": range(4)}, name="x").assign_coords(
+        g=("d", [0, 0, 1, 1]), h=("d", [1, 2, 3, 4])
+    )
+    dropped = x.drop_vars("g")
+    assert isinstance(dropped, linopy.variables.Variable)
+    assert dropped.name == "x"
+    assert "g" not in dropped.coords and "h" in dropped.coords
+    assert_equal(dropped.labels.drop_vars("h"), x.labels.drop_vars(["g", "h"]))
+    assert "g" in x.coords  # the original is untouched
+
+    assert set(x.drop_vars(["g", "h"]).coords) == {"d"}
+    assert x.drop_vars("missing", errors="ignore").coords.keys() == x.coords.keys()
+    with pytest.raises(ValueError, match="missing"):
+        x.drop_vars("missing")
+
+
+@pytest.mark.parametrize("name", ["d", "labels", "lower"])
+def test_variable_drop_vars_refuses_dims_and_fields(backend: Model, name: str) -> None:
+    x = backend.add_variables(coords={"d": range(4)}, name="x")
+    with pytest.raises(ValueError, match="auxiliary coordinates only"):
+        x.drop_vars(name)
 
 
 def test_isnull(x: linopy.Variable) -> None:
@@ -875,95 +913,26 @@ class TestAddVariablesBoundsWithCoords:
             )
 
 
-@pytest.mark.legacy
-class TestAddVariablesMultiIndexCoords:
-    """MultiIndex-specific coord handling in add_variables (legacy; v1 rejects MI)."""
-
-    @pytest.fixture
-    def model(self) -> "Model":
-        return Model()
-
-    @pytest.fixture
-    def midx(self) -> pd.MultiIndex:
-        mi = pd.MultiIndex.from_product([[0, 1], ["a", "b"]], names=("l1", "l2"))
-        mi.name = "multi"
-        return mi
-
-    def test_scalar_bounds(self, model: "Model", midx: pd.MultiIndex) -> None:
-        var = model.add_variables(lower=0, upper=1, coords=[midx], name="x")
-        assert var.shape == (4,)
-        assert var.dims == ("multi",)
-
-    def test_dataarray_bound(self, model: "Model", midx: pd.MultiIndex) -> None:
-        bound = DataArray([1, 2, 3, 4], dims=["multi"], coords={"multi": midx})
-        var = model.add_variables(upper=bound, coords=[midx], name="x")
-        assert var.shape == (4,)
-        assert (var.data.upper == [1, 2, 3, 4]).all()
-
-    def test_dataarray_bound_broadcast(
-        self, model: "Model", midx: pd.MultiIndex
-    ) -> None:
-        time = pd.Index([10, 20, 30], name="time")
-        bound = DataArray([1, 2, 3, 4], dims=["multi"], coords={"multi": midx})
-        var = model.add_variables(
-            lower=-bound, upper=bound, coords=[midx, time], name="x"
-        )
-        assert var.dims == ("multi", "time")
-        assert var.shape == (4, 3)
-        assert (var.data.upper.sel(time=10) == [1, 2, 3, 4]).all()
-
-    def test_without_name_raises(self, model: "Model") -> None:
-        midx = pd.MultiIndex.from_product([[0, 1], ["a", "b"]], names=("l1", "l2"))
-        with pytest.raises(TypeError, match="MultiIndex.*must have .name set"):
-            model.add_variables(lower=0, upper=1, coords=[midx], name="x")
-
-    def test_mismatched_multiindex_raises(
-        self, model: "Model", midx: pd.MultiIndex
-    ) -> None:
-        other = pd.MultiIndex.from_product([[0, 1], ["x", "y"]], names=("l1", "l2"))
-        other.name = "multi"
-        bound = DataArray([1, 2, 3, 4], dims=["multi"], coords={"multi": other})
-        with pytest.raises(ValueError, match="MultiIndex.*does not match"):
-            model.add_variables(upper=bound, coords=[midx], name="x")
-
-    @pytest.mark.legacy
-    def test_single_level_bound_broadcasts(
-        self, model: "Model", midx: pd.MultiIndex
-    ) -> None:
-        bound = DataArray([5, 6], dims=["l1"], coords={"l1": [0, 1]})
-        with pytest.warns(
-            linopy.LinopySemanticsWarning, match=r"broadcasting level subset"
-        ):
-            var = model.add_variables(upper=bound, coords=[midx], name="x")
-        assert var.dims == ("multi",)
-        assert (var.data.upper == [5, 5, 6, 6]).all()
-
-    def test_incomplete_level_bound_raises(
-        self, model: "Model", midx: pd.MultiIndex
-    ) -> None:
-        subset = pd.MultiIndex.from_tuples([(0, "a"), (1, "b")], names=("l1", "l2"))
-        bound = pd.Series([1, 2], index=subset)
-        with pytest.raises(ValueError, match="no value for .* level combination"):
-            model.add_variables(upper=bound, coords=[midx], name="x")
-
-
-@pytest.mark.v1
-def test_add_variables_multiindex_rejected_v1() -> None:
-    """v1: an MI dim-coord is rejected at construction with a reset_index hint."""
+def test_add_variables_multiindex_rejected() -> None:
+    """An MI dim-coord is rejected at construction with a reset_index hint."""
     mi = pd.MultiIndex.from_product([[0, 1], ["a", "b"]], names=("l1", "l2"))
     mi.name = "multi"
-    with pytest.raises(ValueError, match=r"v1 convention does not support"):
+    with pytest.raises(ValueError, match=r"convention does not support"):
         Model().add_variables(lower=0, upper=1, coords=[mi], name="x")
 
 
-@pytest.mark.v1
-def test_add_constraint_and_objective_multiindex_rejected_v1() -> None:
-    """v1: an MI forced onto an expression is rejected at the constraint/objective."""
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda x: x,
+        lambda x: 1 * x,
+        lambda x: x * x,
+        lambda x: x >= 0,
+    ],
+    ids=["variable", "linear", "quadratic", "constraint"],
+)
+def test_assign_coords_multiindex_rejected(backend: Model, build: Any) -> None:
     mi = pd.MultiIndex.from_product([[0, 1], ["a", "b"]], names=("l1", "l2"))
-    mi.name = "d"
-    m = Model()
-    x = m.add_variables(coords=[pd.RangeIndex(4, name="d")], name="x")
-    with pytest.raises(ValueError, match=r"constraint .* v1 convention does not"):
-        m.add_constraints((1 * x).assign_coords(d=mi) >= 0, name="c")
-    with pytest.raises(ValueError, match=r"objective .* v1 convention does not"):
-        m.add_objective((1 * x).assign_coords(d=mi))
+    x = backend.add_variables(coords=[pd.RangeIndex(4, name="d")], name="x")
+    with pytest.raises(ValueError, match=r"assign_coords uses dimension 'd'"):
+        build(x).assign_coords(xr.Coordinates.from_pandas_multiindex(mi, "d"))

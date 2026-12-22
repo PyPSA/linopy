@@ -13,10 +13,8 @@ import xarray as xr
 
 from linopy import Model
 from linopy.common import (
-    assign_multiindex_safe,
+    assign_fields,
     best_int,
-    coords_from_dataset,
-    coords_to_dataset_vars,
     get_dims_with_index_levels,
     get_printout_labels,
     is_constant,
@@ -46,72 +44,12 @@ def test_best_int() -> None:
         best_int(9223372036854775808)
 
 
-def test_assign_multiindex_safe() -> None:
-    # Create a multi-indexed dataset
-    index = pd.MultiIndex.from_product([["A", "B"], [1, 2]], names=["letter", "number"])
-    data = xr.DataArray([1, 2, 3, 4], dims=["index"], coords={"index": index})
-    ds = xr.Dataset({"value": data})
-
-    # This would now warn about the index deletion of single index level
-    # ds["humidity"] = data
-
-    # Case 1: Assigning a single DataArray
-    result = assign_multiindex_safe(ds, humidity=data)
-    assert "humidity" in result
-    assert "value" in result
-    assert result["humidity"].equals(data)
-
-    # Case 2: Assigning a Dataset
-    result = assign_multiindex_safe(ds, **xr.Dataset({"humidity": data}))  # type: ignore
-    assert "humidity" in result
-    assert "value" in result
-    assert result["humidity"].equals(data)
-
-    # Case 3: Assigning multiple DataArrays
-    result = assign_multiindex_safe(ds, humidity=data, pressure=data)
-    assert "humidity" in result
-    assert "pressure" in result
-    assert "value" in result
-    assert result["humidity"].equals(data)
-    assert result["pressure"].equals(data)
-
-
-def test_coords_dataset_vars_roundtrip_multiindex() -> None:
-    """MultiIndex and plain coords survive serialization to Dataset vars and back."""
-    mi = pd.MultiIndex.from_product(
-        [[2020, 2030], ["t1", "t2"]], names=("period", "time-step")
-    )
-    mi.name = "snap-shot"
-    plain = pd.Index([1, 2, 3], name="my-simple")
-
-    ds = xr.Dataset(coords_to_dataset_vars([mi, plain]))
-    assert not any("-" in str(k) for k in ds)
-    restored = coords_from_dataset(ds, ["snap-shot", "my-simple"])
-
-    assert isinstance(restored[0], pd.MultiIndex)
-    assert restored[0].equals(mi)
-    assert list(restored[0].names) == ["period", "time-step"]
-    assert restored[0].name == "snap-shot"
-    assert restored[1].equals(plain)
-    assert restored[1].name == "my-simple"
-
-
-def test_coords_from_dataset_reads_name_keyed_format() -> None:
-    """Files written before the positional format keyed the variables by name."""
-    ds = xr.Dataset(
-        {
-            "_coord_snapshot_level_period": ("a", [2020, 2030]),
-            "_coord_snapshot_level_timestep": ("b", ["t1", "t2"]),
-            "_coord_snapshot_codes": (("c", "d"), [[0, 0], [0, 1], [1, 0], [1, 1]]),
-            "_coord_simple": ("e", [1, 2, 3]),
-        }
-    )
-    mi, plain = coords_from_dataset(ds, ["snapshot", "simple"])
-    want = pd.MultiIndex.from_product(
-        [[2020, 2030], ["t1", "t2"]], names=("period", "timestep")
-    )
-    assert mi.equals(want) and mi.name == "snapshot"
-    assert plain.equals(pd.Index([1, 2, 3])) and plain.name == "simple"
+def test_assign_fields_replaces_without_aligning() -> None:
+    ds = xr.Dataset({"vars": ("_term", [0, 1, 2]), "const": 1.0}, attrs={"a": 1})
+    result = assign_fields(ds, vars=xr.DataArray([5], dims="_term"), scaling=2.0)
+    assert list(result) == ["const", "vars", "scaling"]
+    assert result.sizes["_term"] == 1
+    assert result.attrs == {"a": 1}
 
 
 def test_iterate_slices_basic() -> None:
@@ -234,65 +172,10 @@ def test_get_dims_with_index_levels() -> None:
         coords={"time": pd.date_range("2024-01-01", periods=3), "lat": [0, 1]},
     )
 
-    # Case 2: Dataset with a multi-index dimension
-    stations_index = pd.MultiIndex.from_product(
-        [["USA", "Canada"], ["NYC", "Toronto"]], names=["country", "city"]
-    )
-    stations_coords = xr.Coordinates.from_pandas_multiindex(stations_index, "station")
-    ds2 = xr.Dataset(
-        {"temp": (("time", "station"), np.random.rand(3, 4))},  # noqa: NPY002
-        coords={"time": pd.date_range("2024-01-01", periods=3), **stations_coords},
-    )
-
-    # Case 3: Dataset with unnamed multi-index levels
-    unnamed_stations_index = pd.MultiIndex.from_product(
-        [["USA", "Canada"], ["NYC", "Toronto"]]
-    )
-    unnamed_stations_coords = xr.Coordinates.from_pandas_multiindex(
-        unnamed_stations_index, "station"
-    )
-    ds3 = xr.Dataset(
-        {"temp": (("time", "station"), np.random.rand(3, 4))},  # noqa: NPY002
-        coords={
-            "time": pd.date_range("2024-01-01", periods=3),
-            **unnamed_stations_coords,
-        },
-    )
-
-    # Case 4: Dataset with multiple multi-indexed dimensions
-    locations_index = pd.MultiIndex.from_product(
-        [["North", "South"], ["A", "B"]], names=["region", "site"]
-    )
-    locations_coords = xr.Coordinates.from_pandas_multiindex(
-        locations_index, "location"
-    )
-
-    ds4 = xr.Dataset(
-        {"temp": (("time", "station", "location"), np.random.rand(2, 4, 4))},  # noqa: NPY002
-        coords={
-            "time": pd.date_range("2024-01-01", periods=2),
-            **stations_coords,
-            **locations_coords,
-        },
-    )
-
     # Run tests
 
     # Test case 1: Regular dimensions
     assert get_dims_with_index_levels(ds1) == ["time", "lat"]
-
-    # Test case 2: Named multi-index
-    assert get_dims_with_index_levels(ds2) == ["time", "station (country, city)"]
-
-    # Test case 3: Unnamed multi-index
-    assert get_dims_with_index_levels(ds3) == [
-        "time",
-        "station (station_level_0, station_level_1)",
-    ]
-
-    # Test case 4: Multiple multi-indices
-    expected = ["time", "station (country, city)", "location (region, site)"]
-    assert get_dims_with_index_levels(ds4) == expected
 
     # Test case 5: Empty dataset
     ds5 = xr.Dataset()
@@ -322,15 +205,39 @@ def test_get_printout_labels() -> None:
     multi = get_printout_labels(flat, ["node"])[0]
     assert multi == [("a", 1), ("a", 2), ("b", 1), ("b", 2)]
 
-    single = flat.drop_vars("tech")
-    assert list(get_printout_labels(single, ["node"])[0]) == ["a", "a", "b", "b"]
+    single = flat.drop_vars("tech").assign_coords(region=("node", list("abcd")))
+    assert list(get_printout_labels(single, ["node"])[0]) == ["a", "b", "c", "d"]
+
+    # aux coords with repeated values do not identify the dim: its index
+    # labels it and they are shown next to it
+    annotated = xr.Dataset(coords={"day": [10, 11, 12, 13]}).assign_coords(
+        week=("day", ["w1", "w1", "w2", "w2"]), month=("day", ["jan"] * 4)
+    )
+    day_labels = get_printout_labels(annotated, ["day"])[0]
+    assert list(day_labels) == [
+        "10 (w1, jan)",
+        "11 (w1, jan)",
+        "12 (w2, jan)",
+        "13 (w2, jan)",
+    ]
+    assert day_labels[1:3] == ["11 (w1, jan)", "12 (w2, jan)"]
+    assert get_dims_with_index_levels(annotated) == ["day (aux: week, month)"]
+
+    # without an index the positions label the dim
+    non_unique = flat.drop_vars("tech")
+    assert list(get_printout_labels(non_unique, ["node"])[0]) == [
+        "0 (a)",
+        "1 (a)",
+        "2 (b)",
+        "3 (b)",
+    ]
 
 
 def test_label_coord() -> None:
     mi = pd.MultiIndex.from_product([["a", "b"], [1, 2]], names=["region", "tech"])
     flat = xr.DataArray(np.zeros(4), coords=[mi], dims=["node"]).reset_index("node")
     assert label_coord(flat, ["node"], [2]) == {"node": ("b", 1)}
-    assert label_coord(flat.drop_vars("tech"), ["node"], [2]) == {"node": "b"}
+    assert label_coord(flat.drop_vars("tech"), ["node"], [2]) == {"node": 2}
 
     plain = xr.DataArray(np.zeros(3), coords=[pd.Index([10, 20, 30], name="t")])
     assert label_coord(plain, ["t"], [1]) == {"t": 20}

@@ -11,6 +11,8 @@ import os
 import re
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
 from types import MappingProxyType
@@ -20,32 +22,32 @@ from warnings import warn
 import numpy as np
 import pandas as pd
 import xarray as xr
-from deprecation import deprecated
 from numpy import inf
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
 from xarray import DataArray, Dataset
-from xarray.core.types import T_Chunks
 
 from linopy import solvers
-from linopy.alignment import as_dataarray, broadcast_to_coords
+from linopy.alignment import (
+    _as_index,
+    _coords_to_dict,
+    as_dataarray,
+    broadcast_to_coords,
+)
 from linopy.common import (
     _as_renamed_index,
-    assign_coords_multiindex_safe,
-    assign_multiindex_safe,
     assigned_labels,
     best_int,
     coords_reorder_set,
     maybe_replace_sign,
     maybe_replace_signs,
+    reassign_coords,
     replace_by_map,
     to_path,
 )
-from linopy.config import SPARSE_DEPRECATION
 from linopy.constants import (
     FACTOR_DIM,
     GREATER_EQUAL,
-    HELPER_DIMS,
     LESS_EQUAL,
     SOS_BIG_M_ATTR,
     SOS_DIM_ATTR,
@@ -58,17 +60,17 @@ from linopy.constants import (
 from linopy.constraints import (
     AnonymousScalarConstraint,
     Constraint,
-    ConstraintBase,
     Constraints,
-    CSRConstraint,
+    model_store,
 )
-from linopy.csr import _densify_notice
+from linopy.csr import CSRStore
 from linopy.dualization import dualize
 from linopy.expressions import (
     Expressions,
     LinearExpression,
     QuadraticExpression,
     ScalarLinearExpression,
+    copy_expression,
 )
 from linopy.io import (
     copy,
@@ -90,17 +92,14 @@ from linopy.piecewise import (
     add_piecewise_formulation,
 )
 from linopy.remote import RemoteHandler
-from linopy.scaling import validate_scaling
-from linopy.semantics import enforce_no_multiindex, is_v1, warn_outside_linopy
-
-try:
-    from linopy.remote import OetcHandler
-except ImportError:
-    OetcHandler = None  # type: ignore
+from linopy.restrict.matrix import DROPPED_ROW_TOL
+from linopy.scaling import scalar_scaling, validate_scaling
+from linopy.semantics import check_user_nan, enforce_no_multiindex, warn_outside_linopy
 from linopy.solver_capabilities import solver_supports
 from linopy.solvers import (
     IO_APIS,
     SolverFeature,
+    _iis_not_supported,
     available_solvers,
 )
 from linopy.sos_reformulation import (
@@ -109,7 +108,9 @@ from linopy.sos_reformulation import (
     sos_reformulation_context,
     undo_sos_reformulation,
 )
+from linopy.store import DenseStore, Store, laid_on, on_cells, on_coords
 from linopy.types import (
+    Chunks,
     ConstantLike,
     ConstraintLike,
     ExpressionLike,
@@ -121,18 +122,75 @@ from linopy.variables import ScalarVariable, Variable, Variables
 
 if TYPE_CHECKING:
     from linopy.piecewise import PiecewiseFormulation
+    from linopy.restrict.window import WindowModel
+    from linopy.spec.api import SpecLike
 
 logger = logging.getLogger(__name__)
 
 DtypeKey = Literal["labels"]
 
 
-def _check_infinities(sign: Any, rhs: Any, name: str) -> None:
+def _check_infinities(
+    sign: Any, rhs: Any, name: str, where: np.ndarray | None = None
+) -> None:
+    sign, rhs = np.asarray(sign), np.asarray(rhs)
+    if not np.isinf(rhs).any():
+        return
     invalid = ((sign == LESS_EQUAL) & (rhs == -np.inf)) | (
         (sign == GREATER_EQUAL) & (rhs == np.inf)
     )
-    if np.any(invalid):
+    if np.any(invalid if where is None else invalid & where):
         raise ValueError(f"Constraint {name} contains incorrect infinite values.")
+
+
+_VARIABLE_FIELDS = ("lower", "upper", "scaling", "labels")
+
+
+def _variables_on(
+    coords: Sequence[Sequence | pd.Index] | Mapping,
+    lower: Any,
+    upper: Any,
+    scaling: DataArray,
+    mask: Any,
+) -> tuple[Dataset, np.ndarray | None] | None:
+    """
+    The dataset of a variable laid out in numpy, with its mask as an array,
+    when ``coords`` labels every dim with an index and each bound,
+    ``scaling`` and the mask is a number or a DataArray lying on them; else
+    None, for the aligning path. An ``xarray.Coordinates`` is the grid as it
+    is, its auxiliary coordinates and attrs kept.
+    """
+    if isinstance(coords, xr.Coordinates):
+        if set(coords.xindexes) != set(coords.dims):
+            return None
+        grid = coords
+    else:
+        expected = _coords_to_dict(coords)
+        if any(
+            isinstance(v, DataArray) and v.coords.keys() - v.dims
+            for v in expected.values()
+        ):
+            return None
+        grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
+    if not grid.dims or not set(grid).isdisjoint(_VARIABLE_FIELDS):
+        return None
+    like, dims = on_coords({}, grid), tuple(grid.dims)
+    shape = tuple(grid.sizes[d] for d in dims)
+
+    def laid(value: Any) -> np.ndarray | None:
+        if isinstance(value, int | float | np.number):
+            return np.broadcast_to(np.asarray(value), shape)
+        return laid_on(value, dims, like) if isinstance(value, DataArray) else None
+
+    bounds = {"lower": laid(lower), "upper": laid(upper), "scaling": laid(scaling)}
+    on_grid = None if mask is None else laid(mask)
+    if any(v is None for v in bounds.values()) or (mask is not None) is (
+        on_grid is None
+    ):
+        return None
+    fields = {k: xr.Variable(dims, v) for k, v in bounds.items()}
+    fields["labels"] = xr.Variable(dims, np.full(shape, -1))
+    return on_coords(fields, grid), None if on_grid is None else on_grid.astype(bool)
 
 
 class Model:
@@ -169,9 +227,8 @@ class Model:
     _connameCounter: int
     _pwlCounter: int
     _blocks: DataArray | None
-    _chunk: T_Chunks
+    _chunk: Chunks | None
     _force_dim_names: bool
-    _freeze_constraints: bool
     _sparse: bool
     _set_names_in_solver_io: bool
     _solver_dir: Path
@@ -199,8 +256,6 @@ class Model:
         # TODO: check if these should not be mutable
         "_chunk",
         "_force_dim_names",
-        "_auto_mask",
-        "_freeze_constraints",
         "_sparse",
         "_set_names_in_solver_io",
         "_solver_dir",
@@ -233,13 +288,11 @@ class Model:
     def __init__(
         self,
         solver_dir: str | None = None,
-        chunk: T_Chunks = None,
+        chunk: Chunks | None = None,
         force_dim_names: bool = False,
-        auto_mask: bool = False,
-        freeze_constraints: bool | None = None,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
-        sparse: bool = False,
+        sparse: bool = True,
     ) -> None:
         """
         Initialize the linopy model.
@@ -252,22 +305,14 @@ class Model:
             directory.
         chunk : int, optional
             Chunksize used when assigning data, this can speed up large
-            programs while keeping memory-usage low. The default is None.
+            programs while keeping memory-usage low. Requires
+            ``sparse=False``. The default is None.
         force_dim_names : bool
             Whether assigned variables, constraints and data should always have
             custom dimension names, i.e. not matching dimension names "dim_0",
             "dim_1" and so on. These helps to avoid unintended broadcasting
             over dimension. Especially the use of pandas DataFrames and Series
             may become safer.
-        auto_mask : bool
-            Whether to automatically mask variables and constraints where
-            bounds, coefficients, or RHS values contain NaN. The default is
-            False.
-        freeze_constraints : bool, optional
-            Deprecated, use ``sparse=True`` instead. Whether constraints added
-            to the model are frozen to the CSR-backed representation by
-            default, without making expressions sparse. Raises together with
-            ``sparse=True``. The default is False.
         set_names_in_solver_io : bool
             Whether direct solver exports should include variable and
             constraint names by default. Names cost build time and are not
@@ -281,18 +326,19 @@ class Model:
             ``np.int64`` upfront to avoid that mid-build upcast.
         sparse : bool
             Build the model on the sparse (CSR) path, exposed read-only as
-            ``Model.sparse``. ``groupby(...).sum()`` and ``@``/``dot`` against
-            a constant return CSR-backed expressions, and ``add_constraints``
-            freezes constraints to a CSRConstraint unless ``freeze=False`` is
-            passed. Requires v1 semantics and no ``chunk``. See
-            :mod:`linopy.csr`. The default is False.
+            ``Model.sparse``. Every expression is then built on the CSR store
+            (``Model.store_cls``), from :meth:`Variable.to_linexpr` on:
+            arithmetic, ``groupby(...).sum()``, ``@``/``dot`` and the
+            constraint lhs held by ``add_constraints``. Variables stay dense.
+            ``Model(sparse=False)`` builds every expression on the dense
+            xarray store instead, which ``chunk`` requires. See
+            :mod:`linopy.csr`. The default is True.
 
         Returns
         -------
         linopy.Model
         """
         self._sparse: bool = bool(sparse)
-        self._check_sparse_semantics()
         self._dtypes: dict[DtypeKey, type[np.signedinteger]] = self._resolve_dtypes(
             dtypes
         )
@@ -314,10 +360,6 @@ class Model:
 
         self.chunk = chunk
         self._force_dim_names: bool = bool(force_dim_names)
-        self._auto_mask: bool = bool(auto_mask)
-        self._freeze_constraints: bool = False
-        if freeze_constraints is not None:
-            self.freeze_constraints = freeze_constraints
         self._set_names_in_solver_io: bool = bool(set_names_in_solver_io)
         self._piecewise_formulations: dict[str, PiecewiseFormulation] = {}
         self._relaxed_registry: dict[str, str] = {}
@@ -447,9 +489,121 @@ class Model:
         """
         Set the parameters of the model.
         """
-        self._parameters = (
-            value.copy() if isinstance(value, Dataset) else Dataset(value)
-        )
+        parameters = value.copy() if isinstance(value, Dataset) else Dataset(value)
+        enforce_no_multiindex(parameters, context="parameters")
+        self._parameters = parameters
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: SpecLike,
+        sources: Mapping[str, Any] | Dataset,
+        store: bool = False,
+        expressions: bool = True,
+        rename: Mapping[str, str] | Callable[[str], str] | None = None,
+        dim_order: Sequence[str] | None = None,
+        **model_kwargs: Any,
+    ) -> Model:
+        """
+        A new model built from a mathspec program with its data.
+
+        Requires the ``mathspec`` package (``pip install "linopy[spec]"``).
+        Variables, constraints, the objective and the named expressions
+        holding a variable term are added as the spec declares them; nothing
+        of the spec itself is kept. Read the named expressions with
+        :func:`linopy.spec.evaluate`.
+
+        Parameters
+        ----------
+        spec : str, pathlib.Path, dict or mathspec.Spec
+            The spec: a path, YAML text, a mapping or a loaded ``Spec``. A
+            ``str`` is always YAML text; pass a file as a ``pathlib.Path``.
+            A one-line ``str`` ending in ``.yaml`` or ``.yml`` reads like a
+            file name and is refused.
+        sources : mapping or xarray.Dataset
+            Data keyed by declared name. A dimension is a flat sequence of
+            unique labels, or a table with one column named for it. A
+            parameter is a pandas or polars ``DataFrame`` with exactly one
+            column per dimension and its values under its own name, a
+            ``DataArray`` over its dimensions, or one number if it has none.
+            A mapping is keyed ``<subject>.<mapping>`` and is a table with
+            the subject's column and the label each row maps to under the
+            mapping's name; a label without a row maps to nothing, which only
+            ``missing: absent`` admits. A table exporting the Arrow stream
+            interface, e.g. a pyarrow Table or a DuckDB relation, is read into
+            polars once. See :doc:`spec-data`.
+        store : bool, default False
+            Write the spec's parameters, unfilled with a missing row a NaN
+            hole, into ``model.parameters`` under their declared names, and
+            each member and mapping as the coordinate ``<dimension>.<column>``
+            along its dimension. They travel with the model through netcdf, and
+            ``Model.from_spec(spec, model.parameters, store=True)`` rebuilds
+            the model from them, edits included. An edit reaches the
+            variables, constraints and objective only on that rebuild, while
+            :func:`linopy.spec.evaluate` reads it at once.
+        expressions : bool, default True
+            Add the named expressions holding a variable term to
+            ``model.expressions``. A build is faster without them, and
+            :func:`linopy.spec.evaluate` reads them either way.
+        rename : mapping or function, optional
+            The model name of each variable and constraint, keyed by its
+            spec name, as :meth:`pandas.DataFrame.rename` takes it: a mapping
+            or a function. An entry a mapping leaves out keeps its spec
+            name, and the entries a ``piecewise:`` curve expands into are
+            named too. Expressions and duals in the spec keep reading spec
+            names. Pass the same *rename* to :func:`linopy.spec.evaluate`.
+        dim_order : sequence of str, optional
+            The axis order of each variable, constraint and named expression
+            the spec builds, and so the order its labels are allocated in.
+            The dims of an entry named here come first, in this order; the
+            rest keep the order ``None`` gives them: by name, except that a
+            dim only the data side of a constraint carries, such as a
+            piecewise breakpoint dim, comes last. A name an entry lacks is
+            ignored there. For instance, ``dim_order=["store"]`` builds a
+            variable over ``snapshot`` and ``store`` as
+            ``(store, snapshot)``, where ``None`` gives
+            ``(snapshot, store)``. Pass the same *dim_order* to
+            :func:`linopy.spec.evaluate`.
+        **model_kwargs
+            Passed to :class:`Model`, such as ``solver_dir``. The model is
+            always sparse, ``Model(sparse=True)``.
+
+        Returns
+        -------
+        linopy.Model
+
+        Raises
+        ------
+        ValueError
+            If *spec* is a one-line ``str`` ending in ``.yaml`` or ``.yml``.
+        ValueError
+            If *model_kwargs* holds ``sparse=False``.
+        linopy.spec.SpecDataError
+            If the data does not fit the spec.
+        KeyError
+            If a key of a mapping *rename* names no variable or constraint.
+        ValueError
+            If *rename* gives two variables, or two constraints, one name.
+        TypeError
+            If *dim_order* is a ``str``.
+        ValueError
+            If *dim_order* names a dim twice.
+
+        Warns
+        -----
+        EvolvingAPIWarning
+            Once per session: the spec API is newly added and may change in
+            minor releases.
+        """
+        from linopy.spec.api import build_into
+
+        if not model_kwargs.pop("sparse", True):
+            raise ValueError(
+                "Model.from_spec builds a sparse model only: drop sparse=False."
+            )
+        model = cls(sparse=True, **model_kwargs)
+        build_into(model, spec, sources, store, expressions, rename, dim_order)
+        return model
 
     @property
     def solution(self) -> Dataset:
@@ -497,19 +651,22 @@ class Model:
             self._termination_condition = TerminationCondition[value].value
 
     @property
-    def chunk(self) -> T_Chunks:
+    def chunk(self) -> Chunks | None:
         """
         Chunk sizes of the model.
         """
         return self._chunk
 
     @chunk.setter
-    def chunk(self, value: T_Chunks) -> None:
+    def chunk(self, value: Chunks | None) -> None:
         """
         Set the chunk sizes of the model.
         """
         if value and self._sparse:
-            raise ValueError("A sparse model does not support `chunk`.")
+            raise ValueError(
+                "A sparse model does not support `chunk`: pass "
+                "`Model(sparse=False, chunk=...)`."
+            )
         self._chunk = value
 
     @property
@@ -533,54 +690,25 @@ class Model:
         self._force_dim_names = bool(value)
 
     @property
-    def auto_mask(self) -> bool:
-        """
-        If True, automatically mask variables and constraints where bounds,
-        coefficients, or RHS values contain NaN.
-        """
-        return self._auto_mask
-
-    @auto_mask.setter
-    def auto_mask(self, value: bool) -> None:
-        """
-        Set whether to automatically mask variables and constraints with NaN values.
-        """
-        self._auto_mask = bool(value)
-
-    @property
-    def freeze_constraints(self) -> bool:
-        """Whether constraints are frozen to CSR by default when added."""
-        return self._sparse or self._freeze_constraints
-
-    @freeze_constraints.setter
-    def freeze_constraints(self, value: bool) -> None:
-        if self._sparse:
-            raise ValueError(
-                "A sparse model freezes constraints by default; pass `freeze=` "
-                "to add_constraints instead."
-            )
-        warn_outside_linopy(
-            f"Model.freeze_constraints {SPARSE_DEPRECATION}, or "
-            "add_constraints(..., freeze=True) per constraint.",
-            FutureWarning,
-        )
-        self._freeze_constraints = bool(value)
-
-    @property
     def sparse(self) -> bool:
         """
         Whether the model is built on the sparse (CSR) path, set once by
-        ``Model(sparse=True)``.
+        ``Model(sparse=...)``.
         """
         return self._sparse
 
-    def _check_sparse_semantics(self) -> None:
-        """Raise if the model is sparse but the semantics are legacy."""
-        if self._sparse and not is_v1():
-            raise ValueError(
-                "Model(sparse=True) requires v1 semantics; opt in with "
-                "linopy.options['semantics'] = 'v1'."
-            )
+    @property
+    def store_cls(self) -> type[Store]:
+        """
+        The store class the construction seam builds on: ``to_linexpr``,
+        ``LinearExpression.from_coo``, ``groupby(...).sum()``, ``@`` and the
+        netcdf reader yield a
+        :class:`~linopy.csr.CSRStore` in a sparse model and a
+        :class:`~linopy.store.DenseStore` otherwise. Quadratic products,
+        ``rolling``, ``cumsum`` and the ``LinearExpression`` constructor
+        build dense.
+        """
+        return CSRStore if self._sparse else DenseStore
 
     @property
     def set_names_in_solver_io(self) -> bool:
@@ -654,7 +782,6 @@ class Model:
             "_connameCounter",
             "_pwlCounter",
             "force_dim_names",
-            "auto_mask",
             "set_names_in_solver_io",
         ]
 
@@ -686,7 +813,9 @@ class Model:
         """
         return self.variables[key]
 
-    def check_force_dim_names(self, ds: DataArray | Dataset) -> None:
+    def check_force_dim_names(
+        self, ds: DataArray | Dataset | LinearExpression | QuadraticExpression
+    ) -> None:
         """
         Ensure that the added data does not lead to unintended broadcasting.
 
@@ -713,10 +842,10 @@ class Model:
                 "Added data contains non-customized dimension names. This is not "
                 "allowed when setting `force_dim_names` to True."
             )
-        else:
-            return
 
-    def _check_valid_dim_names(self, ds: DataArray | Dataset) -> None:
+    def _check_valid_dim_names(
+        self, ds: DataArray | Dataset | LinearExpression | QuadraticExpression
+    ) -> None:
         """
         Ensure that the added data does not lead to a naming conflict.
 
@@ -826,7 +955,8 @@ class Model:
         ------
         ValueError
             If neither lower bound and upper bound have coordinates, nor
-            `coords` are directly given.
+            `coords` are directly given, or if ``lower`` or ``upper`` contain
+            NaN at a position not excluded by ``mask``.
 
         Returns
         -------
@@ -943,56 +1073,57 @@ class Model:
                     "Semi-continuous variables require a positive scalar lower bound."
                 )
 
-        lower_da = broadcast_to_coords(lower, coords, label="lower bound", **kwargs)
-        upper_da = broadcast_to_coords(upper, coords, label="upper bound", **kwargs)
         if np.isscalar(scaling):
             scaling_da = DataArray(scaling)
         else:
             scaling_da = broadcast_to_coords(
                 scaling, coords, label="variable scaling", **kwargs
             )
-        data = Dataset(
-            {
-                "lower": lower_da,
-                "upper": upper_da,
-                "scaling": validate_scaling(scaling_da, "variable scaling"),
-                "labels": -1,
-            }
+        scaling_da = validate_scaling(scaling_da, "variable scaling")
+        laid = (
+            None
+            if coords is None or kwargs
+            else _variables_on(coords, lower, upper, scaling_da, mask)
         )
-        (data,) = xr.broadcast(data)
+        if laid is not None:
+            data, on_grid = laid
+        else:
+            lower_da = broadcast_to_coords(lower, coords, label="lower bound", **kwargs)
+            upper_da = broadcast_to_coords(upper, coords, label="upper bound", **kwargs)
+            data = Dataset(
+                {
+                    "lower": lower_da,
+                    "upper": upper_da,
+                    "scaling": scaling_da,
+                    "labels": -1,
+                }
+            )
+            (data,) = xr.broadcast(data)
+            on_grid = None
+            if mask is not None:
+                on_grid = broadcast_to_coords(
+                    mask,
+                    coords if coords is not None else data.coords,
+                    label="mask",
+                    **kwargs,
+                ).values.astype(bool)
         self.check_force_dim_names(data)
         self._check_valid_dim_names(data)
 
-        if mask is not None:
-            mask = broadcast_to_coords(
-                mask,
-                coords if coords is not None else data.coords,
-                label="mask",
-                **kwargs,
-            ).astype(bool)
-
-        # Auto-mask based on NaN in bounds (use numpy for speed)
-        if self.auto_mask:
-            auto_mask_values = ~np.isnan(data.lower.values) & ~np.isnan(
-                data.upper.values
-            )
-            auto_mask_arr = DataArray(
-                auto_mask_values, coords=data.coords, dims=data.dims
-            )
-            if mask is not None:
-                mask = mask & auto_mask_arr
-            else:
-                mask = auto_mask_arr
+        nan_bounds = np.isnan(data.lower.values) | np.isnan(data.upper.values)
+        if on_grid is not None:
+            nan_bounds &= on_grid
+        if nan_bounds.any():
+            check_user_nan("variable bound")
 
         start = self._xCounter
         end = start + data.labels.size
-        data.labels.values = self._allocate_labels(start, end).reshape(
-            data.labels.shape
-        )
+        labels = self._allocate_labels(start, end).reshape(data.labels.shape)
         self._xCounter += data.labels.size
 
-        if mask is not None:
-            data.labels.values = np.where(mask.values, data.labels.values, -1)
+        data.labels.values = (
+            labels if on_grid is None else np.where(on_grid, labels, -1)
+        )
 
         data = data.assign_attrs(
             label_range=(start, end),
@@ -1074,8 +1205,8 @@ class Model:
             expr = self.linexpr(*data)
         else:
             expr = data
-        self.check_force_dim_names(expr.data)
-        self._check_valid_dim_names(expr.data)
+        self.check_force_dim_names(expr)
+        self._check_valid_dim_names(expr)
 
         if mask is not None:
             mask = as_dataarray(mask, coords=expr.coords, dims=expr.dims).astype(bool)
@@ -1083,6 +1214,7 @@ class Model:
         if self.chunk:
             expr = expr.chunk(self.chunk)
 
+        expr = copy_expression(expr, self, deep=False)
         expr.attrs["name"] = name
         self.expressions.add(expr)
         return expr
@@ -1170,7 +1302,7 @@ class Model:
         sign: SignLike | None,
         rhs: ConstantLike | VariableLike | ExpressionLike | None,
         coords: Sequence[Sequence | pd.Index] | Mapping | None = None,
-    ) -> ConstraintBase:
+    ) -> Constraint:
         """Build the anonymous constraint from an ``lhs`` and optional ``sign``/``rhs``."""
         msg_required = (
             f"`sign` and `rhs` are required when `lhs` is a {type(lhs).__name__}."
@@ -1195,7 +1327,7 @@ class Model:
             if sign is not None or rhs is not None:
                 raise ValueError(msg_must_be_none)
             return lhs.to_constraint()
-        elif isinstance(lhs, ConstraintBase):
+        elif isinstance(lhs, Constraint):
             if sign is not None or rhs is not None:
                 raise ValueError(msg_must_be_none)
             return lhs
@@ -1210,72 +1342,26 @@ class Model:
             )
 
     def _allocate_constraint_labels(
-        self, data: Dataset, name: str, mask: DataArray | None = None
-    ) -> Dataset:
-        """Assign label ranges from the constraint counter and apply an optional mask."""
+        self, like: DataArray, mask: DataArray | None = None
+    ) -> tuple[DataArray, tuple[int, int]]:
+        """
+        Labels shaped like ``like`` from the constraint counter, ``-1`` where
+        the optional ``mask`` is False, and their label range.
+        """
         start = self._cCounter
-        end = start + data.labels.size
-        data.labels.values = self._allocate_labels(start, end).reshape(
-            data.labels.shape
+        end = start + like.size
+        labels = like.copy(
+            deep=False, data=self._allocate_labels(start, end).reshape(like.shape)
         )
-        self._cCounter += data.labels.size
+        self._cCounter = end
         if mask is not None:
-            data.labels.values = np.where(mask.values, data.labels.values, -1)
-        return data.assign_attrs(label_range=(start, end), name=name)
-
-    @overload
-    def add_constraints(
-        self,
-        lhs: VariableLike
-        | ExpressionLike
-        | ConstraintLike
-        | Sequence[tuple[ConstantLike, VariableLike | str]]
-        | Callable,
-        sign: SignLike | None = ...,
-        rhs: ConstantLike | VariableLike | ExpressionLike | None = ...,
-        name: str | None = ...,
-        coords: Sequence[Sequence | pd.Index] | Mapping | None = ...,
-        mask: MaskLike | None = ...,
-        freeze: Literal[False] = ...,
-        scaling: ConstantLike = ...,
-        penalty: ConstantLike | None = ...,
-    ) -> Constraint: ...
-
-    @overload
-    def add_constraints(
-        self,
-        lhs: VariableLike
-        | ExpressionLike
-        | ConstraintLike
-        | Sequence[tuple[ConstantLike, VariableLike | str]]
-        | Callable,
-        sign: SignLike | None = ...,
-        rhs: ConstantLike | VariableLike | ExpressionLike | None = ...,
-        name: str | None = ...,
-        coords: Sequence[Sequence | pd.Index] | Mapping | None = ...,
-        mask: MaskLike | None = ...,
-        freeze: Literal[True] = ...,
-        scaling: ConstantLike = ...,
-        penalty: None = ...,
-    ) -> CSRConstraint: ...
-
-    @overload
-    def add_constraints(
-        self,
-        lhs: VariableLike
-        | ExpressionLike
-        | ConstraintLike
-        | Sequence[tuple[ConstantLike, VariableLike | str]]
-        | Callable,
-        sign: SignLike | None = ...,
-        rhs: ConstantLike | VariableLike | ExpressionLike | None = ...,
-        name: str | None = ...,
-        coords: Sequence[Sequence | pd.Index] | Mapping | None = ...,
-        mask: MaskLike | None = ...,
-        freeze: bool | None = ...,
-        scaling: ConstantLike = ...,
-        penalty: ConstantLike | None = ...,
-    ) -> ConstraintBase: ...
+            if mask.dims == labels.dims:
+                labels = labels.copy(
+                    deep=False, data=np.where(mask.values, labels.values, -1)
+                )
+            else:
+                labels = labels.where(mask, -1)
+        return labels, (start, end)
 
     def add_constraints(
         self,
@@ -1289,10 +1375,9 @@ class Model:
         name: str | None = None,
         coords: Sequence[Sequence | pd.Index] | Mapping | None = None,
         mask: MaskLike | None = None,
-        freeze: bool | None = None,
         scaling: ConstantLike = 1,
         penalty: ConstantLike | None = None,
-    ) -> ConstraintBase:
+    ) -> Constraint:
         """
         Assign a new, possibly multi-dimensional array of constraints to the
         model.
@@ -1304,7 +1389,7 @@ class Model:
 
         Parameters
         ----------
-        lhs : linopy.LinearExpression/linopy.ConstraintBase/callable
+        lhs : linopy.LinearExpression/linopy.Constraint/callable
             Left hand side of the constraint(s) or optionally full constraint.
             In case a linear expression is passed, `sign` and `rhs` must not be
             None.
@@ -1326,10 +1411,6 @@ class Model:
             Boolean mask with False values for constraints which are skipped.
             The shape of the mask has to match the shape the added constraints.
             Default is None.
-        freeze : bool, optional
-            If True, convert the constraint to an immutable CSR-backed CSRConstraint
-            for better memory efficiency. If None, freezes if the model is
-            sparse (``Model(sparse=True)``).
         scaling : float/array_like, optional
             Positive finite scaling factor(s) for constraint rows. Solver-side
             left-hand-side coefficients and right-hand-side values are multiplied
@@ -1337,8 +1418,8 @@ class Model:
         penalty : constant-like, optional
             If given, soften the constraint right away by calling
             :meth:`Constraint.soften` with this penalty, adding a slack variable
-            and a penalty term to the objective. A frozen constraint is
-            softened natively on its sparse rows. The resulting Slack is not
+            and a penalty term to the objective. A sparse lhs is softened
+            on its sparse rows. The resulting Slack is not
             returned by this shortcut; retrieve the slack variable(s) from
             model.variables using the derived
             name f"{name}_slack_pos" (and f"{name}_slack_neg" for
@@ -1346,65 +1427,24 @@ class Model:
 
         Returns
         -------
-        constraint : linopy.ConstraintBase
-            The added constraint (Constraint by default, or CSRConstraint if freeze=True).
+        constraint : linopy.Constraint
+            The added constraint, its lhs on the model's store class
+            (:attr:`store_cls`) where it converts.
         """
 
         name = self._resolve_constraint_name(name)
-        if freeze is None:
-            freeze = self.freeze_constraints
-        chunked = bool(freeze and self.chunk)
-        freeze = freeze and not self.chunk
 
         if isinstance(sign, str):
             sign = maybe_replace_sign(sign)
         elif sign is not None:
             sign = maybe_replace_signs(as_dataarray(sign))
 
-        # Capture original RHS for auto-masking before constraint creation
-        # (NaN values in RHS are lost during constraint creation)
-        # Use numpy for speed instead of xarray's notnull()
-        original_rhs_mask = None
-        if self.auto_mask and rhs is not None:
-            rhs_da = as_dataarray(rhs)
-            original_rhs_mask = (rhs_da.coords, rhs_da.dims, ~np.isnan(rhs_da.values))
-
         con = self._constraint_from_lhs(lhs, sign, rhs, coords)
-        if isinstance(con, CSRConstraint) and freeze:
-            if mask is not None:
-                con = con.masked(broadcast_to_coords(mask, con.coords, label="mask"))
-            _check_infinities(con._sign, con._rhs, name)
-            self.check_force_dim_names(con.coords.to_dataset())
-            enforce_no_multiindex(con, context=f"constraint {name!r}")
-            row_scaling = (
-                float(scaling)
-                if isinstance(scaling, int | float | np.number)
-                else broadcast_to_coords(
-                    scaling, con.coords, label="constraint scaling"
-                )
-            )
-            cindex = self._cCounter
-            self._cCounter += con.full_size
-            con = con.assign_labels(cindex, name, row_scaling)
-            return self._soften_added(self.constraints.add(con), penalty)
-        if isinstance(con, CSRConstraint):
-            if chunked:
-                reason = "chunked model, `Model.chunk` adds constraints unfrozen"
-            else:
-                reason = "constraint added unfrozen, `freeze=False`"
-            _densify_notice(reason)
-        data = con.data
 
-        _check_infinities(data.sign, data.rhs, name)
-
-        # ensure helper dimensions are not set as coordinates
-        if drop_dims := set(HELPER_DIMS).intersection(data.coords):
-            # TODO: add a warning here, routines should be safe against this
-            data = data.drop_vars(drop_dims)
-
-        rhs_nan = data.rhs.isnull()
+        rhs = con.rhs
+        rhs_nan = rhs.isnull()
         if rhs_nan.any():
-            data = assign_multiindex_safe(data, rhs=data.rhs.fillna(0))
+            rhs = rhs.fillna(0)
             rhs_mask = ~rhs_nan
             mask = (
                 rhs_mask
@@ -1412,56 +1452,53 @@ class Model:
                 else (as_dataarray(mask).astype(bool) & rhs_mask)
             )
 
-        data["labels"] = -1
-        (data,) = xr.broadcast(data, exclude=[TERM_DIM])
-        row_coords = data.labels.coords
-        data = assign_multiindex_safe(
-            data,
-            scaling=validate_scaling(
-                broadcast_to_coords(scaling, row_coords, label="constraint scaling"),
-                "constraint scaling",
-            ),
-        )
+        row_scaling = scalar_scaling(scaling, "constraint scaling")
+        if row_scaling is None:
+            broadcast = broadcast_to_coords(
+                scaling, rhs.coords, label="constraint scaling"
+            )
+            row_scaling = validate_scaling(broadcast, "constraint scaling")
 
         if mask is not None:
-            mask = broadcast_to_coords(mask, data.coords, label="mask").astype(bool)
-
-        # Auto-mask based on null expressions or NaN RHS (use numpy for speed)
-        if self.auto_mask:
-            # Check if expression is null: all vars == -1
-            # Use max() instead of all() - if max == -1, all are -1 (since valid vars >= 0)
-            # This is ~30% faster for large term dimensions
-            vars_all_invalid = data.vars.values.max(axis=-1) == -1
-            auto_mask_values = ~vars_all_invalid
-            if original_rhs_mask is not None:
-                coords, dims, rhs_notnull = original_rhs_mask
-                if rhs_notnull.shape != auto_mask_values.shape:
-                    rhs_da = DataArray(rhs_notnull, coords=coords, dims=dims)
-                    rhs_notnull = rhs_da.broadcast_like(data.labels).values
-                auto_mask_values = auto_mask_values & rhs_notnull
-            auto_mask_arr = DataArray(
-                auto_mask_values, coords=data.labels.coords, dims=data.labels.dims
+            on_grid = (
+                on_cells(mask, rhs.dims, rhs) if isinstance(mask, DataArray) else None
             )
-            if mask is not None:
-                mask = mask & auto_mask_arr
+            if on_grid is None:
+                mask = broadcast_to_coords(mask, con.coords, label="mask").astype(bool)
             else:
-                mask = auto_mask_arr
+                mask = rhs.copy(deep=False, data=np.asarray(on_grid, dtype=bool))
 
-        self.check_force_dim_names(data)
+        _check_infinities(
+            con.sign,
+            con.rhs,
+            name,
+            None if mask is None else np.asarray(mask.transpose(*con.rhs.dims)),
+        )
 
-        data = self._allocate_constraint_labels(data, name, mask)
+        lhs = con.lhs
+        self.check_force_dim_names(lhs)
+        self._check_valid_dim_names(lhs)
+
+        labels, label_range = self._allocate_constraint_labels(rhs, mask)
+        constraint = con._added(
+            self,
+            name,
+            rhs,
+            labels,
+            row_scaling,
+            {**con.attrs, "label_range": label_range},
+        )
+        enforce_no_multiindex(constraint, context=f"constraint {name!r}")
 
         if self.chunk:
-            data = data.chunk(self.chunk)
+            constraint = constraint.chunk(self.chunk)
 
-        enforce_no_multiindex(data, context=f"constraint {name!r}")
-        constraint = Constraint(data, name=name, model=self, skip_broadcast=True)
-        return self._soften_added(self.constraints.add(constraint, freeze), penalty)
+        return self._soften_added(self.constraints.add(constraint), penalty)
 
     @staticmethod
     def _soften_added(
-        constraint: ConstraintBase, penalty: ConstantLike | None
-    ) -> ConstraintBase:
+        constraint: Constraint, penalty: ConstantLike | None
+    ) -> Constraint:
         if penalty is not None:
             constraint.soften(penalty=penalty)
         return constraint
@@ -1475,7 +1512,7 @@ class Model:
         rhs: ConstantLike | None = None,
         name: str | None = None,
         scaling: ConstantLike = 1,
-    ) -> ConstraintBase:
+    ) -> Constraint:
         """
         Add indicator constraints to the model.
 
@@ -1509,7 +1546,7 @@ class Model:
 
         Returns
         -------
-        linopy.constraints.ConstraintBase
+        linopy.constraints.Constraint
             The added indicator constraint.
         """
         if not binary_var.attrs.get("binary", False):
@@ -1522,33 +1559,34 @@ class Model:
             raise ValueError(f"binary_val must be 0 or 1, got {binary_val}.")
 
         name = self._resolve_constraint_name(name, prefix="indcon")
-        if sign is not None:
+        if isinstance(sign, str):
+            sign = maybe_replace_sign(sign)
+        elif sign is not None:
             sign = maybe_replace_signs(as_dataarray(sign))
 
-        data = self._constraint_from_lhs(lhs, sign, rhs).data
-
-        data["binary_var"] = binary_var.labels
-        data["binary_val"] = binary_val
-
-        data["labels"] = -1
-        (data,) = xr.broadcast(data, exclude=[TERM_DIM])
-        row_coords = data.labels.coords
-        data = assign_multiindex_safe(
-            data,
-            scaling=validate_scaling(
-                broadcast_to_coords(
-                    scaling, row_coords, label="indicator constraint scaling"
-                ),
-                "indicator constraint scaling",
+        base = self._constraint_from_lhs(lhs, sign, rhs)
+        rhs_da = base.rhs
+        row_scaling = validate_scaling(
+            broadcast_to_coords(
+                scaling, rhs_da.coords, label="indicator constraint scaling"
             ),
+            "indicator constraint scaling",
         )
-
-        data = self._allocate_constraint_labels(data, name)
-
-        enforce_no_multiindex(data, context=f"constraint {name!r}")
-        con = Constraint(data, name=name, model=self, skip_broadcast=True)
-        freeze = self.freeze_constraints
-        return self.constraints.add(con, freeze=freeze and not self.chunk)
+        labels, label_range = self._allocate_constraint_labels(rhs_da)
+        con = Constraint(
+            LinearExpression._from_store(model_store(base.lhs._store, self), self),
+            base.sign,
+            rhs_da,
+            self,
+            name,
+            labels=labels,
+            scaling=row_scaling,
+            binary_var=binary_var.labels,
+            binary_val=binary_val,
+            attrs={**base.attrs, "label_range": label_range},
+        )
+        enforce_no_multiindex(con, context=f"constraint {name!r}")
+        return self.constraints.add(con)
 
     def remove_indicator_constraints(self, name: str) -> None:
         """
@@ -2081,10 +2119,9 @@ class Model:
         warmstart_fn: str | Path | None = None,
         keep_files: bool = False,
         env: Any = None,
-        sanitize_zeros: bool = True,
         sanitize_infinities: bool = True,
         slice_size: int = 2_000_000,
-        remote: RemoteHandler | OetcHandler | None = None,
+        remote: RemoteHandler | None = None,
         progress: bool | None = None,
         mock_solve: bool = False,
         reformulate_sos: bool | Literal["auto"] = False,
@@ -2144,19 +2181,16 @@ class Model:
         env : gurobi.Env, optional
             Existing environment passed to the solver (e.g. `gurobipy.Env`).
             Currently only in use for Gurobi. The default is None.
-        sanitize_zeros : bool, optional
-            Whether to set terms with zero coefficient as missing.
-            This will remove unneeded overhead in the lp file writing.
-            The default is True.
         sanitize_infinities : bool, optional
-            Whether to filter out constraints that are subject to `<= inf` or `>= -inf`.
+            Whether to leave constraint rows subject to `<= inf` or `>= -inf`
+            out of this solve. Their labels are kept, so the model is
+            unchanged afterwards, and their dual is NaN.
         slice_size : int, optional
             Size of the slice to use for writing the lp file. The slice size
             is used to split large variables and constraints into smaller
             chunks to avoid memory issues. The default is 2_000_000.
-        remote : linopy.remote.RemoteHandler | linopy.oetc.OetcHandler, optional
-            Remote handler to use for solving model on a server. Note that when
-            solving on a rSee
+        remote : linopy.remote.RemoteHandler, optional
+            Remote handler to use for solving model on a server. See
             linopy.remote.RemoteHandler for more details.
         progress : bool, optional
             Whether to show a progress bar of writing the lp file. The default is
@@ -2192,10 +2226,16 @@ class Model:
         call, but not by garbage collection: a model that merely goes out of
         scope leaves its solver open.
         """
-        if mock_solve:
-            return self._mock_solve(
-                sanitize_zeros=sanitize_zeros, sanitize_infinities=sanitize_infinities
+        if solver_options.pop("sanitize_zeros", None) is not None:
+            warn_outside_linopy(
+                "`sanitize_zeros` is no longer supported and has no effect. linopy "
+                "skips terms with a zero coefficient; the solver handles near-zero "
+                "ones.",
+                FutureWarning,
             )
+
+        if mock_solve:
+            return self._mock_solve(sanitize_infinities=sanitize_infinities)
 
         # check io_api
         if io_api is not None and io_api not in IO_APIS:
@@ -2206,36 +2246,26 @@ class Model:
         if remote is not None:
             # The remote branch short-circuits before reaching Solver.solve(),
             # which is where the empty-objective check normally fires. Replicate
-            # it here. This duplication becomes obsolete once OETC is folded
-            # into the Solver pipeline (see PyPSA/linopy#683).
+            # it here.
             if self.objective.expression.empty:
                 raise ValueError(
                     "No objective has been set on the model. Use "
                     "`m.add_objective(...)` first (e.g. `m.add_objective(0 * x)` "
                     "for a pure feasibility problem)."
                 )
-            if isinstance(remote, OetcHandler):
-                solved = remote.solve_on_oetc(
-                    self,
-                    solver_name=solver_name,
-                    reformulate_sos=reformulate_sos,
-                    **solver_options,
-                )
-            else:
-                solved = remote.solve_on_remote(
-                    self,
-                    solver_name=solver_name,
-                    io_api=io_api,
-                    problem_fn=problem_fn,
-                    solution_fn=solution_fn,
-                    log_fn=log_fn,
-                    basis_fn=basis_fn,
-                    warmstart_fn=warmstart_fn,
-                    keep_files=keep_files,
-                    sanitize_zeros=sanitize_zeros,
-                    reformulate_sos=reformulate_sos,
-                    **solver_options,
-                )
+            solved = remote.solve_on_remote(
+                self,
+                solver_name=solver_name,
+                io_api=io_api,
+                problem_fn=problem_fn,
+                solution_fn=solution_fn,
+                log_fn=log_fn,
+                basis_fn=basis_fn,
+                warmstart_fn=warmstart_fn,
+                keep_files=keep_files,
+                reformulate_sos=reformulate_sos,
+                **solver_options,
+            )
 
             if solved.objective.value is not None:
                 self.objective.set_value(float(solved.objective.value))
@@ -2283,12 +2313,12 @@ class Model:
             else:
                 solution_fn = self.get_solution_file()
 
-        with sos_reformulation_context(self, solver_name, reformulate_sos):
-            if sanitize_zeros:
-                self.constraints.sanitize_zeros()
-            if sanitize_infinities:
-                self.constraints.sanitize_infinities()
-
+        with (
+            sos_reformulation_context(self, solver_name, reformulate_sos),
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext(),
+        ):
             try:
                 self.solver = None  # closes any previous solver
                 if io_api == "direct":
@@ -2423,16 +2453,15 @@ class Model:
                 )
 
             for name, index in carriers:
-                if not index.isin(master).all():
+                positions = master.get_indexer(index)
+                if (positions < 0).any():
                     raise ValueError(
                         f"Cannot assign coordinates to dimension '{dim}': "
                         f"container '{name}' carries labels outside the "
                         "dimension's index. Relabel model-wide first, or "
                         "align the container with `.sel`."
                     )
-                mapped.setdefault(dim, {})[name] = index.map(
-                    dict(zip(master, new))
-                ).rename(dim)
+                mapped.setdefault(dim, {})[name] = new.take(positions)
 
         for container in (self.variables, self.constraints, self.expressions):
             for name, item in container.items():
@@ -2453,9 +2482,7 @@ class Model:
             if "parameters" in indexes
         }
         if parameters_applicable:
-            self._parameters = assign_coords_multiindex_safe(
-                self.parameters, **parameters_applicable
-            )
+            self._parameters = reassign_coords(self.parameters, **parameters_applicable)
 
         return self
 
@@ -2466,6 +2493,88 @@ class Model:
             *self.constraints.data.values(),
             *self.expressions.data.values(),
         ]
+
+    def restrict(
+        self,
+        fix: Mapping[str, Any] | None = None,
+        drop: Mapping[str, Any] | None = None,
+        tol: float = DROPPED_ROW_TOL,
+        **selection: Any,
+    ) -> WindowModel:
+        """
+        Build a matrix-backed window of the model by label selection.
+
+        A window is a slice of the model's flattened matrices: the parent is
+        built once, and each selection picks the rows and columns of the
+        selected labels. The selection follows :meth:`xarray.Dataset.sel`
+        semantics per container: labels, lists, slices and scalars work, along
+        one or several dimensions, and containers without a selected dimension
+        stay whole. Terms whose variables fall outside the window are folded
+        into the right-hand side at their actual coefficient when ``fix``
+        supplies their values. Rows that lose every term are dropped when their
+        folded right-hand side satisfies their sign, and raise otherwise.
+        Rows masked by ``drop`` are left out of the window before folding.
+
+        The returned :class:`~linopy.restrict.WindowModel` exposes ``matrices``
+        directly, so solving never rebuilds a container. Variables and
+        constraints are materialised only when their values are read.
+
+        Parameters
+        ----------
+        fix : mapping, optional
+            Fixed values for out-of-window variables, keyed by variable name.
+            Values are aligned by coordinate label and broadcast over the
+            variable's dimensions they lack; every coordinate of the variable
+            must be present. ``NaN`` counts as unfixed. Values for in-window
+            variables are ignored.
+        drop : mapping, optional
+            Rows to leave out of the window, keyed by constraint name, as
+            boolean masks where ``True`` drops the row. Masks are aligned like
+            ``fix``; a scalar ``True`` drops the whole constraint. Dropped rows
+            are never checked when folded and have ``NaN`` duals.
+        tol : float, default 1e-9
+            Tolerance of the check on rows that lose every term, relative to
+            the magnitude of their folded terms when it exceeds one.
+        **selection : Any
+            Dimensions and the labels of the window, e.g.
+            ``snapshot=sns[:24]`` or ``snapshot=slice(t0, t1), bus=["a"]``.
+
+        Returns
+        -------
+        WindowModel
+            The window, with its matrices computed.
+
+        Raises
+        ------
+        RestrictionError
+            If a dimension does not exist, a carrier does not contain the
+            selected labels, the fixed values or drop masks do not match a
+            variable's or constraint's coordinates, ``drop`` names an unknown
+            constraint or has a non-boolean mask, a cut coupling has no fixed values, or a fully folded
+            row is unsatisfiable.
+        NotImplementedError
+            If the model has indicators, a quadratic objective or native SOS
+            constraints.
+
+        Examples
+        --------
+        >>> import pandas as pd
+        >>> import linopy
+        >>>
+        >>> sns = pd.date_range("2026-01-01", periods=4, freq="h", name="snapshot")
+        >>> m = linopy.Model()
+        >>> storage = m.add_variables(0, 10, coords=[sns], name="storage")
+        >>> flow = m.add_variables(0, 100, coords=[sns], name="flow")
+        >>> _ = m.add_constraints(storage - flow <= 0, name="cap")
+        >>> _ = m.add_objective(flow.sum(), sense="min")
+        >>>
+        >>> window = m.restrict(snapshot=sns[:2])
+        >>> window.matrices.A.shape
+        (2, 4)
+        """
+        from linopy.restrict import restrict_model
+
+        return restrict_model(self, fix, selection, drop, tol)
 
     def assign_result(
         self,
@@ -2495,10 +2604,17 @@ class Model:
         if solver is not None:
             self.solver = solver
 
-        result.info()
+        # Log in model units; ``result`` itself stays in solver units.
+        scaling = self.objective.scaling
+        solution, report = result.solution, result.report
+        if solution is not None:
+            solution = replace(solution, objective=solution.objective / scaling)
+        if report is not None and report.dual_bound is not None:
+            report = replace(report, dual_bound=report.dual_bound / scaling)
+        replace(result, solution=solution, report=report).info()
 
-        if result.solution is not None:
-            self.objective._value = result.solution.objective / self.objective.scaling
+        if solution is not None:
+            self.objective._value = solution.objective
 
         status_value = result.status.status.value
         termination_condition = result.status.termination_condition.value
@@ -2515,7 +2631,7 @@ class Model:
         for _, var in self.variables.items():
             start, end = var.range
             values = primal[start:end].reshape(var.shape) / var.solver_scaling.values
-            var.solution = xr.DataArray(values, var.coords, dims=var.dims)
+            var.solution = var.labels.copy(deep=False, data=values)
 
         if len(result.solution.dual):
             dual = result.solution.dual
@@ -2535,7 +2651,6 @@ class Model:
 
     def _mock_solve(
         self,
-        sanitize_zeros: bool = True,
         sanitize_infinities: bool = True,
     ) -> tuple[str, str]:
         solver_name = "mock"
@@ -2545,21 +2660,20 @@ class Model:
         # reset result
         self.reset_solution()
 
-        if sanitize_zeros:
-            self.constraints.sanitize_zeros()
+        with (
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext()
+        ):
+            self.objective._value = 0.0
+            self.status = "ok"
+            self.termination_condition = TerminationCondition.optimal.value
 
-        if sanitize_infinities:
-            self.constraints.sanitize_infinities()
+            for name, var in self.variables.items():
+                var.solution = xr.DataArray(0.0, var.coords)
 
-        self.objective._value = 0.0
-        self.status = "ok"
-        self.termination_condition = TerminationCondition.optimal.value
-
-        for name, var in self.variables.items():
-            var.solution = xr.DataArray(0.0, var.coords)
-
-        for name, con in self.constraints.items():
-            con.dual = xr.DataArray(0.0, con.labels.coords)
+            for name, con in self.constraints.items():
+                con.dual = xr.DataArray(0.0, con.labels.coords)
 
         return "ok", "none"
 
@@ -2576,196 +2690,9 @@ class Model:
         labels : list[int]
             Labels of the infeasible constraints.
         """
-        solver_model = self.solver_model
-
-        # Check for Gurobi
-        if "gurobi" in available_solvers:
-            import gurobipy
-
-            if solver_model is not None and isinstance(solver_model, gurobipy.Model):
-                return self._compute_infeasibilities_gurobi(solver_model)
-
-        # Check for Xpress
-        if "xpress" in available_solvers:
-            import xpress
-
-            if solver_model is not None and isinstance(solver_model, xpress.problem):
-                return self._compute_infeasibilities_xpress(solver_model)
-
-        # Check for HiGHS
-        if "highs" in available_solvers:
-            import highspy
-
-            if solver_model is not None and isinstance(solver_model, highspy.Highs):
-                return self._compute_infeasibilities_highs(solver_model)
-
-        # If we get here, either the solver doesn't support IIS or no solver model is available
-        if solver_model is None:
-            # Check if this is a supported solver without a stored model
-            solver_name = self.solver_name or "unknown"
-            if self.solver is not None and self.solver.supports(
-                SolverFeature.IIS_COMPUTATION
-            ):
-                raise ValueError(
-                    "No solver model available. The model must be solved first with "
-                    "a solver that supports IIS computation and the result must be infeasible."
-                )
-            else:
-                # This is an unsupported solver
-                raise NotImplementedError(
-                    f"Computing infeasibilities is not supported for '{solver_name}' solver. "
-                    "Only Gurobi, Xpress and HiGHS solvers support IIS computation."
-                )
-        else:
-            # We have a solver model but it's not a supported type
-            raise NotImplementedError(
-                "Computing infeasibilities is only supported for Gurobi, Xpress and HiGHS solvers. "
-                f"Current solver model type: {type(solver_model).__name__}"
-            )
-
-    def _compute_infeasibilities_gurobi(self, solver_model: Any) -> list[int]:
-        """Compute infeasibilities for Gurobi solver."""
-        solver = self.solver
-        assert solver is not None
-        solver_model.computeIIS()
-        constrs = solver_model.getConstrs()
-        in_iis = np.asarray(solver_model.getAttr("IISConstr", constrs), dtype=bool)
-        if solver.io_api == "direct":
-            clabels = self.constraints.label_index.clabels
-        else:
-            clabels = solvers._names_to_labels([c.ConstrName for c in constrs])
-        return sorted(int(label) for label in clabels[in_iis] if label >= 0)
-
-    def _compute_infeasibilities_xpress(self, solver_model: Any) -> list[int]:
-        """
-        Compute infeasibilities for Xpress solver.
-
-        This function correctly maps solver constraint positions to linopy
-        constraint labels, handling masked constraints where some labels may
-        be skipped (e.g., labels [0, 2, 4] with gaps instead of sequential
-        [0, 1, 2]).
-        """
-        # Compute a single IIS (matches Gurobi behavior; multiple IIS would
-        # otherwise get flattened into an ambiguous union). Mode 2 prioritises
-        # a fast IIS search over minimality.
-        try:  # Try new API first
-            solver_model.firstIIS(2)
-        except AttributeError:  # Fallback to old API
-            solver_model.iisfirst(2)
-
-        if solver_model.attributes.numiis == 0:
-            return []
-
-        clabels = self.constraints.label_index.clabels
-        constraint_position_map = {}
-        for position, constraint_obj in enumerate(solver_model.getConstraint()):
-            if 0 <= position < len(clabels):
-                constraint_label = clabels[position]
-                if constraint_label >= 0:
-                    constraint_position_map[constraint_obj] = constraint_label
-
-        labels = set()
-        for constraint_obj in self._extract_iis_constraints(solver_model, 1):
-            if constraint_obj in constraint_position_map:
-                labels.add(constraint_position_map[constraint_obj])
-
-        return sorted(labels)
-
-    def _extract_iis_constraints(self, solver_model: Any, iis_num: int) -> list[Any]:
-        """
-        Extract constraint objects from a specific IIS.
-
-        Parameters
-        ----------
-        solver_model : xpress.problem
-            The Xpress solver model
-        iis_num : int
-            IIS number (1-indexed)
-
-        Returns
-        -------
-        list[Any]
-            List of xpress.constraint objects in the IIS
-        """
-        # Declare variables before try/except to avoid mypy redefinition errors
-        miisrow: list[Any]
-        miiscol: list[Any]
-        constrainttype: list[str]
-        colbndtype: list[str]
-        duals: list[float]
-        rdcs: list[float]
-        isolationrows: list[str]
-        isolationcols: list[str]
-
-        try:  # Try new API first
-            (
-                miisrow,
-                miiscol,
-                constrainttype,
-                colbndtype,
-                duals,
-                rdcs,
-                isolationrows,
-                isolationcols,
-            ) = solver_model.getIISData(iis_num)
-
-            # Transform list of indices to list of constraint objects
-            for i in range(len(miisrow)):
-                miisrow[i] = solver_model.getConstraint(miisrow[i])
-
-        except AttributeError:  # Fallback to old API
-            # Prepare lists to receive IIS data
-            miisrow = []  # xpress.constraint objects in the IIS
-            miiscol = []  # xpress.variable objects in the IIS
-            constrainttype = []  # Constraint types ('L', 'G', 'E')
-            colbndtype = []  # Column bound types
-            duals = []  # Dual values
-            rdcs = []  # Reduced costs
-            isolationrows = []  # Row isolation info
-            isolationcols = []  # Column isolation info
-
-            # Get IIS data from Xpress
-            solver_model.getiisdata(
-                iis_num,
-                miisrow,
-                miiscol,
-                constrainttype,
-                colbndtype,
-                duals,
-                rdcs,
-                isolationrows,
-                isolationcols,
-            )
-
-        return miisrow
-
-    def _compute_infeasibilities_highs(self, solver_model: Any) -> list[int]:
-        """Compute infeasibilities for the HiGHS solver."""
-        import highspy
-
-        solver = self.solver
-        assert solver is not None
-        if "iis_strategy" not in solver.solver_options:
-            from_lp = int(highspy.IisStrategy.kIisStrategyFromLp)
-            irreducible = int(highspy.IisStrategy.kIisStrategyIrreducible)
-            solver_model.setOptionValue("iis_strategy", from_lp | irreducible)
-
-        status, iis = solver_model.getIis()
-        if status == highspy.HighsStatus.kError or not iis.valid_:
-            raise RuntimeError(
-                "HiGHS failed to compute an irreducible infeasible subsystem (IIS)."
-            )
-
-        row_index = np.asarray(iis.row_index_, dtype=np.intp)
-        if not len(row_index):
-            return []
-
-        if solver.io_api == "direct":
-            clabels = self.constraints.label_index.clabels
-        else:
-            clabels = solvers._names_to_labels(solver_model.getLp().row_names_)
-
-        return sorted({int(clabels[pos]) for pos in row_index if clabels[pos] >= 0})
+        if self.solver is None:
+            raise _iis_not_supported("unknown")
+        return self.solver.compute_infeasibilities(self.constraints.label_index.clabels)
 
     def format_infeasibilities(self, display_max_terms: int | None = None) -> str:
         """
@@ -2789,43 +2716,6 @@ class Model:
         return self.constraints.format_labels(
             labels, display_max_terms=display_max_terms
         )
-
-    def print_infeasibilities(self, display_max_terms: int | None = None) -> None:
-        """
-        Print a list of infeasible constraints.
-
-        .. deprecated::
-            Use :meth:`format_infeasibilities` instead.
-        """
-        warn(
-            "`Model.print_infeasibilities` is deprecated. Use `Model.format_infeasibilities` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        print(self.format_infeasibilities(display_max_terms=display_max_terms))
-
-    @deprecated(
-        details="Use `compute_infeasibilities`/`format_infeasibilities` instead."
-    )
-    def compute_set_of_infeasible_constraints(self) -> Dataset:
-        """
-        Compute a set of infeasible constraints.
-
-        This function requires that the model was solved with `gurobi`, `xpress` or `highs`
-        and the termination condition was infeasible.
-
-        Returns
-        -------
-        labels : xr.DataArray
-            Labels of the infeasible constraints. Labels with value -1 are not in the set.
-        """
-        labels = self.compute_infeasibilities()
-        cons = self.constraints.labels.isin(np.array(labels))
-        subset = self.constraints.labels.where(cons, -1)
-        subset = subset.drop_vars(
-            [k for (k, v) in (subset == -1).all().items() if v.item()]
-        )
-        return subset
 
     def reset_solution(self) -> None:
         """

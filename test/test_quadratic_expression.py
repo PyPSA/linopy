@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from collections.abc import Callable
+
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -191,6 +193,27 @@ def test_quadratic_expression_rsubtraction(x: Variable, y: Variable) -> None:
     assert expr2.nterm == 1
 
 
+@pytest.mark.parametrize("method", ["add", "sub"])
+@pytest.mark.parametrize("linear_first", [True, False])
+def test_mixing_linear_and_quadratic_with_join(
+    x: Variable, y: Variable, method: str, linear_first: bool
+) -> None:
+    lin, quad = 2 * x, x * y
+    a, b = (lin, quad) if linear_first else (quad, lin)
+    res = getattr(a, method)(b, join="outer")
+    want = getattr(a, f"__{method}__")(b)
+    assert isinstance(res, QuadraticExpression)
+    cols = list(res.flat.columns)
+    pd.testing.assert_frame_equal(
+        res.flat.sort_values(cols, ignore_index=True),
+        want.flat.sort_values(cols, ignore_index=True),
+    )
+
+    left = getattr(a, method)(b.sel(dim_0=[0]), join="left")
+    assert isinstance(left, QuadraticExpression)
+    assert list(left.indexes["dim_0"]) == [0, 1]
+
+
 def test_quadratic_expression_sum(x: Variable, y: Variable) -> None:
     base_expr = x * y + x + 5
 
@@ -203,14 +226,9 @@ def test_quadratic_expression_sum(x: Variable, y: Variable) -> None:
     assert not summed_expr_all.coord_dims
 
 
-def test_quadratic_expression_sum_warn_using_dims(x: Variable) -> None:
-    with pytest.warns(DeprecationWarning):
-        (x**2).sum(dims="dim_0")
-
-
-def test_quadratic_expression_sum_warn_unknown_kwargs(x: Variable) -> None:
-    with pytest.raises(ValueError):
-        (x**2).sum(unknown_kwarg="dim_0")
+def test_quadratic_expression_sum_rejects_dims_kwarg(x: Variable) -> None:
+    with pytest.raises(TypeError):
+        (x**2).sum(dims="dim_0")  # type: ignore[call-arg]
 
 
 def test_quadratic_expression_wrong_multiplication(x: Variable, y: Variable) -> None:
@@ -220,12 +238,6 @@ def test_quadratic_expression_wrong_multiplication(x: Variable, y: Variable) -> 
     quad = x * x
     with pytest.raises(TypeError):
         quad * quad
-
-
-def merge_raise_deprecation_warning(x: Variable, y: Variable) -> None:
-    expr: QuadraticExpression = x * y  # type: ignore
-    with pytest.warns(DeprecationWarning):
-        merge(expr, expr)
 
 
 def test_merge_linear_expression_and_quadratic_expression(
@@ -241,8 +253,8 @@ def test_merge_linear_expression_and_quadratic_expression(
     new_quad_ex = merge([linexpr.to_quadexpr(), quadexpr])
     assert isinstance(new_quad_ex, QuadraticExpression)
 
-    with pytest.warns(DeprecationWarning):
-        merge(quadexpr, quadexpr, cls=QuadraticExpression)
+    with pytest.raises(TypeError):
+        merge(quadexpr, quadexpr, cls=QuadraticExpression)  # type: ignore[call-overload]
 
     quadexpr_2 = linexpr.to_quadexpr()
     merged_expr = merge([quadexpr_2, quadexpr], cls=QuadraticExpression)
@@ -308,8 +320,8 @@ def test_quadratic_expression_linear_terms(
     assert sorted(zip(labels.tolist(), coeffs.tolist())) == [(0, 3.0), (1, 3.0)]
 
 
-def test_quadratic_expression_constant_to_polars() -> None:
-    m = Model()
+def test_quadratic_expression_constant_to_polars(backend: Model) -> None:
+    m = backend
     arr = pd.Series(index=pd.Index([0, 1], name="t"), data=[10, 20])
     lin_expr = LinearExpression.from_constant(model=m, constant=arr)
     quad_expr = lin_expr.to_quadexpr()
@@ -322,6 +334,13 @@ def test_quadratic_expression_constant_to_polars() -> None:
     assert all(df["vars2"].is_null())
     assert all(df["coeffs"].is_null())
     assert all(arr.to_numpy() == df["const"].to_numpy())
+
+
+def test_masked_quadratic_expression_to_polars_is_empty(backend: Model) -> None:
+    t = pd.Index([0, 1, 2], name="t")
+    x = backend.add_variables(coords=[t], name="x")
+    expr = (x * x).where(DataArray([False] * 3, coords=[t]))
+    assert expr.to_polars().is_empty()
 
 
 def test_quadratic_expression_to_matrix(model: Model, x: Variable, y: Variable) -> None:
@@ -380,3 +399,53 @@ def test_variable_names(x: Variable, y: Variable) -> None:
 
     expr = 2 * (x * x) + 1
     assert expr.variable_names == {"x"}
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize(
+    "op",
+    [lambda q: q / 0, lambda q: (0 * q + 1) * np.inf],
+    ids=["div-zero", "mul-inf-zero-coeff"],
+)
+def test_nonfinite_constant_op_raises(
+    x: Variable, op: Callable[[QuadraticExpression], QuadraticExpression]
+) -> None:
+    quad = x * x
+    assert isinstance(quad, QuadraticExpression)
+    with pytest.raises(ValueError, match="produced NaN"):
+        op(quad)
+
+
+@pytest.fixture
+def quad_groupby_expr() -> QuadraticExpression:
+    m = Model()
+    x = m.add_variables(coords=[pd.RangeIndex(4, name="i")], name="x")
+    quad = x * x
+    assert isinstance(quad, QuadraticExpression)
+    return quad
+
+
+def test_quadratic_groupby_sum_keeps_type(
+    quad_groupby_expr: QuadraticExpression,
+) -> None:
+    q = quad_groupby_expr
+    g = DataArray([0, 0, 1, 1], coords=[q.coords["i"]], name="g")
+    coord_q = q.assign_coords(c=("i", [0, 0, 1, 1]))
+    for res in [
+        q.groupby("i").sum(),
+        q.groupby(g).sum(),
+        q.groupby(g.to_series()).sum(),
+        coord_q.groupby("c").sum(),
+    ]:
+        assert isinstance(res, QuadraticExpression)
+        assert FACTOR_DIM in res.data.vars.dims
+
+
+def test_quadratic_groupby_map_keeps_type(
+    quad_groupby_expr: QuadraticExpression,
+) -> None:
+    q = quad_groupby_expr
+    g = DataArray([0, 0, 1, 1], coords=[q.coords["i"]], name="g")
+    res = q.groupby(g).map(lambda ds: ds.isel(i=[0]))
+    assert isinstance(res, QuadraticExpression)
+    assert FACTOR_DIM in res.data.vars.dims
