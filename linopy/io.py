@@ -1231,6 +1231,79 @@ def _replace_variables(
     return ds.assign_coords(coords).assign(data)
 
 
+TUPLE_ATTR = "_linopy_tuple"
+TUPLE_LEVEL_SUFFIX = "__level"
+TUPLE_DIM_SUFFIX = "__tuple"
+
+
+def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Write each variable holding tuples, e.g. ``(period, timestep)`` labels, as int32 codes into its distinct tuples.
+
+    netCDF has no data type for tuples. Element ``i`` of the distinct tuples
+    goes to ``<name>__level<i>``, their count to ``TUPLE_ATTR``. A missing
+    value is ``-1``. Reverse with :func:`_tuples_from_levels`.
+
+    Raises
+    ------
+    TypeError
+        The tuples differ in length, sit next to other values, or one element
+        mixes types, e.g. ``str`` and ``int``.
+    ValueError
+        A variable named ``<name>__level<i>`` already exists.
+    """
+    encoded: dict[Hashable, xr.Variable] = {}
+    for name, var in ds.variables.items():
+        values = np.ravel(var.values) if var.dtype == object else np.empty(0)
+        if not any(isinstance(v, tuple) for v in values):
+            continue
+        codes, uniques = pd.factorize(values)
+        lengths = {len(u) if isinstance(u, tuple) else None for u in uniques}
+        if len(lengths) != 1 or None in lengths:
+            raise TypeError(
+                f"Cannot write '{name}' holding tuples of unequal length or other values."
+            )
+        for i, elements in enumerate(zip(*uniques)):
+            level_name = f"{name}{TUPLE_LEVEL_SUFFIX}{i}"
+            if level_name in ds.variables:
+                raise ValueError(
+                    f"Cannot write '{name}': '{level_name}' already exists."
+                )
+            level: Any = pd.Index(elements)
+            if pd.api.types.is_string_dtype(level):
+                level = level.to_numpy(dtype=str)
+            elif level.dtype == object:
+                raise TypeError(
+                    f"Cannot write '{name}' holding tuples with mixed types at position {i}."
+                )
+            encoded[level_name] = xr.Variable(f"{name}{TUPLE_DIM_SUFFIX}", level)
+        attrs = var.attrs | {TUPLE_ATTR: len(uniques[0])}
+        codes = codes.astype(np.int32).reshape(var.shape)
+        encoded[name] = xr.Variable(var.dims, codes, attrs, var.encoding)
+    return _replace_variables(ds, encoded)
+
+
+def _tuples_from_levels(ds: xr.Dataset) -> xr.Dataset:
+    """Restore the tuples :func:`_tuples_to_levels` wrote, NaN at the holes."""
+    restored: dict[Hashable, xr.Variable] = {}
+    drop: list[str] = []
+    for name, var in ds.variables.items():
+        attrs = dict(var.attrs)
+        if (n_levels := attrs.pop(TUPLE_ATTR, None)) is None:
+            continue
+        names = [f"{name}{TUPLE_LEVEL_SUFFIX}{i}" for i in range(n_levels)]
+        levels = [pd.Index(ds.variables[k].values).tolist() for k in names]
+        uniques = np.empty(len(levels[0]) + 1, dtype=object)
+        uniques[:-1] = list(zip(*levels))
+        uniques[-1] = np.nan
+        values: Any = uniques[var.values]
+        if var.dims == (name,):
+            values = pd.Index(values, tupleize_cols=False, name=name)
+        restored[name] = xr.Variable(var.dims, values, attrs)
+        drop += names
+    return _replace_variables(ds.drop_vars(drop), restored)
+
+
 def to_netcdf(
     m: Model, *args: Any, compression: dict[str, Any] | bool = True, **kwargs: Any
 ) -> None:
@@ -1302,7 +1375,8 @@ def to_netcdf(
     if m.objective.value is not None:
         objective = objective.assign_attrs(value=m.objective.value)
     obj = [with_prefix(objective, "objective")]
-    params = [with_prefix(_encode_objects(m.parameters), "parameters")]
+    parameters = _encode_objects(_tuples_to_levels(m.parameters))
+    params = [with_prefix(parameters, "parameters")]
 
     scalars = {k: getattr(m, k) for k in m.scalar_attrs}
     scalars["sparse"] = m.sparse
@@ -1341,7 +1415,7 @@ def to_netcdf(
         for v in ds.variables.values():
             v.encoding = compression | v.encoding
 
-    _tz_to_naive_utc(ds).to_netcdf(*args, **kwargs)
+    _tz_to_naive_utc(_tuples_to_levels(ds)).to_netcdf(*args, **kwargs)
 
 
 def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
@@ -1378,7 +1452,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
     if isinstance(path, str):
         path = Path(path)
 
-    ds = _tz_from_naive_utc(xr.load_dataset(path, **kwargs))
+    ds = _tuples_from_levels(_tz_from_naive_utc(xr.load_dataset(path, **kwargs)))
     if NETCDF_VERSION_ATTR not in ds.attrs:
         raise ValueError(
             f"{path} is not a linopy netcdf: it has no {NETCDF_VERSION_ATTR!r} "
