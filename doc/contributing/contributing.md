@@ -103,7 +103,7 @@ pytest benchmarks/drivers/test_build.py --benchmark-save=my-feature --benchmark-
 
 Peak memory is tracked on every pull request by CodSpeed rather than by a local script.
 
-See `benchmarks/README.md` for full details on models, phases, and usage.
+See `benchmarks/README.md` for full details on models, phases, and usage. The comparison with other modelling tools behind the [benchmark page](../user-guide/benchmark.md) lives in `benchmarks/comparison/`.
 
 ## Contributing examples
 
