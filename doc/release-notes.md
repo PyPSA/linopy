@@ -159,6 +159,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 *I/O*
 
+- Solving a model read from netCDF and saving it again preserves fractional variable values. The solution no longer inherits the integer storage type of the variable labels. ([\#1249](https://github.com/PyPSA/linopy/pull/1249))
 - GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - `to_netcdf` handles timezone-aware datetimes in indexes, coordinates and `Model.parameters`. ([\#1021](https://github.com/PyPSA/linopy/pull/1021))
 - Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write.
