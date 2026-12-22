@@ -125,6 +125,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - Dense model build skips xarray alignment and copies when operands already share their coordinates: PyPSA's `create_model` builds about twice as fast.
 - Gurobi direct API: the model loads in one `loadModel` call (gurobipy \>=12) and the solution and duals are read in bulk. A 1M-variable LP builds in 0.43 s instead of 1.8 s, with 150 MB instead of 655 MB peak memory.
 - HiGHS direct API: the model passes in one `passModel` call.
+- Persistent updates apply coefficients that become zero or nonzero in place instead of rebuilding the solver model. HiGHS replaces its matrix in one call when more than 500 entries appear or disappear, and keeps the basis. ([\#1002](https://github.com/PyPSA/linopy/pull/1002))
 - `Model.assign_coords` relabels by position: about 9 ms instead of 810 ms for 30 containers on a 4380-label tz-aware axis.
 - `.sel` skips indexers that select a whole dimension in order, which cost about 10% of PyPSA's sparse build.
 - `Model.matrices` and `Constraint.to_polars` allocate less. ([\#1058](https://github.com/PyPSA/linopy/issues/1058))

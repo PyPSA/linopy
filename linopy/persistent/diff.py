@@ -47,7 +47,6 @@ class RebuildReason(enum.Enum):
     STRUCTURAL_LABELS = "vlabels/clabels mismatch"
     STRUCTURAL_CONTAINERS = "container set changed"
     COORD_REINDEX = "coordinates changed"
-    SPARSITY = "coefficient sparsity changed"
     QUAD_OBJ = "quadratic objective changed"
     BACKEND_REJECTED = "backend raised UnsupportedUpdate"
 
@@ -164,6 +163,11 @@ class ModelDiff:
     #: successful apply replaces a full re-capture. Note: holding a diff
     #: therefore pins all container buffers for its lifetime.
     snapshot: ModelSnapshot | None
+
+    #: Coefficient updates that insert or remove a matrix entry, a subset of
+    #: ``n_coef_updates``. Backends may pay far more for these than for
+    #: overwriting the value of an existing entry.
+    n_coef_pattern_updates: int = 0
 
     @property
     def is_empty(self) -> bool:
@@ -493,6 +497,7 @@ class _DiffBuilder:
         self._vb_cur = 0
         self._vt_cur = 0
         self._cc_cur = 0
+        self._n_coef_pattern_updates = 0
         self._cr_cur = 0
         self._cs_cur = 0
 
@@ -588,6 +593,9 @@ class _DiffBuilder:
                     data=values,
                 )
                 changed_rows = np.flatnonzero(np.diff(changes.indptr))
+                removed = np.count_nonzero(values == 0)
+                inserted = after.nnz - before.nnz + removed
+                self._n_coef_pattern_updates += int(removed + inserted)
         elif not (skip_coef_compare or new_buf.data is base_buf.data):
             data_diff = new_buf.data != base_buf.data
             if data_diff.any():
@@ -683,6 +691,7 @@ class _DiffBuilder:
             var_type_kinds=_cat(self.var_type_kinds, object),
             coef_deltas=self.coef_deltas,
             n_coef_updates=self._cc_cur,
+            n_coef_pattern_updates=self._n_coef_pattern_updates,
             con_rhs_indices=_cat(self.con_rhs_idx, np.int32),
             con_rhs_values=_cat(self.con_rhs_vals, np.float64),
             con_rhs_signs=_cat(self.con_rhs_signs, "U1"),

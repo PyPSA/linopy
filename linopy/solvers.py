@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 from packaging.specifiers import SpecifierSet
 from packaging.version import parse as parse_version
-from scipy.sparse import csr_array, tril, triu, vstack
+from scipy.sparse import csc_array, csr_array, tril, triu, vstack
 
 import linopy.io
 from linopy.common import count_initial_letters, sos_weights, values_to_lookup_array
@@ -696,9 +696,7 @@ class Solver(ABC, Generic[EnvType]):
         if diff.con_sign_indices.size:
             self._apply_con_signs(ctx, diff.con_sign_indices, diff.con_sign_values)
         if diff.n_coef_updates:
-            self._apply_con_coefs(
-                ctx, diff.con_coef_rows, diff.con_coef_cols, diff.con_coef_vals
-            )
+            self._apply_con_coefs(ctx, diff)
         if diff.obj_c_indices is not None:
             assert diff.obj_c_values is not None
             self._apply_obj_linear(ctx, diff.obj_c_indices, diff.obj_c_values)
@@ -755,9 +753,7 @@ class Solver(ABC, Generic[EnvType]):
     ) -> None:
         raise NotImplementedError
 
-    def _apply_con_coefs(
-        self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
-    ) -> None:
+    def _apply_con_coefs(self, ctx: Any, diff: ModelDiff) -> None:
         raise NotImplementedError
 
     def _apply_obj_linear(
@@ -1869,6 +1865,11 @@ class Highs(Solver[None]):
         }
     )
     supports_persistent_update: ClassVar[bool] = True
+    #: ``changeCoeff`` shifts the whole stored matrix to insert or remove one
+    #: entry, so its cost relative to replacing the matrix once depends on the
+    #: number of such updates, not on their share of the nonzeros. Both paths
+    #: take equally long at about 500, measured from 2e4 to 2e6 nonzeros.
+    _MAX_COEF_PATTERN_UPDATES: ClassVar[int] = 500
 
     @classmethod
     @functools.cache
@@ -1927,11 +1928,36 @@ class Highs(Solver[None]):
         )
         ctx.changeColsIntegrality(positions.size, positions, integrality)
 
-    def _apply_con_coefs(
-        self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
-    ) -> None:
+    def _apply_con_coefs(self, ctx: Any, diff: ModelDiff) -> None:
+        rows, cols, vals = diff.con_coef_rows, diff.con_coef_cols, diff.con_coef_vals
+        if diff.n_coef_pattern_updates > self._MAX_COEF_PATTERN_UPDATES:
+            self._replace_coef_matrix(ctx, rows, cols, vals)
+            return
         for i in range(rows.size):
             ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
+
+    @staticmethod
+    def _replace_coef_matrix(
+        h: highspy.Highs, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
+    ) -> None:
+        """Set many coefficients with one ``passModel`` call, keeping the basis."""
+        lp = h.getLp()
+        basis = h.getBasis()
+        shape = (lp.num_row_, lp.num_col_)
+        matrix = lp.a_matrix_
+        colwise = matrix.format_ == highspy.MatrixFormat.kColwise
+        A = (csc_array if colwise else csr_array)(
+            (matrix.value_, matrix.index_, matrix.start_), shape=shape
+        )
+        mask = csr_array((np.ones(rows.size), (rows, cols)), shape=shape)
+        A = (A - A * mask + csr_array((vals, (rows, cols)), shape=shape)).tocsc()
+        A.eliminate_zeros()
+        matrix.format_ = highspy.MatrixFormat.kColwise
+        matrix.start_, matrix.index_, matrix.value_ = A.indptr, A.indices, A.data
+        if h.passModel(lp) == highspy.HighsStatus.kError:
+            raise UnsupportedUpdate("HiGHS rejected the updated coefficient matrix")
+        if basis.valid:
+            h.setBasis(basis)
 
     def _apply_obj_linear(
         self, ctx: Any, indices: np.ndarray, values: np.ndarray
@@ -2518,9 +2544,8 @@ class Gurobi(Solver["gurobipy.Env | dict[str, Any] | None"]):
         subset = [gcons[int(r)] for r in indices]
         gm.setAttr("Sense", subset, senses)
 
-    def _apply_con_coefs(
-        self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
-    ) -> None:
+    def _apply_con_coefs(self, ctx: Any, diff: ModelDiff) -> None:
+        rows, cols, vals = diff.con_coef_rows, diff.con_coef_cols, diff.con_coef_vals
         gm, gvars, gcons = ctx
         for i in range(rows.size):
             gm.chgCoeff(gcons[int(rows[i])], gvars[int(cols[i])], float(vals[i]))
@@ -3129,9 +3154,8 @@ class Xpress(Solver[None]):
         except AttributeError:  # Fallback to old API
             ctx.chgrowtype(row_indices, rowtypes)
 
-    def _apply_con_coefs(
-        self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
-    ) -> None:
+    def _apply_con_coefs(self, ctx: Any, diff: ModelDiff) -> None:
+        rows, cols, vals = diff.con_coef_rows, diff.con_coef_cols, diff.con_coef_vals
         row_indices = _int_list(rows)
         col_indices = _int_list(cols)
         values = _float_list(vals)
@@ -3835,9 +3859,8 @@ class Mosek(Solver[None]):
             ctx.chgconbound(int(i), 1, int(np.isfinite(lo)), lo)
             ctx.chgconbound(int(i), 0, int(np.isfinite(up)), up)
 
-    def _apply_con_coefs(
-        self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
-    ) -> None:
+    def _apply_con_coefs(self, ctx: Any, diff: ModelDiff) -> None:
+        rows, cols, vals = diff.con_coef_rows, diff.con_coef_cols, diff.con_coef_vals
         ctx.putaijlist(
             _int_list(rows, np.int32), _int_list(cols, np.int32), _float_list(vals)
         )
