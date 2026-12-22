@@ -16,7 +16,7 @@ SEMANTICS_DEPRECATION = (
 )
 SEMANTICS_MIGRATION = (
     "The legacy semantics were removed in linopy 1.0 and v1 is the only "
-    "behaviour. See https://linopy.readthedocs.io/en/latest/migrating-to-v1.html "
+    "behaviour. See https://linopy.readthedocs.io/en/latest/user-guide/migrating-to-v1/ "
     "to migrate, or pin linopy<1 to keep the legacy behaviour."
 )
 

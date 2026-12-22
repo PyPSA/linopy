@@ -21,6 +21,12 @@ or
 conda install -c conda-forge linopy
 ```
 
+To test the 1.0 alpha, ask for its exact version. It is on PyPI only, and the commands above stay on the latest stable release:
+
+```bash
+uv pip install "linopy==1.0.0a1"
+```
+
 ## Optional dependencies
 
 The base install pulls numpy, scipy, xarray, pandas, polars, tqdm, packaging

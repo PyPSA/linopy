@@ -34,7 +34,7 @@ from linopy.alignment import (
     fill_missing_coords,
     validate_alignment,
 )
-from linopy.testing import assert_linequal, assert_varequal
+from linopy.testing import assert_linequal, assert_model_equal, assert_varequal
 
 # ---------------------------------------------------------------------------
 # as_dataarray — convert only
@@ -720,3 +720,31 @@ class TestAlign:
         assert x_obs.shape == alpha_obs.shape == (1,)
         assert expr_obs.shape == (1, 1)  # the trailing 1 is the _term dim
         assert_linequal(expr_obs, expr.loc[[1]])
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+@pytest.mark.parametrize("wrap", [DataArray, pd.Series])
+@pytest.mark.parametrize("values", [[1.0, 2.0], [1, 2.5]])
+def test_object_dtype_numbers_act_like_floats(
+    sparse: bool, wrap: type, values: list[float]
+) -> None:
+    index = pd.RangeIndex(2, name="i")
+
+    def build(dtype: type) -> Model:
+        data = pd.Series(values, index=index, dtype=dtype)
+        constant = data if wrap is pd.Series else data.to_xarray()
+        m = Model(sparse=sparse)
+        x = m.add_variables(lower=constant, upper=constant * 2, name="x")
+        m.add_constraints(constant * x - constant >= constant, name="c")
+        return m
+
+    assert_model_equal(build(object), build(float))
+
+
+@pytest.mark.parametrize("sparse", [True, False])
+def test_object_dtype_strings_raise(sparse: bool) -> None:
+    index = pd.RangeIndex(2, name="i")
+    m = Model(sparse=sparse)
+    x = m.add_variables(coords=[index], name="x")
+    with pytest.raises(TypeError):
+        m.add_constraints(x >= pd.Series(["1.5", "2.5"], index=index, dtype=object))

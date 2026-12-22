@@ -4,6 +4,10 @@
 
 linopy 1.0 makes the strict arithmetic convention the only behaviour and puts dense and sparse models on one storage layer. It adds rolling-horizon windows, long-form inputs and model building from mathspec programs. Read **Breaking changes** before upgrading.
 
+!!! note
+
+    **1.0.0a1 is available for testing.** It has every change below. Install it with `uv pip install "linopy==1.0.0a1"` and [report problems](https://github.com/PyPSA/linopy/issues). A plain `uv pip install linopy` stays on 0.10. The API may still change before 1.0.0.
+
 !!! important
 
     **Upgrading from 0.10.** Run your test suite on 1.0, set `linopy.options["warn_on_absorbed_terms"] = True` to find terms that silently drop, fix each site and remove any `linopy.options["semantics"]` line. [Upgrading to linopy 1.0](user-guide/migrating-to-v1.md) lists every change with its fix. Netcdf files from linopy \<1.0 do not load; rebuild and save the model again.
@@ -151,6 +155,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - On a sparse model, `reindex` onto a non-unique index no longer raises, as on a dense one. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
 - A zero right-hand side moved off the left-hand side is `0.0`, not `-0.0`. ([\#1200](https://github.com/PyPSA/linopy/pull/1200))
 - On a sparse model, `isel` of one position keeps the label as on a dense model: tuple labels, e.g. `(period, timestep)` snapshots, no longer raise a `ValueError`, and time-zone-aware labels keep their dense dtype. ([\#1205](https://github.com/PyPSA/linopy/pull/1205))
+- `add_piecewise_formulation(mask=...)` leaves the variables of a fully masked entity free, where it fixed them to zero. ([\#1090](https://github.com/PyPSA/linopy/issues/1090))
 - `add_piecewise_formulation` no longer raises on a dimension labelled by tuples, e.g. `(period, timestep)` snapshots. ([\#1140](https://github.com/PyPSA/linopy/pull/1140))
 - The repr of a long expression shows the last terms of a `QuadraticExpression` after the `...` and prints the constant once. ([\#1023](https://github.com/PyPSA/linopy/pull/1023))
 - Reprs no longer hide which position a row is when a dimension carries auxiliary coordinates with repeated values, e.g. the `week` that `peak.sel(week=day_to_week)` leaves along `day`. They printed `[week1]` on every row of that week; they now print the dimension's own label followed by the auxiliary values, `[0 (week1)]`, and name them in the header, `day (aux: week): 14`. Auxiliary coordinates that identify each position, as the levels of a decomposed `MultiIndex` do, still label the dimension on their own, e.g. `[(a, 1)]`.
@@ -480,7 +485,6 @@ model.assign_result(result)  # write the solution back
 
 **Bug Fixes**
 
-- `add_piecewise_formulation(mask=...)` no longer pins fully masked entities to zero: the `pwl_convex`, `pwl_link` (and disjunctive selection) rows get label `-1` for entities without any present breakpoint, so their variables stay free. ([\#1090](https://github.com/PyPSA/linopy/issues/1090))
 - **⚠ Behavior change:** `add_variables` / `add_constraints`: extends 0.7.0's coords-as-truth rule to `lower`, `upper` and `mask` for every bound type and dim order. Pandas `Series` / `DataFrame` bounds or masks missing a dimension are now broadcast to `coords` instead of being silently dropped ([\#709](https://github.com/PyPSA/linopy/issues/709)) — a model that previously *ignored* such a partial bound now *applies* it, silently, with no error — review partial pandas bounds/masks when upgrading. The variable's dimension order always follows `coords` ([\#706](https://github.com/PyPSA/linopy/issues/706)); bare-tuple coord entries (`coords=[(0, 1, 2)]`) now behave like lists. Mismatched values or extra dims raise `ValueError` with a labelled message; sparse-coord masks (formerly a v0.6.3 `FutureWarning`, [\#580](https://github.com/PyPSA/linopy/issues/580)) raise `ValueError`, and masks with dims not in the data raise `ValueError` instead of `AssertionError`.
 - **⚠ Behavior change:** Fix Mosek interface to inspect both the basic and IPM solutions and pick the one with the better status, so that an optimal crossover solution is not discarded when IPM terminates with a (near-)Farkas certificate. Mosek may now return a different (better-status) solution than 0.7.0 for the same model.
 - Pandas inputs whose index names *levels* of a stacked-`MultiIndex` `coords` dimension are now projected onto that dimension: a level subset broadcasts across the others, the full set aligns element-wise. In `add_variables` / `add_constraints` the input must provide a value for every level combination of the MultiIndex or a `ValueError` is raised (the error lists the missing combinations); aligning the full level set with full coverage stays silent. Strict validation also rejects a `MultiIndex` input with *unnamed* levels whose combinations don't match `coords` (previously a silent bypass, as such inputs can't be projected by level name). Implicit level projections are deprecated (see Deprecations).
