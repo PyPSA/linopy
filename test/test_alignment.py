@@ -724,11 +724,11 @@ class TestAlign:
 
 @pytest.mark.parametrize("sparse", [True, False])
 @pytest.mark.parametrize("wrap", [DataArray, pd.Series])
-@pytest.mark.parametrize("values", [[1.0, 2.0], [1, 2.5]])
+@pytest.mark.parametrize("values", [[1.0, 2.0], [1, 2.5], []])
 def test_object_dtype_numbers_act_like_floats(
     sparse: bool, wrap: type, values: list[float]
 ) -> None:
-    index = pd.RangeIndex(2, name="i")
+    index = pd.RangeIndex(len(values), name="i")
 
     def build(dtype: type) -> Model:
         data = pd.Series(values, index=index, dtype=dtype)
