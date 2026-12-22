@@ -1,0 +1,4 @@
+[deps]
+HiGHS = "87dc4568-4c63-4d18-b0c0-bb2238e4078b"
+HiGHS_jll = "8fd58aa0-07eb-5a78-9b36-339c94fd15ea"
+JuMP = "4076af6c-e467-56ae-b986-b466b2749572"

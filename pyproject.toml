@@ -136,7 +136,7 @@ version_scheme = "no-guess-dev"
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
-norecursedirs = ["dev-scripts", "doc", "examples", "benchmark", "benchmarks"]
+norecursedirs = ["dev-scripts", "doc", "examples", "benchmarks"]
 markers = [
     "gpu: marks tests as requiring GPU hardware (deselect with '-m \"not gpu\"')",
     "slow: marks tests with a high runtime cost (deselect with '-m \"not slow\"')",
@@ -164,7 +164,7 @@ omit = ["test/*"]
 exclude_also = ["if TYPE_CHECKING:"]
 
 [tool.mypy]
-exclude = ['dev/*', '^benchmark/', 'doc/*', '^conftest\.py$']
+exclude = ['dev/*', '^benchmarks/comparison/', 'doc/*', '^conftest\.py$']
 ignore_missing_imports = true
 no_implicit_optional = true
 warn_unused_ignores = true
@@ -217,14 +217,6 @@ ignore = [
     'D415', # First line should end with a period, question mark, or exclamation point
     'D417', # Missing argument descriptions in the docstring
 
-]
-
-[tool.ruff.lint.per-file-ignores]
-"benchmark/notebooks/**.ipynb" = [
-    "F821", # undefined-name - e.g. "snakemake is undefined"
-]
-"benchmark/scripts/**.py" = [
-    "F821", # undefined-name - e.g. "snakemake is undefined"
 ]
 
 [tool.ruff.lint.flake8-tidy-imports]
