@@ -78,15 +78,25 @@ jobs:
           pixi remove pypsa
           pixi remove linopy
           pixi add --pypi --git https://github.com/${{ github.repository }}.git ${{ github.event.repository.name }} --rev ${{ github.sha }}
-          pixi add --pypi pypsa
+          pixi add --pypi --git https://github.com/PyPSA/PyPSA.git pypsa --branch master
 
       - name: Run snakemake test workflows
         if: env.pinned == 'false'
         run: |
-          pixi run integration-tests
+          failed=""
+          run() { echo "=== $1"; pixi run -e test snakemake -call "${@:2}" --configfile "config/test/config.$1.yaml" || failed="$failed $1"; }
+          run perfect
+          run clusters resources/test-elec-clusters/networks/clustered.nc
+          run segmentation resources/test-elec-segmentation/snapshot_weightings.csv
+          run tyndp results/test-elec-tyndp/maps/static/power_network_2030.pdf
+          run electricity
+          run overnight
+          run myopic
+          echo "FAILED CONFIGS:$failed"
+          [ -z "$failed" ]
 
       - name: Run unit tests
-        if: env.pinned == 'false'
+        if: ${{ !cancelled() && env.pinned == 'false' }}
         run: |
           pixi run unit-tests
 
