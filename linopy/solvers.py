@@ -1477,6 +1477,8 @@ class Solver(ABC, Generic[EnvType]):
     ) -> Solution:
         """
         Get solution from function call, if status is unknown still try to run it.
+
+        An unknown status becomes ok only if the solution holds primal values.
         """
         if status.is_ok:
             return func()
@@ -1484,6 +1486,9 @@ class Solver(ABC, Generic[EnvType]):
             try:
                 logger.warning("Solution status unknown. Trying to parse solution.")
                 sol = func()
+                if not np.isfinite(sol.primal).any():
+                    logger.warning("The solver returned no solution values.")
+                    return Solution()
                 status.status = SolverStatus.ok
                 logger.warning("Solution parsed successfully.")
                 return sol
@@ -1931,7 +1936,9 @@ class Highs(Solver[None]):
         self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
     ) -> None:
         for i in range(rows.size):
-            ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
+            status = ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
+            if status == highspy.HighsStatus.kError:
+                raise ValueError(f"HiGHS rejected the coefficient {vals[i]:g}.")
 
     def _apply_obj_linear(
         self, ctx: Any, indices: np.ndarray, values: np.ndarray
@@ -2088,7 +2095,10 @@ class Highs(Solver[None]):
         h = highspy.Highs()
         self._set_solver_params(h, log_fn)
 
-        h.readModel(problem_fn_)
+        if h.readModel(problem_fn_) == highspy.HighsStatus.kError:
+            raise ValueError(
+                "HiGHS rejected the model file. Check the HiGHS log for details."
+            )
         self.solver_model = h
         self.io_api = read_io_api_from_problem_file(problem_fn)
 
