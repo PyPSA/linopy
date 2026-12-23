@@ -476,3 +476,18 @@ def test_highs_rejected_coefficient_update_raises() -> None:
     m.constraints["c1"].update(x + 1e16 * y >= 4)
     with pytest.raises(ValueError, match="HiGHS rejected the model"):
         s.update(m)
+
+
+@pytest.mark.skipif(not _have("highs"), reason="highspy not installed")
+def test_highs_large_coefficient_update_follows_option() -> None:
+    m = _base_model()
+    s = Highs(model=m, io_api="direct", track_updates=True)
+    s.options = {"output_flag": False, "large_matrix_value": 1e17}
+    s._build()
+    s.solve(assign=True)
+
+    x, y = m.variables["x"], m.variables["y"]
+    m.constraints["c1"].update(x + 1e16 * y >= 4)
+    s.update(m)
+    assert s._in_place_updates == 1
+    assert s._rebuilds == 0
