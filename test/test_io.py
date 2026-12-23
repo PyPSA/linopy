@@ -553,6 +553,17 @@ def test_mixed_object_parameters_are_refused(
         model.to_netcdf(tmp_path / "test.nc")
 
 
+def test_object_parameter_categories_name_collision(
+    model: Model, tmp_path: Path
+) -> None:
+    model.parameters["s"] = ("label", np.array(["a", "b"], dtype=object))
+    model.parameters["s__categories"] = ("label", [100, 200])
+
+    with pytest.raises(ValueError, match="s__categories' already exists"):
+        model.to_netcdf(fn := tmp_path / "test.nc")
+    assert not fn.exists()
+
+
 def test_parameter_coords_without_data_round_trip(model: Model, tmp_path: Path) -> None:
     model.parameters = model.parameters.assign_coords(unused=["a", "b"])
     model.to_netcdf(fn := tmp_path / "test.nc")
