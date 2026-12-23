@@ -464,3 +464,15 @@ def test_track_updates_false_cross_instance_update(solver_name: str) -> None:
     assert diff.summary()["con_rhs"] == 3
     assert "c1" in diff.changed_constraints
     assert s.snapshot is None
+
+
+@pytest.mark.skipif(not _have("highs"), reason="highspy not installed")
+def test_highs_rejected_coefficient_update_raises() -> None:
+    m = _base_model()
+    s = _built("highs", m)
+    s.solve(assign=True)
+
+    x, y = m.variables["x"], m.variables["y"]
+    m.constraints["c1"].update(x + 1e16 * y >= 4)
+    with pytest.raises(ValueError, match="HiGHS rejected the model"):
+        s.update(m)

@@ -885,6 +885,29 @@ def test_highs_build_raises_on_rejected_coefficients(quadratic: bool) -> None:
 
 
 @pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("io_api", ["lp", "mps"])
+def test_highs_raises_on_rejected_model_file(io_api: str) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    m.add_constraints(x + 1e16 * y >= 1)
+    m.add_objective(x + y)
+
+    with pytest.raises(ValueError, match="HiGHS rejected the model file"):
+        m.solve(solver_name="highs", io_api=io_api)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_without_solution_is_not_ok() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, upper=1, name="x")
+    m.add_constraints(x >= 0)
+    m.add_objective(-1 * x * x)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("unknown", "unknown")
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
 def test_highs_direct_accepts_matrix_warning() -> None:
     m = Model()
     x = m.add_variables(lower=0, name="x")
