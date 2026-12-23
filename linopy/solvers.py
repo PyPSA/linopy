@@ -1477,6 +1477,8 @@ class Solver(ABC, Generic[EnvType]):
     ) -> Solution:
         """
         Get solution from function call, if status is unknown still try to run it.
+
+        An unknown status becomes ok only if the solution holds primal values.
         """
         if status.is_ok:
             return func()
@@ -1484,6 +1486,9 @@ class Solver(ABC, Generic[EnvType]):
             try:
                 logger.warning("Solution status unknown. Trying to parse solution.")
                 sol = func()
+                if not np.isfinite(sol.primal).any():
+                    logger.warning("The solver returned no solution values.")
+                    return Solution()
                 status.status = SolverStatus.ok
                 logger.warning("Solution parsed successfully.")
                 return sol
@@ -1930,8 +1935,15 @@ class Highs(Solver[None]):
     def _apply_con_coefs(
         self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
     ) -> None:
+        # Before 1.16, changeCoeff accepts values that passModel rejects.
+        _, limit = ctx.getOptionValue("large_matrix_value")
+        too_large = np.abs(vals) >= limit
+        if too_large.any():
+            raise ValueError(f"HiGHS rejects the coefficient {vals[too_large][0]:g}.")
         for i in range(rows.size):
-            ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
+            status = ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
+            if status == highspy.HighsStatus.kError:
+                raise ValueError(f"HiGHS rejected the coefficient {vals[i]:g}.")
 
     def _apply_obj_linear(
         self, ctx: Any, indices: np.ndarray, values: np.ndarray
@@ -1965,7 +1977,13 @@ class Highs(Solver[None]):
                 "The HiGHS solver ignores quadratic terms / integrality if the solver is set to 'simplex', 'ipm' or 'pdlp'. "
                 "Drop the solver option or use 'choose' to enable quadratic terms / integrality."
             )
-        h = self._build_solver_model(M, names=names, sos=sos)
+        # HiGHS checks and drops matrix entries during passModel, before solve.
+        matrix_limits: dict[str, Any] = {
+            key: self.solver_options[key]
+            for key in ("small_matrix_value", "large_matrix_value")
+            if key in self.solver_options
+        }
+        h = self._build_solver_model(M, names=names, sos=sos, options=matrix_limits)
         self._set_solver_params(h, log_fn)
         return h
 
@@ -2003,7 +2021,7 @@ class Highs(Solver[None]):
         for k, v in (options or {}).items():
             if h.setOptionValue(k, v) != highspy.HighsStatus.kOk:
                 raise ValueError(f"HiGHS rejected the option {k}={v!r}.")
-        h.passModel(
+        status = h.passModel(
             A.shape[1],
             A.shape[0],
             A.nnz,
@@ -2020,6 +2038,10 @@ class Highs(Solver[None]):
             A.data,
             integrality,
         )
+        if status == highspy.HighsStatus.kError:
+            raise ValueError(
+                "HiGHS rejected the model. Check the HiGHS log for details."
+            )
 
         if names is not None:
             print_variables, print_constraints = names
@@ -2027,13 +2049,20 @@ class Highs(Solver[None]):
             mdl.lp_.col_names_ = print_variables(M.vlabels)
             if len(M.clabels):
                 mdl.lp_.row_names_ = print_constraints(M.clabels)
-            h.passModel(mdl)
+            if h.passModel(mdl) == highspy.HighsStatus.kError:
+                raise ValueError(
+                    "HiGHS rejected the model with names. Check the HiGHS log for details."
+                )
 
         Q = M.Q
         if Q is not None:
             Q = triu(Q).tocsr()
             num_vars = Q.shape[0]
-            h.passHessian(num_vars, Q.nnz, 1, Q.indptr, Q.indices, Q.data)
+            status = h.passHessian(num_vars, Q.nnz, 1, Q.indptr, Q.indices, Q.data)
+            if status == highspy.HighsStatus.kError:
+                raise ValueError(
+                    "HiGHS rejected the Hessian. Check the HiGHS log for details."
+                )
 
         return h
 
@@ -2071,7 +2100,10 @@ class Highs(Solver[None]):
         h = highspy.Highs()
         self._set_solver_params(h, log_fn)
 
-        h.readModel(problem_fn_)
+        if h.readModel(problem_fn_) == highspy.HighsStatus.kError:
+            raise ValueError(
+                "HiGHS rejected the model file. Check the HiGHS log for details."
+            )
         self.solver_model = h
         self.io_api = read_io_api_from_problem_file(problem_fn)
 

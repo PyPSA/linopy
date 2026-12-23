@@ -139,6 +139,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 - `add_constraints` no longer raises on invalid infinite right-hand sides at positions excluded by `mask`. ([\#1116](https://github.com/PyPSA/linopy/issues/1116))
 - `add_variables` keeps auxiliary coordinates of `coords`, both as `xarray.Coordinates` and as a dict entry `{"aux": ("snapshot", values)}`; the dict entry built an extra dimension. ([\#1084](https://github.com/PyPSA/linopy/issues/1084))
+- `add_piecewise_formulation(method="incremental", active=...)` scales the whole curve with a fractional `active`, e.g. a relaxed commitment status; the gate capped the first segment and closed all later ones. A binary `active` is unaffected. ([\#1211](https://github.com/PyPSA/linopy/issues/1211))
 - `add_constraints` rejects dimensions named after reserved fields (`sign`, `rhs`, ...), like `add_variables`.
 - Multiplying a constant or one-term expression by a multi-term expression no longer raises a `TypeError`. ([\#1055](https://github.com/PyPSA/linopy/issues/1055))
 - `broadcast_like` on an expression no longer repeats the constant once per term. ([\#1251](https://github.com/PyPSA/linopy/pull/1251))
@@ -167,13 +168,14 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 - Solving a model read from netCDF and saving it again preserves fractional variable values. The solution no longer inherits the integer storage type of the variable labels. ([\#1249](https://github.com/PyPSA/linopy/pull/1249))
 - GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - `to_netcdf` handles timezone-aware datetimes in indexes, coordinates and `Model.parameters`. ([\#1021](https://github.com/PyPSA/linopy/pull/1021))
-- Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write.
+- Object-dtype parameters, e.g. strings with `NaN` holes, round-trip through netcdf with their holes. Mixed-type object arrays raise a `TypeError` on write. A parameter that already uses the generated name `<name>__categories` raises a `ValueError` instead of being lost.
 - `to_netcdf`/`read_netcdf` round-trip tuples that label a dimension or sit in `Model.parameters`, e.g. `(period, timestep)` snapshots, so `Model.solve(remote=...)` can assign the solution back. ([\#1250](https://github.com/PyPSA/linopy/pull/1250))
 - MPS export raises for indicator constraints instead of silently dropping them. ([\#1186](https://github.com/PyPSA/linopy/issues/1186))
 - MPS export keeps constraint and quadratic objective coefficients with an absolute value in (1e-12, 1e-9], which HiGHS dropped on write, so `io_api="mps"` and `io_api="direct"` give the same model. It warns for a nonzero coefficient at or below 1e-12, which HiGHS cannot write, and omits it. ([\#1182](https://github.com/PyPSA/linopy/issues/1182))
 
 *Solvers*
 
+- HiGHS solves raise a `ValueError` if HiGHS rejects the model, its Hessian or the LP/MPS file, instead of solving an empty model and reporting `ok`. A persistent solver rebuilds the model if HiGHS rejects a coefficient update, instead of solving with the old coefficient. For all solvers, an unknown status becomes `ok` only if the solver returns solution values. Explicit `small_matrix_value` and `large_matrix_value` options now apply before HiGHS loads the constraint matrix. ([\#1232](https://github.com/PyPSA/linopy/issues/1232))
 - A constraint row without a nonzero term, e.g. `0 * x >= 5`, reaches the solver instead of being dropped. ([\#1170](https://github.com/PyPSA/linopy/issues/1170), [\#1183](https://github.com/PyPSA/linopy/pull/1183))
 - `solve()` leaves rows with `<= inf` or `>= -inf` out of the solve without changing the model: their labels are kept, so a finite right-hand side set later reaches the next solve, and a persistent solver on the same model updates in place. Before, the rows stayed masked after the solve, and reading `m.matrices` before `solve()` made a direct-API solve raise an `IndexError`. ([\#1178](https://github.com/PyPSA/linopy/issues/1178))
 - `Constraint.update` raises a `ValueError` for a NaN right-hand side on a row with a label, e.g. `c.update(rhs=np.nan)` or an update with an expression that is absent there, as `add_constraints` does for a NaN constant. It left a row that HiGHS and SCIP ignored and that failed in Gurobi. ([\#1181](https://github.com/PyPSA/linopy/issues/1181))

@@ -553,6 +553,17 @@ def test_mixed_object_parameters_are_refused(
         model.to_netcdf(tmp_path / "test.nc")
 
 
+def test_object_parameter_categories_name_collision(
+    model: Model, tmp_path: Path
+) -> None:
+    model.parameters["s"] = ("label", np.array(["a", "b"], dtype=object))
+    model.parameters["s__categories"] = ("label", [100, 200])
+
+    with pytest.raises(ValueError, match="s__categories' already exists"):
+        model.to_netcdf(fn := tmp_path / "test.nc")
+    assert not fn.exists()
+
+
 def test_parameter_coords_without_data_round_trip(model: Model, tmp_path: Path) -> None:
     model.parameters = model.parameters.assign_coords(unused=["a", "b"])
     model.to_netcdf(fn := tmp_path / "test.nc")
@@ -860,6 +871,107 @@ def test_to_file_mps_warns_on_unrepresentable_coefficient(
         assert [v for v in h.getModel().hessian_.value_ if v] == [2.0]
     else:
         assert list(h.getLp().a_matrix_.value_) == [1.0, 1.0, 1.0]
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("quadratic", [False, True])
+def test_highs_build_raises_on_rejected_coefficients(quadratic: bool) -> None:
+    from linopy.solvers import Highs
+
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # Both the constraint matrix and the Hessian are subject to large_matrix_value.
+    if quadratic:
+        m.add_constraints(x + y >= 1)
+        m.add_objective(x + 1e16 * y * y)
+        match = "HiGHS rejected the Hessian"
+    else:
+        m.add_constraints(x + 1e16 * y >= 1)
+        m.add_objective(x + y)
+        match = "HiGHS rejected the model"
+
+    with pytest.raises(ValueError, match=match):
+        Highs._build_solver_model(m.matrices, names=None, sos=[])
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("io_api", ["lp", "mps"])
+def test_highs_raises_on_rejected_model_file(io_api: str) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    m.add_constraints(x + 1e16 * y >= 1)
+    m.add_objective(x + y)
+
+    with pytest.raises(ValueError, match="HiGHS rejected the model file"):
+        m.solve(solver_name="highs", io_api=io_api)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_without_solution_is_not_ok() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, upper=1, name="x")
+    m.add_constraints(x >= 0)
+    m.add_objective(-1 * x * x)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("unknown", "unknown")
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_direct_accepts_matrix_warning() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # HiGHS warns and drops the tiny coefficient, but accepts the model.
+    m.add_constraints(x + 1e-10 * y >= 1)
+    m.add_objective(x + y)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("ok", "optimal")
+    assert m.objective.value == pytest.approx(1)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize(
+    ("coefficient", "options"),
+    [(2e15, {"large_matrix_value": 1e16}), (1e-10, {"small_matrix_value": 1e-12})],
+)
+def test_highs_direct_applies_matrix_limits_before_loading(
+    coefficient: float, options: dict[str, Any]
+) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    m.add_constraints(x + coefficient * y >= 1)
+    m.add_constraints(y == 0)
+    m.add_objective(x + y)
+
+    assert m.solve(solver_name="highs", io_api="direct", **options) == ("ok", "optimal")
+    assert coefficient in m.solver_model.getLp().a_matrix_.value_
+    assert m.objective.value == pytest.approx(1)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_direct_raises_on_rejected_named_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import highspy
+
+    # Only the second submission carries names. Accept the initial sparse model.
+    original = highspy.Highs.passModel
+
+    def reject_named_model(self: Any, *args: Any) -> Any:
+        if len(args) == 1 and args[0].lp_.col_names_:
+            return highspy.HighsStatus.kError
+        return original(self, *args)
+
+    monkeypatch.setattr(highspy.Highs, "passModel", reject_named_model)
+    m = Model(set_names_in_solver_io=True)
+    x = m.add_variables(lower=0, name="x")
+    m.add_constraints(x >= 1)
+    m.add_objective(1.0 * x)
+    with pytest.raises(ValueError, match="HiGHS rejected the model with names"):
+        m.solve(solver_name="highs", io_api="direct")
 
 
 @pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
