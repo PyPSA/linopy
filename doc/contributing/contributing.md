@@ -7,6 +7,8 @@ contributing code.
 You are invited to submit pull requests / issues to our
 [Github repository](https://github.com/pypsa/linopy).
 
+Contributions to linopy are released under the project's [MIT license](../home/license.md).
+
 ## AI-assisted contributions
 
 We're happy for you to use AI tools when contributing to linopy, but the
