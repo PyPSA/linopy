@@ -1255,7 +1255,8 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
         The tuples differ in length, sit next to other values, or one element
         mixes types, e.g. ``str`` and ``int``.
     ValueError
-        A variable named ``<name>__level<i>`` already exists.
+        A variable named ``<name>__level<i>`` or a variable or dimension named
+        ``<name>__tuple`` already exists.
     """
     encoded: dict[Hashable, xr.Variable] = {}
     for name, var in ds.variables.items():
@@ -1268,12 +1269,13 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
             raise TypeError(
                 f"Cannot write '{name}' holding tuples of unequal length or other values."
             )
-        for i, elements in enumerate(zip(*uniques)):
-            level_name = f"{name}{TUPLE_LEVEL_SUFFIX}{i}"
-            if level_name in ds.variables:
-                raise ValueError(
-                    f"Cannot write '{name}': '{level_name}' already exists."
-                )
+        dim = f"{name}{TUPLE_DIM_SUFFIX}"
+        names = [f"{name}{TUPLE_LEVEL_SUFFIX}{i}" for i in range(len(uniques[0]))]
+        if taken := sorted(
+            {dim, *names} & {*map(str, ds.variables), *map(str, ds.dims)}
+        ):
+            raise ValueError(f"Cannot write '{name}': '{taken[0]}' already exists.")
+        for i, (level_name, elements) in enumerate(zip(names, zip(*uniques))):
             level: Any = pd.Index(elements)
             if pd.api.types.is_string_dtype(level):
                 level = level.to_numpy(dtype=str)
@@ -1281,7 +1283,7 @@ def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
                 raise TypeError(
                     f"Cannot write '{name}' holding tuples with mixed types at position {i}."
                 )
-            encoded[level_name] = xr.Variable(f"{name}{TUPLE_DIM_SUFFIX}", level)
+            encoded[level_name] = xr.Variable(dim, level)
         attrs = var.attrs | {TUPLE_ATTR: len(uniques[0])}
         codes = codes.astype(np.int32).reshape(var.shape)
         encoded[name] = xr.Variable(var.dims, codes, attrs, var.encoding)

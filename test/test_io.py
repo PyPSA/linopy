@@ -330,16 +330,27 @@ def test_model_to_netcdf_tuple_parameter_with_missing(
     assert read == [("a", 1), ("b", 2), ("a", 1)]
 
 
-def test_model_to_netcdf_tuple_level_name_collision(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("taken", "dim"),
+    [
+        ("pairs__level0", "row"),
+        ("pairs__tuple", "row"),
+        ("pairs__tuple", "pairs__tuple"),
+        ("other", "pairs__tuple"),
+    ],
+)
+def test_model_to_netcdf_tuple_level_name_collision(
+    taken: str, dim: str, tmp_path: Path
+) -> None:
     m = Model()
     m.add_variables(coords=[pd.RangeIndex(2, name="row")], name="x")
     pairs = np.empty(2, dtype=object)
     pairs[:] = [("a", 1), ("b", 2)]
     m.parameters["pairs"] = ("row", pairs)
-    m.parameters["pairs__level0"] = ("row", [100, 200])
+    m.parameters[taken] = (dim, [100, 200, 300][: 2 if dim == "row" else 3])
     original = m.parameters.copy(deep=True)
 
-    with pytest.raises(ValueError, match="pairs__level0' already exists"):
+    with pytest.raises(ValueError, match="already exists"):
         m.to_netcdf(fn := tmp_path / "pairs.nc")
     assert not fn.exists()
     xr.testing.assert_identical(m.parameters, original)
