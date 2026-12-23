@@ -1935,6 +1935,11 @@ class Highs(Solver[None]):
     def _apply_con_coefs(
         self, ctx: Any, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray
     ) -> None:
+        # Before 1.16, changeCoeff accepts values that passModel rejects.
+        _, limit = ctx.getOptionValue("large_matrix_value")
+        too_large = np.abs(vals) >= limit
+        if too_large.any():
+            raise ValueError(f"HiGHS rejects the coefficient {vals[too_large][0]:g}.")
         for i in range(rows.size):
             status = ctx.changeCoeff(int(rows[i]), int(cols[i]), float(vals[i]))
             if status == highspy.HighsStatus.kError:
