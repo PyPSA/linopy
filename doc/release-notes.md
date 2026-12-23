@@ -170,6 +170,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and puts de
 
 *Solvers*
 
+- The HiGHS direct API raises a `ValueError` if HiGHS rejects the model or its Hessian, instead of proceeding to solve and potentially reporting `ok` with an unknown solution. Explicit `small_matrix_value` and `large_matrix_value` options now apply before HiGHS loads the constraint matrix. ([\#1232](https://github.com/PyPSA/linopy/issues/1232))
 - A constraint row without a nonzero term, e.g. `0 * x >= 5`, reaches the solver instead of being dropped. ([\#1170](https://github.com/PyPSA/linopy/issues/1170), [\#1183](https://github.com/PyPSA/linopy/pull/1183))
 - `solve()` leaves rows with `<= inf` or `>= -inf` out of the solve without changing the model: their labels are kept, so a finite right-hand side set later reaches the next solve, and a persistent solver on the same model updates in place. Before, the rows stayed masked after the solve, and reading `m.matrices` before `solve()` made a direct-API solve raise an `IndexError`. ([\#1178](https://github.com/PyPSA/linopy/issues/1178))
 - `Constraint.update` raises a `ValueError` for a NaN right-hand side on a row with a label, e.g. `c.update(rhs=np.nan)` or an update with an expression that is absent there, as `add_constraints` does for a NaN constant. It left a row that HiGHS and SCIP ignored and that failed in Gurobi. ([\#1181](https://github.com/PyPSA/linopy/issues/1181))
