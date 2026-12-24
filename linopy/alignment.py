@@ -684,6 +684,18 @@ def _broadcast_to_coords(
     return _order_like_coords(arr, expected)
 
 
+def _infer_numeric(da: DataArray) -> DataArray:
+    """Convert object-dtype values that are all numbers to a numeric dtype."""
+    if da.dtype != object:
+        return da
+    if not da.size:
+        return da.astype(float)
+    values = pd.Series(da.values.ravel()).infer_objects().to_numpy()
+    if values.dtype.kind not in "biuf":
+        return da
+    return da.copy(data=values.reshape(da.shape))
+
+
 @overload
 def broadcast_to_coords(
     arr: Any,
@@ -760,8 +772,8 @@ def broadcast_to_coords(
     """
     enforce_no_multiindex(arr, context=label or "The constant")
     if not strict:
-        return _broadcast_to_coords(
-            arr, coords, dims, reindex_reordered=False, **kwargs
+        return _infer_numeric(
+            _broadcast_to_coords(arr, coords, dims, reindex_reordered=False, **kwargs)
         )
 
     if label is None:
@@ -779,7 +791,7 @@ def broadcast_to_coords(
     except (ValueError, CoordinateValidationError) as err:
         raise ValueError(f"{subject} could not be aligned to coords: {err}") from err
     validate_alignment(da, coords, dims=dims, label=label)
-    return da
+    return _infer_numeric(da)
 
 
 def validate_alignment(
