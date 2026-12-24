@@ -2,7 +2,7 @@
 
 ## Version 1.0.0
 
-linopy 1.0 makes the strict arithmetic convention the only behaviour and builds sparse models by default. It adds rolling-horizon windows, long-form inputs and model building from mathspec programs. Read **Breaking changes** before upgrading.
+linopy 1.0 makes the strict arithmetic convention the only behaviour and builds sparse models by default. It adds rolling-horizon windows, long-form inputs and optimization problems defined in shareable YAML files. Read **Breaking changes** before upgrading.
 
 !!! note
 
@@ -40,14 +40,40 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and builds 
 - `expr.groupby(linopy.Mapping(frame, subject, dim)).sum()` sums each subject cell into the label the mapping gives it, without an incidence matrix, e.g. `Mapping(ports, ["link", "port"], "bus")` adds each link port to its bus. A mapping gives each cell one label and refuses a cell without a row unless `missing="absent"`. `Mapping.read(coords)` returns the label of each subject cell, e.g. to read nodal prices per generator. The sum stays sparse on a sparse expression. ([\#1049](https://github.com/PyPSA/linopy/issues/1049))
 - Both also take any table exporting the Arrow stream interface, e.g. a pyarrow Table or a DuckDB relation, and read it into polars. Both emit [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session, as their signature may change in minor releases. See [Long-form inputs](user-guide/long-form-inputs.ipynb).
 
-**Models from mathspec programs**
+**Shareable model definitions with mathspec**
 
-- **One call.** `Model.from_spec(spec, sources)` builds a sparse model from a [mathspec](https://github.com/energy-models/mathspec) program and its data. The spec is a `pathlib.Path`, YAML text, a mapping or a `mathspec.Spec`; the sources are a mapping keyed by declared name or an `xarray.Dataset`. It requires mathspec 0.5.0a2 and Python \>=3.12 (`pip install "linopy[spec]"`) and emits [`linopy.EvolvingAPIWarning`][linopy.EvolvingAPIWarning] once per session. See [Building models from mathspec programs](user-guide/building-models-from-specs.ipynb). ([\#1063](https://github.com/PyPSA/linopy/issues/1063), [\#1071](https://github.com/PyPSA/linopy/issues/1071))
-- **Data.** Each kind of data takes one shape: a dimension is a flat sequence of unique labels, a parameter a frame with one column per dimension plus a value column (or a `DataArray`), and a mapping a frame under `<subject>.<mapping>`. Any other shape raises a `SpecDataError` that names the shape to pass, and so do infinite values. See [Spec data and results](user-guide/spec-data.md).
-- **Missing rows.** The `missing:` of a parameter, mapping or dimension sets what a missing row means. `refused` (the default) raises and `absent` propagates the absence. A parameter can also fill the row with a value such as `0`, or choose per label of a mapping with `{by, fill, otherwise}`.
-- **Rows.** A declaration the data leaves without a row builds no row and reads no data. A constraint row without a variable term stays where it holds, e.g. `0 <= 5`, and raises a `SpecDataError` naming the row where it does not, e.g. `0 >= 5`; mathspec skips such a row. A product of two variables in a constraint is accepted only where the data leaves it no live row. ([\#993](https://github.com/PyPSA/linopy/issues/993))
-- **Options.** `store=True` keeps the parameters, members and mappings on the model, so it rebuilds from a netcdf file. `rename=` builds each variable and constraint under the name a mapping or function gives, e.g. `Generator-p` for `Generator_p`. `dim_order=` puts the named dimensions first on every built object. `expressions=False` leaves the named expressions out of `model.expressions`. ([\#1160](https://github.com/PyPSA/linopy/pull/1160), [\#1179](https://github.com/PyPSA/linopy/pull/1179))
-- **Results and tests.** `linopy.spec.evaluate(spec, model, *names)` evaluates named expressions over the solution; pass it the same `rename` and `dim_order`. `linopy.testing.synthetic_sources` makes test data for a spec.
+linopy 1.0 adds a layer for defining an optimization problem separately from its data. The problem is written as a static YAML file, a *spec*, in the format of the [mathspec](https://github.com/energy-models/mathspec) package. It declares the dimensions, parameters, variables, constraints and objective, and holds no data. You can store it, put it under version control and share it like any other text file, and build the same problem from different datasets:
+
+```yaml
+# dispatch.yaml
+dimensions:
+  snapshot: { dtype: int }
+  generator: {}
+parameters:
+  load: { dims: [snapshot] }
+  cost: { dims: [generator] }
+variables:
+  p: { dims: [snapshot, generator], bounds: { lower: 0 } }
+constraints:
+  balance: { dims: [snapshot], expression: "sum(p, over=generator) == load" }
+objective: { sense: minimize, expression: sum(p * cost) }
+```
+
+```python
+from pathlib import Path
+
+import linopy
+
+m = linopy.Model.from_spec(Path("dispatch.yaml"), data)
+m.solve()
+```
+
+- **Data comes in at build time.** `Model.from_spec` combines the spec with your labels and values, given as pandas or polars tables or xarray objects. It checks them against what the spec declares, and an error names the data that is missing or has the wrong shape.
+- **The result is an ordinary linopy model.** You can inspect, extend, solve and save it like a model written in Python.
+- **Results can be part of the definition.** A spec can name expressions such as total cost or utilisation, and `linopy.spec.evaluate` computes them from the solution.
+- **The mathematics stays readable.** mathspec checks a spec and prints its equations without data or a solver, e.g. for a paper or a review.
+
+Install it with `pip install "linopy[spec]"` (Python >=3.12). The interface is new and may still change in minor releases. Start with the tutorial [Building models from mathspec programs](user-guide/building-models-from-specs.ipynb); [Spec data and results](user-guide/spec-data.md) is the reference.
 
 **Other features**
 
