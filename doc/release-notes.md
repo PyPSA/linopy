@@ -10,7 +10,7 @@ linopy 1.0 makes the strict arithmetic convention the only behaviour and builds 
 
 !!! important
 
-    **Upgrading from 0.10.** Run your test suite on 1.0, set `linopy.options["warn_on_absorbed_terms"] = True` to find terms that silently drop, fix each site and remove any `linopy.options["semantics"]` line. [Upgrading to linopy 1.0](user-guide/migrating-to-v1.md) lists every change with its fix. Netcdf files from linopy \<1.0 do not load; rebuild and save the model again.
+    **Upgrading from 0.10.** Run your test suite on 1.0, set `linopy.options["warn_on_absorbed_terms"] = True` to find terms that silently drop, fix each site and remove any `linopy.options["semantics"]` line. [Upgrading to linopy 1.0](user-guide/migrating-to-v1.md) lists every change with its fix. Netcdf files from linopy <1.0 do not load; rebuild and save the model again.
 
 **Sparse models by default**
 
@@ -90,7 +90,7 @@ The following also change code that already ran under v1 in 0.10:
 
 *Saved models*
 
-- Netcdf files use one layout for every expression, constraint and objective, and each reads back on the store it was written with. `read_netcdf` refuses files from linopy \<1.0. ([\#1048](https://github.com/PyPSA/linopy/issues/1048))
+- Netcdf files use one layout for every expression, constraint and objective, and each reads back on the store it was written with. `read_netcdf` refuses files from linopy <1.0. ([\#1048](https://github.com/PyPSA/linopy/issues/1048))
 
 *Solver results*
 
@@ -199,7 +199,7 @@ The following also change code that already ran under v1 in 0.10:
     - Explicit `small_matrix_value` and `large_matrix_value` options apply before HiGHS loads the constraint matrix. ([\#1232](https://github.com/PyPSA/linopy/issues/1232))
     - `log_fn` and solver options also apply to a re-solve of a direct-API model. ([\#1130](https://github.com/PyPSA/linopy/issues/1130))
 - SCIP: a solve that finds no solution no longer raises and writes no solution file. ([\#1231](https://github.com/PyPSA/linopy/pull/1231))
-- SCIP: linopy no longer queries duals for MILPs, works again with PySCIPOpt \<5 and applies solver options before reading the problem file. ([\#1004](https://github.com/PyPSA/linopy/pull/1004))
+- SCIP: linopy no longer queries duals for MILPs, works again with PySCIPOpt <5 and applies solver options before reading the problem file. ([\#1004](https://github.com/PyPSA/linopy/pull/1004))
 - GLPK: an infeasible MIP, or an infeasible LP solved without presolve, is reported as `infeasible` instead of `ok`. ([\#1183](https://github.com/PyPSA/linopy/pull/1183))
 - GLPK: a solve through an LP file no longer fails when the objective has no variable term, e.g. `0 * x`. ([\#1176](https://github.com/PyPSA/linopy/issues/1176))
 - CPLEX: "optimal with unscaled infeasibilities" is reported as `imprecise` and its solution is imported. ([\#368](https://github.com/PyPSA/linopy/issues/368))
