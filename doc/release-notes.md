@@ -167,7 +167,7 @@ The following also change code that already ran under v1 in 0.10:
 *Matrices and solvers*
 
 - Gurobi direct API: the model loads in one `loadModel` call (gurobipy \>=12) and the solution and duals are read in bulk. A 1M-variable LP builds in 0.43 s instead of 1.8 s, with 150 MB instead of 655 MB peak memory.
-- HiGHS direct API: the model passes in one `passModel` call.
+- HiGHS direct API: the rows pass one constraint at a time, so the full matrix is not held in Python next to the solver's copy. Peak memory of building a sector-coupled PyPSA-Eur model with 8.5M variables and passing it to HiGHS falls from 4.6 GB to 3.3 GB.
 - `Model.matrices` and `Constraint.to_polars` allocate less. ([\#1058](https://github.com/PyPSA/linopy/issues/1058))
 
 **Bug fixes**
