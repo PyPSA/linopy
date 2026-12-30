@@ -830,6 +830,39 @@ def test_constraint_from_dataset_alternative_sign(c: Constraint) -> None:
     assert (Constraint.from_dataset(ds, c.model).sign == EQUAL).all()
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (EQUAL, EQUAL),
+        (GREATER_EQUAL, GREATER_EQUAL),
+        (LESS_EQUAL, LESS_EQUAL),
+        (long_EQUAL, EQUAL),
+        (short_GREATER_EQUAL, GREATER_EQUAL),
+        (short_LESS_EQUAL, LESS_EQUAL),
+    ],
+)
+def test_maybe_replace_signs_0d_object(raw: str, expected: str) -> None:
+    from linopy.common import maybe_replace_signs
+
+    sign = xr.DataArray(np.array(raw, dtype=object))
+    out = maybe_replace_signs(sign)
+    assert out.ndim == 0
+    assert out.item() == expected
+    assert sign.item() == raw
+
+
+@pytest.mark.parametrize("null_val", [None, np.nan])
+def test_maybe_replace_signs_0d_object_null(null_val: object) -> None:
+    from linopy.common import maybe_replace_signs
+
+    sign = xr.DataArray(np.array(null_val, dtype=object))
+    out = maybe_replace_signs(sign, allow_null=True)
+    assert out.ndim == 0
+    assert pd.isna(out.item())
+    with pytest.raises(ValueError, match="Sign"):
+        maybe_replace_signs(sign, allow_null=False)
+
+
 def test_constraint_assignment_assert_sign_rhs_not_none(
     m: Model, x: linopy.Variable, y: linopy.Variable
 ) -> None:

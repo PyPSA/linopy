@@ -81,7 +81,12 @@ def maybe_replace_signs(sign: DataArray, allow_null: bool = False) -> DataArray:
         np.ndarray: The replaced signs.
     """
     values = sign.values
-    stored = values[tuple(slice(None) if s else slice(1) for s in values.strides)]
+    # For 0-d arrays, indexing with () unboxes object elements to Python scalars.
+    stored = (
+        values[tuple(slice(None) if s else slice(1) for s in values.strides)]
+        if values.ndim
+        else values
+    )
     is_str = values.dtype.kind == "U"
     candidates = stored.ravel() if is_str else pd.unique(stored.ravel())
     other = candidates[~np.isin(candidates, list(SIGNS))]
