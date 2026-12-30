@@ -2083,7 +2083,9 @@ class Highs(Solver[None]):
         Pass the rows to HiGHS one constraint at a time.
 
         The whole matrix then never exists in Python, only in HiGHS. Models
-        that need names, SOS sets or indicators take the generic path.
+        that need names, SOS sets or indicators take the generic path, and so do
+        models dominated by one constraint: ``addRows`` copies its rows more
+        often than ``passModel``, which costs more than streaming saves.
         """
         from linopy import matrices
 
@@ -2094,6 +2096,7 @@ class Highs(Solver[None]):
             or model.variables.sos
             or model.indicator_constraints
             or build_kwargs
+            or matrices.one_constraint_dominates(model)
         ):
             super()._build_direct(
                 set_names=set_names,

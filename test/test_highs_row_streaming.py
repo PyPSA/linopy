@@ -6,7 +6,7 @@ import pytest
 import scipy.sparse as sp
 
 import linopy
-from linopy.matrices import iter_row_chunks
+from linopy.matrices import iter_row_chunks, one_constraint_dominates
 
 
 @pytest.fixture
@@ -63,3 +63,11 @@ def test_model_without_constraints() -> None:
     m.add_objective(3 * x)
     m.solve("highs", io_api="direct", output_flag=False)
     assert m.objective.value == pytest.approx(6)
+
+
+def test_dominating_constraint(model: linopy.Model) -> None:
+    assert not one_constraint_dominates(model)
+    assert not one_constraint_dominates(linopy.Model())
+    x = model.variables["x"]
+    model.add_constraints(x.cumsum("i") <= 1000, name="cumulative")
+    assert one_constraint_dominates(model)

@@ -196,6 +196,15 @@ def iter_row_chunks(
             yield RowChunk(data, indices, indptr, b, sense, labels[active])
 
 
+def one_constraint_dominates(m: Model) -> bool:
+    """Whether a single constraint holds more than half of the stored entries of ``A``."""
+    sizes = [
+        con.lhs._store.nnz(con._label_values() != -1)
+        for con in m.constraints.data.values()
+    ]
+    return 2 * max(sizes, default=0) > sum(sizes)
+
+
 def _indicator_rows(con: Constraint, active: ndarray) -> tuple[ndarray, ndarray]:
     """Binary variable labels and triggering values of the active indicator rows."""
     if con.binary_var is None or con.binary_val is None:
