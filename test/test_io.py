@@ -148,6 +148,19 @@ def test_model_to_netcdf_keeps_insertion_order(
     np.testing.assert_array_equal(A.toarray(), A_read.toarray())
 
 
+def test_model_to_netcdf_scipy_scalar_constraint(tmp_path: Path) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_constraints(x >= 1, name="c_ge")
+    m.add_constraints(x, "==", 2, name="c_eq")
+    m.add_objective(x)
+
+    fn = tmp_path / "scalar_scipy.nc"
+    m.to_netcdf(fn, engine="scipy")
+    reloaded = read_netcdf(fn, engine="scipy")
+    assert_model_equal(m, reloaded)
+
+
 def test_read_netcdf_inconsistent_order_attr_raises(
     unsorted_model: Model, tmp_path: Path
 ) -> None:
