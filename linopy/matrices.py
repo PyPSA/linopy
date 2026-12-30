@@ -7,7 +7,7 @@ Created on Mon Oct 10 13:33:55 2022.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, NamedTuple, TypedDict
@@ -141,6 +141,68 @@ def _stack(
         (data[:pos], indices[:pos], indptr), shape=(n_rows, n_cols)
     )
     return A, b, sense
+
+
+class RowChunk(NamedTuple):
+    """Consecutive rows of ``A`` in solver-scaled units, with their labels."""
+
+    data: ndarray
+    indices: ndarray
+    indptr: ndarray
+    b: ndarray
+    sense: ndarray
+    labels: ndarray
+
+
+def iter_row_chunks(
+    m: Model, col_scaling: ndarray | None, max_rows: int = 5_000_000
+) -> Iterator[RowChunk]:
+    """
+    The rows of ``Matrices.A`` in order, a chunk of one constraint at a time.
+
+    Same content as ``_stack`` on the regular constraints, but only one chunk
+    exists at once. A backend that appends rows never holds the whole matrix
+    next to its own copy.
+    """
+    label_index = m.variables.label_index
+    for con in m.constraints.data.values():
+        if con.is_indicator:
+            raise NotImplementedError("Indicator rows cannot be streamed.")
+        labels = con._label_values()
+        for start in range(0, len(labels), max_rows):
+            active = np.zeros(len(labels), dtype=bool)
+            window = slice(start, start + max_rows)
+            active[window] = labels[window] != -1
+            if not active.any():
+                continue
+            block = _row_block(con, active, label_index)
+            csr = block.positional()
+            data, indices, indptr = csr.data, csr.indices, csr.indptr
+            if not data.all():
+                data, indices, indptr = keep_entries(data, indices, indptr, data != 0)
+            b = np.broadcast_to(block.rhs, block.n_rows)
+            row_scaling = _non_unit(block.scaling)
+            if row_scaling is not None:
+                per_row = (
+                    repeat_per_row(row_scaling, indptr)
+                    if row_scaling.ndim
+                    else row_scaling
+                )
+                data = data * per_row
+                b = b * row_scaling
+            if col_scaling is not None:
+                data = data / col_scaling[indices]
+            sense = np.broadcast_to(block.sign, block.n_rows)
+            yield RowChunk(data, indices, indptr, b, sense, labels[active])
+
+
+def one_constraint_dominates(m: Model) -> bool:
+    """Whether a single constraint holds more than half of the stored entries of ``A``."""
+    sizes = [
+        con.lhs._store.nnz(con._label_values() != -1)
+        for con in m.constraints.data.values()
+    ]
+    return 2 * max(sizes, default=0) > sum(sizes)
 
 
 def _indicator_rows(con: Constraint, active: ndarray) -> tuple[ndarray, ndarray]:

@@ -2021,6 +2021,9 @@ class Highs(Solver[None]):
         for k, v in (options or {}).items():
             if h.setOptionValue(k, v) != highspy.HighsStatus.kOk:
                 raise ValueError(f"HiGHS rejected the option {k}={v!r}.")
+        if M.A is None:  # HiGHS logs a note on models without rows
+            _, output_flag = h.getOptionValue("output_flag")
+            h.setOptionValue("output_flag", False)
         status = h.passModel(
             A.shape[1],
             A.shape[0],
@@ -2038,6 +2041,8 @@ class Highs(Solver[None]):
             A.data,
             integrality,
         )
+        if M.A is None:
+            h.setOptionValue("output_flag", output_flag)
         if status == highspy.HighsStatus.kError:
             raise ValueError(
                 "HiGHS rejected the model. Check the HiGHS log for details."
@@ -2065,6 +2070,89 @@ class Highs(Solver[None]):
                 )
 
         return h
+
+    def _build_direct(
+        self,
+        *,
+        set_names: bool = False,
+        explicit_coordinate_names: bool = False,
+        log_fn: Path | None = None,
+        **build_kwargs: Any,
+    ) -> None:
+        """
+        Pass the rows to HiGHS one constraint at a time.
+
+        The whole matrix then never exists in Python, only in HiGHS. Models
+        that need names, SOS sets or indicators take the generic path, and so do
+        models dominated by one constraint: ``addRows`` copies its rows more
+        often than ``passModel``, which costs more than streaming saves.
+        """
+        from linopy import matrices
+
+        model = self.model
+        assert model is not None
+        if (
+            set_names
+            or model.variables.sos
+            or model.indicator_constraints
+            or build_kwargs
+            or matrices.one_constraint_dominates(model)
+        ):
+            super()._build_direct(
+                set_names=set_names,
+                explicit_coordinate_names=explicit_coordinate_names,
+                log_fn=log_fn,
+                **build_kwargs,
+            )
+            return
+
+        variables = matrices._build_vars(model)
+        vlabels, var_scaling = variables["vlabels"], variables["var_scaling"]
+        c, Q = matrices._objective(model, vlabels, var_scaling)
+        no_rows = np.array([])
+        # everything but the rows, so the generic builder checks and sets the rest
+        columns = matrices.Matrices(
+            **variables,
+            c=c,
+            Q=Q,
+            A=None,
+            b=no_rows,
+            clabels=no_rows,
+            sense=no_rows.astype("U1"),
+            con_scaling=no_rows,
+            objective_scaling=model.objective.scaling,
+            objective_sense=model.objective.sense,
+            indicator_A=None,
+            indicator_b=no_rows,
+            indicator_sense=no_rows,
+            indicator_binvar=no_rows,
+            indicator_binval=no_rows,
+        )
+        col_scaling = matrices._non_unit(var_scaling)
+        h = self._new_solver_model(columns, names=None, sos=[], log_fn=log_fn)
+        del columns, variables, c, Q, var_scaling
+
+        clabels = []
+        for chunk in matrices.iter_row_chunks(model, col_scaling):
+            clabels.append(chunk.labels)
+            status = h.addRows(
+                len(chunk.labels),
+                np.where(chunk.sense != "<", chunk.b, -np.inf),
+                np.where(chunk.sense != ">", chunk.b, np.inf),
+                len(chunk.data),
+                chunk.indptr[:-1],
+                chunk.indices,
+                chunk.data,
+            )
+            if status == highspy.HighsStatus.kError:
+                raise ValueError(
+                    "HiGHS rejected the model. Check the HiGHS log for details."
+                )
+        self.solver_model = h
+        self.io_api = "direct"
+        self.sense = model.objective.sense
+        labels = np.concatenate(clabels) if clabels else np.array([], dtype=np.int64)
+        self._cache_labels(vlabels, labels, model._xCounter, model._cCounter)
 
     def _run_direct(
         self,
