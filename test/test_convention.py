@@ -919,7 +919,7 @@ class TestAbsencePropagation:
         """§6: absence propagates, so simplify() leaves nothing to keep."""
         a, b, mask = ab_all_masked
         expr = (a + b.where(mask)).simplify()
-        assert expr.nterm == 0
+        assert not expr.has_terms.any()
         assert expr.isnull().all()
 
 

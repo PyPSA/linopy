@@ -159,8 +159,8 @@ def _constraints(ctx: Context) -> None:
             continue
         rows = evaluate_where(row.where, ctx)
         mask = as_linopy_mask(rows)
-        scoped = replace(ctx, rows=rows, subject=f"constraint '{name}'")
-        refuse_holes(scoped.subject, [row.lhs, row.rhs], ctx, rows)
+        scoped = replace(ctx, rows=rows, entry=f"constraint '{name}'")
+        refuse_holes(scoped.entry, [row.lhs, row.rhs], ctx, rows)
         lhs, rhs, sense = row.lhs, row.rhs, row.sense
         if flipped(row):
             lhs, rhs, sense = rhs, lhs, _FLIPPED[sense]

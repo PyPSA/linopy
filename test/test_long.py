@@ -1,4 +1,4 @@
-"""Long-form inputs: ``linopy.from_long`` constants and ``linopy.Relation`` group-by."""
+"""Long-form inputs: ``linopy.from_long`` constants and ``linopy.Mapping`` group-by."""
 
 from __future__ import annotations
 
@@ -14,14 +14,14 @@ import pytest
 import xarray as xr
 from arrow_helpers import ArrowStream
 from dateutil.tz import gettz, tzutc
-from test_store_conformance import RELATION, RELATION_FRAME, A, B, assert_same
+from test_store_conformance import MAPPING, MAPPING_FRAME, A, B, assert_same
 
 from linopy import (
     EvolvingAPIWarning,
     LinearExpression,
+    Mapping,
     Model,
     QuadraticExpression,
-    Relation,
     Variable,
     from_long,
 )
@@ -362,23 +362,24 @@ def test_from_long_rejects_frame_forms(frame: Any) -> None:
         from_long(frame, coords=[A, B])
 
 
-def incidence(relation: pd.DataFrame, weights: Any = 1.0) -> xr.DataArray:
-    keys = list(relation.columns)
-    summed = relation.assign(w=weights).groupby(keys).w.sum()
+def incidence(mapping: pd.DataFrame, weights: Any = 1.0) -> xr.DataArray:
+    keys = list(mapping.columns)
+    summed = mapping.assign(w=weights).groupby(keys).w.sum()
     return xr.DataArray.from_series(summed).fillna(0.0)
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
 @pytest.mark.parametrize("unlisted", [False, True], ids=["all", "unlisted"])
 @pytest.mark.parametrize(
-    "coords", [[B, A], [A, B]], ids=["member-last", "member-first"]
+    "coords", [[B, A], [A, B]], ids=["subject-last", "subject-first"]
 )
-def test_relation_groupby_matches_incidence_matmul(
+def test_mapping_groupby_matches_incidence_matmul(
     backend: Model, coords: list[pd.Index], unlisted: bool, lib: str
 ) -> None:
-    frame = RELATION_FRAME[RELATION_FRAME.a != 1] if unlisted else RELATION_FRAME
+    frame = MAPPING_FRAME[MAPPING_FRAME.a != 1] if unlisted else MAPPING_FRAME
+    mapping = Mapping(FRAME_LIBS[lib](frame), "a", "g", missing="absent")
     expr = 2 * backend.add_variables(coords=coords, name="x") + 1
-    res = expr.groupby(Relation(FRAME_LIBS[lib](frame), "a", "g")).sum()
+    res = expr.groupby(mapping).sum()
     assert res.is_sparse == backend.sparse
     assert res.coord_dims == tuple("g" if c.name == "a" else c.name for c in coords)
     want = expr @ incidence(frame).reindex(a=A, fill_value=0.0)
@@ -387,127 +388,161 @@ def test_relation_groupby_matches_incidence_matmul(
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
-def test_relation_groups_keep_their_time_zone(backend: Model, lib: str) -> None:
-    member = pd.Index(["x", "y"], name="m")
-    groups = BERLIN.rename("g")
-    frame = pd.DataFrame({"m": member, "g": groups[::-1]})
-    relation = Relation(FRAME_LIBS[lib](frame), "m", "g", groups=groups)
-    res = (1 * backend.add_variables(coords=[member], name="x")).groupby(relation).sum()
-    assert res.indexes["g"].equals(groups)
+def test_mapping_labels_keep_their_time_zone(backend: Model, lib: str) -> None:
+    subject = pd.Index(["x", "y"], name="m")
+    labels = BERLIN.rename("g")
+    frame = pd.DataFrame({"m": subject, "g": labels[::-1]})
+    mapping = Mapping(FRAME_LIBS[lib](frame), "m", "g", labels=labels)
+    res = (1 * backend.add_variables(coords=[subject], name="x")).groupby(mapping).sum()
+    assert res.indexes["g"].equals(labels)
     assert res.vars.values.tolist() == [[1], [0]]
-    assert pd.Index(relation.group_of([member]).values).equals(groups[::-1])
+    assert pd.Index(mapping.read([subject]).values).equals(labels[::-1])
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
 def test_groupby_long_frame_raises(backend: Model, lib: str) -> None:
-    with pytest.raises(TypeError, match="linopy.Relation"):
-        (1 * x(backend)).groupby(FRAME_LIBS[lib](RELATION_FRAME)).sum()
+    with pytest.raises(TypeError, match="linopy.Mapping"):
+        (1 * x(backend)).groupby(FRAME_LIBS[lib](MAPPING_FRAME)).sum()
 
 
-def test_relation_groupby_quadratic_raises(backend: Model) -> None:
+def test_mapping_groupby_quadratic_raises(backend: Model) -> None:
     with pytest.raises(NotImplementedError, match="quadratic"):
-        (x(backend) ** 2).groupby(RELATION).sum()
+        (x(backend) ** 2).groupby(MAPPING).sum()
 
 
 @pytest.mark.parametrize(
-    ("relation", "kwargs", "error", "match"),
+    ("mapping", "kwargs", "error", "match"),
     [
         (
-            Relation(pd.DataFrame({"a": [0, 9], "g": ["u", "v"]}), "a", "g"),
+            Mapping(pd.DataFrame({"a": [0, 1, 2, 9], "g": list("uvuv")}), "a", "g"),
             {},
             ValueError,
             r"Values \[9\] of column 'a' are not in",
         ),
         (
-            Relation(pd.DataFrame({"a": [0, None], "g": ["u", "v"]}), "a", "g"),
+            Mapping(pd.DataFrame({"a": [0, 1, None], "g": list("uvu")}), "a", "g"),
             {},
             ValueError,
             "'a' has null values",
         ),
         (
-            Relation(pd.DataFrame({"a": ["0"], "g": ["u"]}), "a", "g"),
+            Mapping(pd.DataFrame({"a": ["0"], "g": ["u"]}), "a", "g"),
             {},
             TypeError,
             "does not match",
         ),
         (
-            Relation(pd.DataFrame({"a": [0, 1], "b": ["p", "q"]}), "a", "b"),
+            Mapping(pd.DataFrame({"a": [0, 1], "b": ["p", "q"]}), "a", "b"),
             {},
             ValueError,
             "must not name",
         ),
         (
-            Relation(pd.DataFrame({"c": [0], "g": ["u"]}), "c", "g"),
+            Mapping(pd.DataFrame({"c": [0], "g": ["u"]}), "c", "g"),
             {},
             ValueError,
             "must name a dimension",
         ),
-        (RELATION, {"use_fallback": True}, ValueError, "not supported"),
-        (RELATION, {"observed": True}, ValueError, "not supported"),
+        (
+            Mapping(pd.DataFrame({"a": [0, 2], "g": list("uv")}), "a", "g"),
+            {},
+            ValueError,
+            r"misses 1 of 3 .* first \[1\]; pass `missing='absent'`",
+        ),
+        (MAPPING, {"use_fallback": True}, ValueError, "not supported"),
+        (MAPPING, {"observed": True}, ValueError, "not supported"),
     ],
     ids=[
         "outside",
-        "null-member",
-        "member-dtype",
-        "group-is-dim",
-        "member-not-dim",
+        "null-subject",
+        "subject-dtype",
+        "dim-is-dim",
+        "subject-not-dim",
+        "unlisted-refused",
         "fallback",
         "observed",
     ],
 )
-def test_invalid_relation_groupby_raises(
+def test_invalid_mapping_groupby_raises(
     backend: Model,
-    relation: Relation,
+    mapping: Mapping,
     kwargs: dict[str, bool],
     error: type[Exception],
     match: str,
 ) -> None:
     with pytest.raises(error, match=match):
-        (1 * x(backend)).groupby(relation).sum(**kwargs)
+        (1 * x(backend)).groupby(mapping).sum(**kwargs)
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
 @pytest.mark.parametrize(
-    ("frame", "group", "match"),
+    ("frame", "subject", "kwargs", "match"),
     [
-        (pd.DataFrame({"a": [0]}), "g", r"no columns \['g'\]"),
-        (pd.DataFrame({"a": [0], "g": [None]}), "g", "'g' has null values"),
-        (pd.DataFrame({"a": [0]}), "a", "must differ, both are 'a'"),
+        (pd.DataFrame({"a": [0]}), "a", {}, r"no columns \['g'\]"),
+        (pd.DataFrame({"a": [0], "g": [None]}), "a", {}, "'g' has null values"),
+        (pd.DataFrame({"g": [0]}), "g", {}, "must differ, both are 'g'"),
         (
             pd.DataFrame({"a": [0], "g": ["u"], "w": [1.0]}),
-            "g",
+            "a",
+            {},
             r"exactly the columns \['a', 'g'\], got \['a', 'g', 'w'\]",
         ),
+        (
+            pd.DataFrame({"a": [0, 1, 0], "g": list("uvw")}),
+            "a",
+            {},
+            r"subject cells \[0\] over \['a'\] more than once",
+        ),
+        (
+            pd.DataFrame({"a": [0, 0], "b": ["p", "p"], "g": list("uv")}),
+            ["a", "b"],
+            {},
+            r"subject cells \[\(0, 'p'\)\] over \['a', 'b'\] more than once",
+        ),
+        (pd.DataFrame({"a": [0], "g": ["u"]}), "a", {"missing": 0}, "`missing`"),
     ],
-    ids=["missing-column", "null-group", "same-column", "extra-column"],
+    ids=[
+        "missing-column",
+        "null-label",
+        "same-column",
+        "extra-column",
+        "listed-twice",
+        "listed-twice-over-two",
+        "missing-value",
+    ],
 )
-def test_invalid_relation_raises(
-    frame: pd.DataFrame, group: str, match: str, lib: str
+def test_invalid_mapping_raises(
+    frame: pd.DataFrame,
+    subject: str | list[str],
+    kwargs: dict[str, Any],
+    match: str,
+    lib: str,
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        Relation(FRAME_LIBS[lib](frame), "a", group)
+        Mapping(FRAME_LIBS[lib](frame), subject, "g", **kwargs)
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
-def test_relation_group_outside_groups_raises(lib: str) -> None:
-    groups = pd.Index(["u", "v"])
+def test_mapping_label_outside_labels_raises(lib: str) -> None:
+    labels = pd.Index(["u", "v"])
     with pytest.raises(ValueError, match=r"Values \['w'\] of column 'g' are not in"):
-        Relation(FRAME_LIBS[lib](RELATION_FRAME), "a", "g", groups=groups)
+        Mapping(FRAME_LIBS[lib](MAPPING_FRAME), "a", "g", labels=labels)
 
 
 @pytest.mark.parametrize(
-    "frame", [RELATION_FRAME, RELATION_FRAME.iloc[:0]], ids=["listed", "empty"]
+    "frame", [MAPPING_FRAME, MAPPING_FRAME.iloc[:0]], ids=["listed", "empty"]
 )
-def test_relation_groups_without_member_are_zero(
+def test_mapping_labels_without_subject_are_zero(
     backend: Model, frame: pd.DataFrame
 ) -> None:
-    groups = pd.Index(["u", "v", "w", "z"], name="g")
+    labels = pd.Index(["u", "v", "w", "z"], name="g")
     expr = 2 * x(backend) + 1
-    res = expr.groupby(Relation(frame, "a", "g", groups=groups)).sum()
+    mapping = Mapping(frame, "a", "g", labels=labels, missing="absent")
+    res = expr.groupby(mapping).sum()
     assert res.is_sparse == backend.sparse
     assert res.coord_dims == ("g", "b")
-    pd.testing.assert_index_equal(res.indexes["g"], groups)
-    empty = res.sel(g=groups.difference(frame.g))
+    pd.testing.assert_index_equal(res.indexes["g"], labels)
+    empty = res.sel(g=labels.difference(frame.g))
     assert (empty.const == 0).all()
     assert not empty.has_terms.any()
 
@@ -515,9 +550,9 @@ def test_relation_groups_without_member_are_zero(
 DUPLICATE_A = pd.Index([0, 0, 1], name="a")
 DUPLICATE_LABELS: dict[str, Callable[[Model, Callable[[pd.DataFrame], Any]], Any]] = {
     "from_long": lambda m, lib: from_long(lib(FRAME_A), coords=[DUPLICATE_A]),
-    "relation": lambda m, lib: (
+    "mapping": lambda m, lib: (
         m.add_variables(coords=[DUPLICATE_A], name="x")
-        .groupby(Relation(lib(RELATION_FRAME), "a", "g"))
+        .groupby(Mapping(lib(MAPPING_FRAME), "a", "g"))
         .sum()
     ),
 }
@@ -558,9 +593,9 @@ def test_link_ports_to_bus(
 ) -> None:
     p = backend.add_variables(coords=coords, name="p")
     weight = from_long(WEIGHTS, coords=coords)
-    relation = Relation(FRAME_LIBS[lib](PORTS), ["link", "port"], "bus")
-    touching = p.groupby(relation).sum()
-    balance = (weight * p).groupby(relation).sum()
+    mapping = Mapping(FRAME_LIBS[lib](PORTS), ["link", "port"], "bus")
+    touching = p.groupby(mapping).sum()
+    balance = (weight * p).groupby(mapping).sum()
 
     for res, matrix in [
         (touching, incidence(PORTS)),
@@ -573,10 +608,10 @@ def test_link_ports_to_bus(
         assert_equivalent(res, LinearExpression._from_store(want, backend))
 
 
-GROUP_OF: dict[str, tuple[pd.DataFrame, list[pd.Index]]] = {
-    "members": (PORTS, [LINKS, PORT]),
-    "int-groups": (pd.DataFrame({"a": [2, 0, 1], "g": [5, 6, 7]}), [A]),
-    "datetime-groups": (
+READ: dict[str, tuple[pd.DataFrame, list[pd.Index]]] = {
+    "subject-over-two": (PORTS, [LINKS, PORT]),
+    "int-labels": (pd.DataFrame({"a": [2, 0, 1], "g": [5, 6, 7]}), [A]),
+    "datetime-labels": (
         pd.DataFrame({"a": [2, 0, 1], "g": pd.date_range("2030", periods=3)}),
         [A],
     ),
@@ -584,47 +619,60 @@ GROUP_OF: dict[str, tuple[pd.DataFrame, list[pd.Index]]] = {
 
 
 @pytest.mark.parametrize("lib", list(FRAME_LIBS))
-@pytest.mark.parametrize("case", list(GROUP_OF))
-def test_relation_group_of_matches_pivot(case: str, lib: str) -> None:
-    frame, coords = GROUP_OF[case]
-    *members, group = frame.columns
-    relation = Relation(FRAME_LIBS[lib](frame), members, group)
-    res = relation.group_of(coords)
-    pivot = frame.set_index(members)[group].to_xarray()
+@pytest.mark.parametrize("case", list(READ))
+def test_mapping_read_matches_pivot(case: str, lib: str) -> None:
+    frame, coords = READ[case]
+    *subject, dim = frame.columns
+    mapping = Mapping(FRAME_LIBS[lib](frame), subject, dim)
+    res = mapping.read(coords)
+    pivot = frame.set_index(subject)[dim].to_xarray()
     xr.testing.assert_equal(res, pivot.reindex({c.name: c for c in coords}))
-    assert res.dtype == relation.frame[group].to_numpy().dtype
+    assert res.dtype == mapping.frame[dim].to_numpy().dtype
+
+
+@pytest.mark.parametrize(
+    ("labels", "want"),
+    [
+        (["u", "w"], np.array(["u", np.nan, "w"], dtype=object)),
+        ([5, 7], np.array([5.0, np.nan, 7.0])),
+        (
+            pd.to_datetime(["2030-01-01", "2030-01-03"]),
+            pd.to_datetime(["2030-01-01", None, "2030-01-03"]).to_numpy(),
+        ),
+    ],
+    ids=["str", "int", "datetime"],
+)
+def test_mapping_read_absent(labels: Any, want: np.ndarray) -> None:
+    frame = pd.DataFrame({"a": [0, 2], "g": labels})
+    res = Mapping(frame, "a", "g", missing="absent").read([A])
+    assert pd.Series(res.values).equals(pd.Series(want))
 
 
 @pytest.mark.parametrize(
     ("frame", "coords", "match"),
     [
-        (
-            pd.DataFrame({"a": [0, 0, 1, 2], "g": list("uvuw")}),
-            [A],
-            "duplicate keys.*group_of needs exactly one row",
-        ),
-        (pd.DataFrame({"a": [0, 2], "g": list("uv")}), [A], r"first \[1\]\.$"),
+        (pd.DataFrame({"a": [0, 2], "g": list("uv")}), [A], r"first \[1\]; pass"),
         (
             pd.DataFrame({"a": [0, 1, 2], "g": list("uvw")}),
             [B],
             r"lack the dimensions \['a'\]",
         ),
     ],
-    ids=["duplicate", "missing", "absent-dim"],
+    ids=["unlisted", "absent-dim"],
 )
-def test_relation_group_of_raises(
+def test_mapping_read_raises(
     frame: pd.DataFrame, coords: list[pd.Index], match: str
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        Relation(frame, "a", "g").group_of(coords)
+        Mapping(frame, "a", "g").read(coords)
 
 
-def test_relation_group_of_selects_group_cells(backend: Model) -> None:
+def test_mapping_read_selects_label_cells(backend: Model) -> None:
     gens = pd.Index(["g0", "g1", "g2"], name="gen")
     buses = pd.Index(["b0", "b1"], name="bus")
     frame = pd.DataFrame({"gen": gens, "bus": ["b1", "b0", "b1"]})
     expr = 2 * backend.add_variables(coords=[TIMES, buses], name="theta") + 1
-    res = expr.sel(bus=Relation(frame, "gen", "bus").group_of([gens]))
+    res = expr.sel(bus=Mapping(frame, "gen", "bus").read([gens]))
     assert res.is_sparse == backend.sparse
     assert res.coord_dims == ("snapshot", "gen")
     for gen, bus in zip(frame.gen, frame.bus):
@@ -636,7 +684,7 @@ def test_relation_group_of_selects_group_cells(backend: Model) -> None:
 
 EVOLVING: dict[str, Callable[[], object]] = {
     "from_long": lambda: from_long(FRAME_A, coords=[pd.RangeIndex(3, name="a")]),
-    "Relation": lambda: Relation(RELATION_FRAME, "a", "g"),
+    "Mapping": lambda: Mapping(MAPPING_FRAME, "a", "g"),
 }
 
 

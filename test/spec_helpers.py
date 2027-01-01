@@ -138,7 +138,7 @@ WHERE_DATA: dict[str, Any] = {
     "s": S,
     "d": DAYS,
     "flag": pd.DataFrame({"t": TT[:2], "flag": [True, False]}),
-    "cost": pd.DataFrame({"t": TT[:3], "cost": [1.0, float("inf"), 3.0]}),
+    "cost": pd.DataFrame({"t": TT[:3], "cost": [1.0, 5.0, 3.0]}),
     "label": pd.DataFrame({"t": TT[1:3], "label": ["u", "v"]}),
     "day_cost": pd.DataFrame({"d": DAYS, "day_cost": [1.0, 2.0, 3.0, 4.0]}),
 }

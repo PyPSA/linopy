@@ -29,6 +29,7 @@ import linopy
 from benchmarks.registry import (
     DEFAULT_PHASES,
     BenchSpec,
+    new_model,
     register,
 )
 
@@ -61,7 +62,7 @@ def build_masked(n: int) -> linopy.Model:
     supply = xr.DataArray(np.full(n, supply_per_origin), coords=[("origin", origins)])
     demand = xr.DataArray(np.full(n, demand_per_dest), coords=[("dest", dests)])
 
-    m = linopy.Model()
+    m = new_model()
     x = m.add_variables(
         lower=0,
         coords=[("origin", origins), ("dest", dests)],

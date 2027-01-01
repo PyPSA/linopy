@@ -508,12 +508,12 @@ REFUSALS = [
     pytest.param(
         {"f": ["a", "a", "b"]},
         rf"dimension 'f' lists 'a' more than once.*{UNIQUE}",
-        id="duplicate-member",
+        id="duplicate-label",
     ),
     pytest.param(
         {"f": pl.Series("f", ["b", "a", "b"])},
         r"dimension 'f' lists 'b' more than once.*maintain_order=True",
-        id="duplicate-member-in-a-polars-column",
+        id="duplicate-label-in-a-polars-column",
     ),
     pytest.param(
         {"cost": pd.DataFrame({"f": ["a", "zz"], "cost": [1.0, 2.0]})},
@@ -711,6 +711,11 @@ REFUSALS = [
         id="str-for-float",
     ),
     pytest.param(
+        {"cost": pd.DataFrame({"f": F, "cost": pd.date_range("2030", periods=3)})},
+        r"(?s)'cost' is declared 'float'.*A parameter cannot declare 'datetime'",
+        id="datetime-for-float",
+    ),
+    pytest.param(
         {"f": None},
         rf"dimension 'f' has no index.*{UNIQUE}",
         id="missing-dimension",
@@ -761,6 +766,12 @@ REFUSALS = [
         id="dimension-str-for-int",
     ),
     pytest.param(
+        {"f": [0.5, 1.5, 2.5]},
+        r"(?s)'f' is declared 'str'.*A dimension cannot declare 'float': its dtype "
+        r"is one of 'int', 'str', 'datetime'",
+        id="dimension-float-for-str",
+    ),
+    pytest.param(
         {"f": pd.DataFrame({"f": F, "g": F})},
         r"dimension 'f' arrived as a DataFrame with the columns \['f', 'g'\]",
         id="dimension-two-columns",
@@ -778,6 +789,36 @@ def test_malformed_data_is_refused_naming_the_symbol(
     program: Any, good: dict[str, Any], override: dict[str, Any], match: str
 ) -> None:
     with pytest.raises(SpecDataError, match=match):
+        read_all(program, sources_from(good, override))
+
+
+@pytest.mark.parametrize(
+    ("override", "at"),
+    [
+        pytest.param(
+            {"cost": pd.DataFrame({"f": F, "cost": [1.0, np.inf, 2.0]})},
+            "f='a'",
+            id="table",
+        ),
+        pytest.param(
+            {"cost": pl.DataFrame({"f": list(F), "cost": [1.0, 2.0, -np.inf]})},
+            "f='c'",
+            id="polars-table",
+        ),
+        pytest.param(
+            {"cost": xr.DataArray([np.inf, 1.0, np.nan], coords=[F])},
+            "f='b'",
+            id="grid",
+        ),
+        pytest.param({"rate": -np.inf}, "the only row", id="scalar"),
+        pytest.param({"rate": xr.DataArray(np.inf)}, "the only row", id="0-d"),
+    ],
+)
+def test_an_infinite_value_is_refused_like_a_hole(
+    program: Any, good: dict[str, Any], override: dict[str, Any], at: str
+) -> None:
+    refusal = rf"holds 1 infinite value\(s\), inf or -inf, at {at}\..*missing: absent"
+    with pytest.raises(SpecDataError, match=refusal):
         read_all(program, sources_from(good, override))
 
 
@@ -1241,7 +1282,6 @@ def test_a_stray_mapping_value_over_an_int_target_is_shown_as_written() -> None:
 
 STRAY_KINDS: dict[str, tuple[str, pd.Index, Any]] = {
     "int": ("int", pd.Index([0, 1, 2]), 9),
-    "float": ("float", pd.Index([0.5, 1.5, 2.5]), 9.5),
     "datetime": (
         "datetime",
         pd.date_range("2030-01-01", periods=3),

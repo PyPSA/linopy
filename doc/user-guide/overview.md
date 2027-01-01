@@ -29,20 +29,21 @@ After these four you can build any LP/MIP/QP linopy supports.
 
 If your data comes as tables, one row per key combination, read
 [Long-form input data](long-form-inputs.ipynb). It pivots such frames with
-`linopy.from_long` and sums over member-group tables with
-`linopy.Relation`.
+`linopy.from_long` and sums each label of a dimension into the label
+`linopy.Mapping` gives it.
 
 ## Dense and sparse models
 
 Every model holds its expressions in one of two representations, picked
-with `Model(sparse=...)` at construction. The dense representation, the
-default, pads each row to the widest row along `_term`. The sparse
-representation stores each expression as a CSR matrix (compressed sparse
-rows) and holds every constraint's left-hand side in CSR form whenever the
-grid can hold its coordinates. Both share one API and give the same model.
+with `Model(sparse=...)` at construction. The sparse representation, the
+default, stores each expression as a CSR matrix (compressed sparse rows) and
+holds every constraint's left-hand side in CSR form whenever the grid can
+hold its coordinates. The dense representation pads each row to the widest
+row along `_term`. Both share one API and give the same model. Pass
+`sparse=False` for the dense representation, which `chunk` requires:
 
 ```python
-m = linopy.Model(sparse=True)
+m = linopy.Model(sparse=False)
 ```
 
 Sparse suits models that aggregate many entities into few rows, such as

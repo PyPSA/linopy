@@ -165,8 +165,7 @@ class TestSOS2Reformulation:
 
         # Check auxiliary variables and constraints were added
         assert "_test_x_z" in m.variables
-        assert "_test_x_upper_first" in m.constraints
-        assert "_test_x_upper_last" in m.constraints
+        assert "_test_x_upper" in m.constraints
         assert "_test_x_card" in m.constraints
 
         # Segment indicators should have n-1 elements
@@ -205,9 +204,47 @@ class TestSOS2Reformulation:
         reformulate_sos2(m, x, "_test_")
         m.remove_sos_constraints(x)
 
-        assert "_test_x_upper_first" in m.constraints
-        assert "_test_x_upper_mid" in m.constraints
-        assert "_test_x_upper_last" in m.constraints
+        upper = m.constraints["_test_x_upper"]
+        z = m.variables["_test_x_z"].labels.values
+        terms = [sorted(v for v in row if v != -1) for row in upper.vars.values]
+        assert terms == [
+            sorted([x.labels.values[0], z[0]]),
+            sorted([x.labels.values[1], z[0], z[1]]),
+            sorted([x.labels.values[2], z[1], z[2]]),
+            sorted([x.labels.values[3], z[2]]),
+        ], "each member is bounded by the segments on either side of it"
+
+    @pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
+    def test_sos2_masked_slots_per_set(self) -> None:
+        """
+        Active members around masked slots are adjacent, set by set (#1242).
+
+        ``sos_dim`` is the second dimension. Set ``a`` keeps only its first
+        and last slot, which are then adjacent; set ``b`` keeps one active
+        slot, which is free.
+        """
+        m = Model()
+        j = pd.Index(["a", "b"], name="j")
+        i = pd.Index([0, 1, 2, 3], name="i")
+        mask = xr.DataArray(
+            [[True, False, False, True], [False, False, True, False]],
+            coords=[j, i],
+        )
+        x = m.add_variables(lower=0, upper=1, coords=[j, i], mask=mask, name="x")
+        m.add_sos_constraints(x, sos_type=2, sos_dim="i")
+        coefs = xr.DataArray(
+            [[-2.0, 0.0, 0.0, -1.0], [0.0, 0.0, -2.0, 0.0]], coords=[j, i]
+        )
+        m.add_objective((x * coefs).sum())
+
+        m.solve("highs", reformulate_sos=True)
+
+        assert m.objective.value == pytest.approx(-5.0)
+        np.testing.assert_allclose(
+            x.solution.values,
+            [[1.0, np.nan, np.nan, 1.0], [np.nan, np.nan, 1.0, np.nan]],
+            atol=1e-6,
+        )
 
     def test_sos2_multidimensional(self) -> None:
         m = Model()

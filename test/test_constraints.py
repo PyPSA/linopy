@@ -115,7 +115,7 @@ def test_constraint_assignment_with_tuples() -> None:
 
 def test_constraint_assignment_chunked() -> None:
     # setting bounds with one pd.DataFrame and one pd.Series
-    m: Model = Model(chunk=5)
+    m: Model = Model(chunk=5, sparse=False)
     lower = pd.DataFrame(np.zeros((10, 10)))
     upper = pd.Series(np.ones(10))
     x = m.add_variables(lower, upper)

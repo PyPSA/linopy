@@ -7,9 +7,9 @@ import pytest
 from linopy import Constraint, Model
 
 
-@pytest.fixture
-def m_with_c() -> tuple[Model, str]:
-    m = Model()
+@pytest.fixture(params=[False, True], ids=["dense", "sparse"])
+def m_with_c(request: pytest.FixtureRequest) -> tuple[Model, str]:
+    m = Model(sparse=request.param)
     x = m.add_variables(0, 10, coords=[range(3)], name="x")
     y = m.add_variables(0, 10, coords=[range(3)], name="y")
     m.add_constraints(2 * x + y >= 5, name="c")
@@ -44,6 +44,7 @@ def test_update_lhs_sets_dirty(m_with_c: tuple[Model, str]) -> None:
     assert c._coef_dirty is True
 
 
+@pytest.mark.parametrize("m_with_c", [False], ids=["dense"], indirect=True)
 def test_update_pure_constant_rhs_short_circuits(m_with_c: tuple[Model, str]) -> None:
     m, name = m_with_c
     c = m.constraints[name]

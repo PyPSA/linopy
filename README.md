@@ -20,9 +20,9 @@
 
 ## Benchmarks
 
-**linopy** is designed to be fast and efficient. The following benchmark compares the performance of **linopy** with the alternative popular optimization packages.
+**linopy** is designed to be fast and efficient. The figure shows the time that **linopy** and seven other modelling tools spend outside the solver. Read more in the [benchmark](https://linopy.readthedocs.io/en/latest/user-guide/benchmark/).
 
-![Performance Benchmark](doc/user-guide/benchmark_resource-overhead.png)
+![Time spent outside the solver on an energy dispatch LP, eight modelling tools](doc/user-guide/benchmark-overhead-teaser.svg)
 
 
 ## Main features

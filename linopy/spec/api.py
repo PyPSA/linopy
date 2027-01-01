@@ -3,8 +3,8 @@ Build a model from a spec, and read a spec-built model's results.
 
 A spec-built model is a plain linopy model. The build reads its data from
 the sources it is given and, asked to ``store`` it, writes the spec's
-parameters, unfilled with a missing row a NaN hole, and the tables of its
-dimensions into ``model.parameters``, the data a model is rebuilt from. What a spec adds
+parameters, unfilled with a missing row a NaN hole, and its dimension tables
+into ``model.parameters``, the data a model is rebuilt from. What a spec adds
 beyond the model is read as a function of the spec, the model and the data:
 :func:`evaluate` folds named expressions over the solution.
 """

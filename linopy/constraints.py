@@ -78,7 +78,7 @@ from linopy.containers import LabelContainer
 from linopy.csr import CSRStore, _densify_notice
 from linopy.scaling import scalar_scaling, validate_scaling
 from linopy.semantics import assign_flat_coords, check_user_nan
-from linopy.store import NETCDF_STORE_ATTRS, DenseStore, Reason, Store, as_sparse
+from linopy.store import NETCDF_STORE_ATTRS, Reason, Store, as_sparse
 from linopy.types import (
     ConstantLike,
     ConstraintLike,
@@ -103,15 +103,36 @@ FILL_VALUE = {
 
 
 def conwrap(
-    method: Callable, *default_args: Any, **new_default_kwargs: Any
+    method: Callable,
+    *default_args: Any,
+    name: str | None = None,
+    sparse: bool = False,
+    **new_default_kwargs: Any,
 ) -> Callable:
+    """
+    The Constraint method ``method`` on the Constraint's Dataset.
+
+    With ``sparse``, a sparse lhs stays sparse: the LinearExpression method
+    of the same name runs on the lhs and ``method`` on the other fields. A
+    second positional argument or a ``fill_value`` take the Dataset path.
+    """
+    name = name or method.__name__
+    reason = f"{name}(no sparse path)"
+
     @functools.wraps(method)
     def _conwrap(con: Constraint, *args: Any, **kwargs: Any) -> Constraint:
-        for k, v in new_default_kwargs.items():
-            kwargs.setdefault(k, v)
-        return con.from_dataset(
-            method(con.data, *default_args, *args, **kwargs), con.model, con.name
-        )
+        on_fields = {**new_default_kwargs, **kwargs}
+        if (
+            sparse
+            and con._lhs.is_sparse
+            and len(args) <= 1
+            and "fill_value" not in kwargs
+        ):
+            lhs = getattr(con._lhs, name)(*args, **kwargs)
+            fields = method(Dataset(con._fields()), *default_args, *args, **on_fields)
+            return con._on_lhs(lhs, {str(k): v for k, v in fields.items()})
+        data = method(con._dataset(reason), *default_args, *args, **on_fields)
+        return con.from_dataset(data, con.model, con.name)
 
     _conwrap.__doc__ = (
         f"Wrapper for the xarray {method.__qualname__} function for linopy.Constraint"
@@ -431,6 +452,12 @@ class Constraint:
         lhs = expressions.LinearExpression._from_store(store, model)
         return Constraint(lhs, model=model, name=self.name, attrs=self._attrs, **fields)
 
+    def _on_lhs(
+        self, lhs: expressions.LinearExpression, fields: Mapping[str, DataArray]
+    ) -> Constraint:
+        """:meth:`_on_store` with ``lhs`` on the store class of the model."""
+        return self._on_store(model_store(lhs._store, self._model), self._model, fields)
+
     def _copy(self, model: Model, deep: bool, include_solution: bool) -> Constraint:
         """A copy on ``model``, without the solve artifacts unless ``include_solution``."""
         keep = self._fields().keys() if include_solution else set(self.data_attrs)
@@ -443,27 +470,19 @@ class Constraint:
         return self._on_store(self._lhs._store.isel(indexers), self._model, fields)
 
     def __getitem__(
-        self, selector: str | int | slice | list | tuple | dict
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
     ) -> Constraint:
         """
         Get selection from the constraint.
         Returns a Constraint with the selected data.
         """
-        terms = self._lhs._dense_store("__getitem__").ds
-        selected = DenseStore(
-            Dataset({k: terms[k][selector] for k in terms}), self._model
-        )
         fields = {k: v[selector] for k, v in self._fields().items()}
-        store = model_store(selected, self._model)
-        return self._on_store(store, self._model, fields)
+        return self._on_lhs(self._lhs[selector], fields)
 
     @property
     def data(self) -> Dataset:
-        """
-        The dense Dataset derived from the lhs and the fields, for a sparse
-        lhs with a densify notice.
-        """
-        return self._dataset("data(read)")
+        """The dense Dataset derived from the lhs and the fields."""
+        return self._dataset()
 
     def _dataset(self, reason: Reason | None = None) -> Dataset:
         """:attr:`data`, with a densify notice naming ``reason`` if given."""
@@ -1320,15 +1339,15 @@ class Constraint:
         for indexers in slice_indexers(sizes, slice_size, dims):
             yield self._isel(indexers) if indexers else self
 
-    assign = conwrap(assign_fields)
+    assign = conwrap(assign_fields, name="assign")
     assign_attrs = conwrap(Dataset.assign_attrs)
-    assign_coords = conwrap(assign_flat_coords)
+    assign_coords = conwrap(assign_flat_coords, name="assign_coords", sparse=True)
     broadcast_like = conwrap(Dataset.broadcast_like, exclude=[TERM_DIM])
     chunk = conwrap(Dataset.chunk)
     drop_sel = conwrap(Dataset.drop_sel)
     drop_isel = conwrap(Dataset.drop_isel)
     expand_dims = conwrap(Dataset.expand_dims)
-    sel = skip_full_indexers(conwrap(Dataset.sel))
+    sel = skip_full_indexers(conwrap(Dataset.sel, sparse=True))
 
     def _shallow_copy(self) -> Constraint:
         """A new, unregistered Constraint sharing this one's arrays."""
@@ -1337,15 +1356,15 @@ class Constraint:
         obj._coef_dirty = False
         return obj
 
-    isel = conwrap(Dataset.isel)
-    shift = conwrap(Dataset.shift)
+    isel = conwrap(Dataset.isel, sparse=True)
+    shift = conwrap(Dataset.shift, sparse=True)
     swap_dims = conwrap(Dataset.swap_dims)
     set_index = conwrap(Dataset.set_index)
-    reindex = conwrap(Dataset.reindex, fill_value=FILL_VALUE)
+    reindex = conwrap(Dataset.reindex, sparse=True, fill_value=FILL_VALUE)
     reindex_like = conwrap(Dataset.reindex_like, fill_value=FILL_VALUE)
-    rename = conwrap(Dataset.rename)
+    rename = conwrap(Dataset.rename, sparse=True)
     rename_dims = conwrap(Dataset.rename_dims)
-    roll = conwrap(Dataset.roll)
+    roll = conwrap(Dataset.roll, sparse=True)
     stack = conwrap(Dataset.stack)
     unstack = conwrap(Dataset.unstack)
 

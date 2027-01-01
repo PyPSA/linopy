@@ -82,8 +82,8 @@ class SomeOtherDatatype:
     ],
     ids=["single_dim", "multi_dim"],
 )
-def m(request) -> Model:  # type: ignore
-    m = Model()
+def m(request, backend: Model) -> Model:  # type: ignore
+    m = backend
     x = m.add_variables(coords=request.param, name="x")
     m.add_variables(0, 10, name="z")
     m.add_constraints(x, LESS_EQUAL, 0, name="c")

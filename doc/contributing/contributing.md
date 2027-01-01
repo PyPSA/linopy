@@ -7,6 +7,8 @@ contributing code.
 You are invited to submit pull requests / issues to our
 [Github repository](https://github.com/pypsa/linopy).
 
+Contributions to linopy are released under the project's [MIT license](../home/license.md).
+
 ## AI-assisted contributions
 
 We're happy for you to use AI tools when contributing to linopy, but the
@@ -103,7 +105,7 @@ pytest benchmarks/drivers/test_build.py --benchmark-save=my-feature --benchmark-
 
 Peak memory is tracked on every pull request by CodSpeed rather than by a local script.
 
-See `benchmarks/README.md` for full details on models, phases, and usage.
+See `benchmarks/README.md` for full details on models, phases, and usage. The comparison with other modelling tools behind the [benchmark page](../user-guide/benchmark.md) lives in `benchmarks/comparison/`.
 
 ## Contributing examples
 

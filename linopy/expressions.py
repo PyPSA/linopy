@@ -61,7 +61,7 @@ except ImportError:
 
 from types import EllipsisType, NotImplementedType
 
-from linopy import constraints, variables
+from linopy import constraints, long, variables
 from linopy.alignment import (
     _as_index,
     _coords_to_dict,
@@ -107,13 +107,13 @@ from linopy.constants import (
     GROUP_STACK_DIM,
     HELPER_DIMS,
     LESS_EQUAL,
-    RELATION_DIM,
+    MAPPING_DIM,
     STACKED_TERM_DIM,
     TERM_DIM,
     PerformanceWarning,
 )
-from linopy.csr import CSRStore, Grid, _densify_notice
-from linopy.long import Relation, _is_arrow_table, _positions, _to_numpy
+from linopy.csr import CSRStore, Grid, _densify_notice, _quiet_densify_notice
+from linopy.long import _is_arrow_table, _to_numpy
 from linopy.semantics import (
     AbsentType,
     FillValueLike,
@@ -194,9 +194,8 @@ def exprwrap(
     ) -> LinearExpression | QuadraticExpression:
         for k, v in new_default_kwargs.items():
             kwargs.setdefault(k, v)
-        return expr.__class__(
-            method(_expr_unwrap(expr), *default_args, *args, **kwargs), expr.model
-        )
+        data = expr._fallback(f"{method.__name__}(no sparse path)").data
+        return expr.__class__(method(data, *default_args, *args, **kwargs), expr.model)
 
     _exprwrap.__doc__ = (
         f"Wrapper for the xarray {method.__qualname__} function for linopy.Variable"
@@ -257,7 +256,7 @@ def _resolve_group(group: Any, data: Dataset) -> Any:
     ):
         raise TypeError(
             "Grouping by a frame needs a pandas index named after a dimension, "
-            "use `linopy.Relation(frame, member, group)` for member-group pairs."
+            "use `linopy.Mapping(frame, subject, dim)` to map labels of a dimension."
         )
     if isinstance(group, (list, tuple)) and len(group) == 1:
         group = group[0]
@@ -474,13 +473,18 @@ class LinearExpressionGroupby:
     """
 
     obj: xr.Dataset | BaseExpression
-    group: Hashable | DataArray | IndexVariable | pd.Series | pd.DataFrame | Relation
+    group: (
+        Hashable | DataArray | IndexVariable | pd.Series | pd.DataFrame | long.Mapping
+    )
     model: Any
     kwargs: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def data(self) -> Dataset:
-        return self.obj if isinstance(self.obj, Dataset) else self.obj.data
+        obj = self.obj
+        if isinstance(obj, Dataset):
+            return obj
+        return obj._fallback("groupby.map(no sparse path)").data
 
     @property
     def _store(self) -> Store:
@@ -596,17 +600,17 @@ class LinearExpressionGroupby:
                 "`observed=True` is not supported with `use_fallback=True`."
             )
 
-        if isinstance(self.group, Relation):
+        if isinstance(self.group, long.Mapping):
             if isinstance(self.obj, QuadraticExpression):
                 raise NotImplementedError(
-                    "Grouping a quadratic expression by a relation is not supported."
+                    "Grouping a quadratic expression by a mapping is not supported."
                 )
             if use_fallback or observed:
                 raise ValueError(
                     "`use_fallback` and `observed` are not supported when "
-                    "grouping by a relation."
+                    "grouping by a mapping."
                 )
-            return self._relation_sum(self.group)
+            return self._mapping_sum(self.group)
 
         labels = self._labels
         group = _resolve_group(self.group, labels)
@@ -645,6 +649,9 @@ class LinearExpressionGroupby:
                     store, self.model, grouper, group_name, stacked, coord_dims
                 )
                 return LinearExpression._from_store(res, self.model)
+            if not (use_fallback or carries_factor) and self._sums_cells(group):
+                assert isinstance(group, DataArray)
+                return self._cells_sum(group)
             reason = "groupby.sum(grouper without a sparse path)"
             if isinstance(self.obj, LinearExpression) and self.obj.is_sparse:
                 data = self.obj._fallback(reason).data
@@ -714,46 +721,84 @@ class LinearExpressionGroupby:
             return cast(LinearExpression, QuadraticExpression(ds, self.model))
         return LinearExpression(ds, self.model)
 
-    def _relation_sum(self, relation: Relation) -> LinearExpression:
+    def _mapping_sum(self, mapping: long.Mapping) -> LinearExpression:
         """
-        Sum over a relation: every row adds its member cell's terms to its
-        group, so a member listed in several rows lands in several groups and
-        one not listed in none. The member cells of the rows are gathered by
-        a vectorised :meth:`~BaseExpression.isel`, rows sorted by group, and
-        summed by group as a series grouper over the rows.
+        Sum over a mapping: every row adds its subject cell's terms to its
+        label of ``dim``, an unlisted cell to none, see :meth:`_members_sum`.
         """
         obj = self.obj
         assert isinstance(obj, LinearExpression)
         store = obj._store
-        dims, members, group = store.dims, relation.members, relation.group
-        if group in dims:
+        dims, subject, dim = store.dims, mapping.subject, mapping.dim
+        if dim in dims:
             raise ValueError(
-                f"relation group column {group!r} must not name an "
+                f"mapping dim column {dim!r} must not name an "
                 f"existing dimension {list(dims)}."
             )
-        for m in members:
-            if m not in dims:
+        for s in subject:
+            if s not in dims:
                 raise ValueError(
-                    f"relation member column {m!r} must name a dimension "
+                    f"mapping subject column {s!r} must name a dimension "
                     f"of {list(dims)}."
                 )
-        labels = _to_numpy(relation.frame[group])
+        _, flat, shape, _ = mapping._flat({s: store.grid.indexes[s] for s in subject})
+        positions = dict(zip(subject, np.unravel_index(flat.to_numpy(), shape)))
+        labels = _to_numpy(mapping.frame[dim])
+        res = self._members_sum(positions, labels, dim)
+        if mapping.labels is not None:
+            res = res.reindex({dim: mapping.labels.rename(dim)}).fillna(0)
+        return res
+
+    def _sums_cells(self, group: Any) -> bool:
+        """
+        Whether ``group`` is a multi-dimensional DataArray grouper that
+        :meth:`_cells_sum` serves: it matches the expression's dims by
+        position and its name names no dim it keeps.
+        """
+        obj = self.obj
+        if not (
+            isinstance(obj, LinearExpression)
+            and isinstance(group, DataArray)
+            and group.ndim > 1
+        ):
+            return False
+        sizes = obj.sizes
+        kept = set(obj.coord_dims) - set(group.dims)
+        fits = all(sizes.get(d) == n for d, n in group.sizes.items())
+        return fits and (group.name or "group") not in kept
+
+    def _cells_sum(self, group: DataArray) -> LinearExpression:
+        """
+        Sum over the multi-dimensional grouper ``group``: every cell over its
+        dims is a member of the group its value names, as for a mapping
+        listing each cell once.
+        """
+        positions = np.indices(group.shape).reshape(group.ndim, -1)
+        members = {str(d): p for d, p in zip(group.dims, positions)}
+        name = str(group.name or "group")
+        return self._members_sum(members, group.to_numpy().reshape(-1), name)
+
+    def _members_sum(
+        self, positions: Mapping[str, np.ndarray], labels: np.ndarray, group: str
+    ) -> LinearExpression:
+        """
+        Sum the member cells at ``positions``, one per entry of ``labels``,
+        into the groups ``labels`` names. The member cells are gathered by a
+        vectorised :meth:`~BaseExpression.isel`, rows sorted by group, and
+        summed by group as a series grouper over the rows; the group dim
+        takes the slot of the first member dim.
+        """
+        obj = self.obj
+        assert isinstance(obj, LinearExpression)
+        dims = obj._store.dims
         codes, _ = pd.factorize(labels, sort=True)
         order = np.argsort(codes, kind="stable")
-        rows = pd.RangeIndex(len(order), name=RELATION_DIM)
-        indexers = {
-            m: DataArray(
-                _positions(store.grid.indexes[m], relation.frame[m]).to_numpy()[order],
-                coords=[rows],
-            )
-            for m in members
-        }
+        rows = pd.RangeIndex(len(order), name=MAPPING_DIM)
+        indexers = {m: DataArray(p[order], coords=[rows]) for m, p in positions.items()}
         grouper = pd.Series(labels[order], index=rows, name=group)
         res = obj.isel(indexers).groupby(grouper).sum()
-        if relation.groups is not None:
-            res = res.reindex({group: relation.groups.rename(group)}).fillna(0)
-        slot = min(dims.index(m) for m in members)
-        kept = [d for d in dims if d not in members]
+        slot = min(dims.index(m) for m in positions)
+        kept = [d for d in dims if d not in positions]
         order_dims = [*kept[:slot], group, *kept[slot:]]
         return LinearExpression._from_store(
             res._store.transpose(order_dims), self.model
@@ -888,8 +933,14 @@ class LinearExpressionRolling:
 
     rolling: DatasetRolling
     model: Any
+    store: CSRStore | None = None
 
     def sum(self, **kwargs: Any) -> LinearExpression:
+        if self.store is not None:
+            windows = self.rolling.construct("_rolling_term", fill_value=-1)
+            rows = self.store._take_positions(windows["rows"])
+            summed = rows.sum(["_rolling_term"])
+            return LinearExpression._from_store(summed, self.model)
         data = self.rolling.construct("_rolling_term", keep_attrs=True)
         ds = (
             data[["coeffs", "vars"]]
@@ -1057,6 +1108,10 @@ class BaseExpression(ABC):
 
     def _assign_fields(self, **fields: Any) -> None:
         self._set_data(assign_fields(self.data, **fields))
+
+    def _fallback(self, reason: Reason | None) -> Self:
+        """This expression, see :meth:`LinearExpression._fallback`; dense already."""
+        return self
 
     def __repr__(self) -> str:
         """
@@ -1622,7 +1677,9 @@ class BaseExpression(ABC):
         return self.__matmul__(other)
 
     @keeps_name
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         """
         Get selection from the expression.
         This is a wrapper around the xarray __getitem__ method. It returns a
@@ -2067,7 +2124,7 @@ class BaseExpression(ABC):
 
     def groupby(
         self,
-        group: DataFrame | Series | DataArray | Relation,
+        group: DataFrame | Series | DataArray | long.Mapping,
         restore_coord_dims: bool | None = None,
         **kwargs: Any,
     ) -> LinearExpressionGroupby:
@@ -2079,12 +2136,11 @@ class BaseExpression(ABC):
 
         Parameters
         ----------
-        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Relation
+        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Mapping
             Array whose unique values should be used to group this array. If a
             string, must be the name of a variable contained in this dataset.
-            A :class:`~linopy.long.Relation` maps members to groups, possibly
-            several groups per member: ``sum`` adds each member to each of
-            its groups.
+            A :class:`~linopy.long.Mapping` gives every subject cell one label:
+            ``sum`` adds each subject cell to its label.
         restore_coord_dims : bool, optional
             If True, also restore the dimension order of multi-dimensional
             coordinates.
@@ -2178,11 +2234,7 @@ class BaseExpression(ABC):
         """
         Get the names of the unique variables present in the expression.
         """
-        if self.nterm == 0:
-            return set()
-
-        # Collect all unique labels from the expression (excluding -1)
-        all_labels = self.vars.values.ravel()
+        all_labels = self._variable_labels()
         unique_labels = np.unique(all_labels[all_labels != -1])
 
         if len(unique_labels) == 0:
@@ -2192,6 +2244,10 @@ class BaseExpression(ABC):
         positions = self.model.variables.get_label_position(unique_labels)
 
         return {p[0] for p in positions if p[0] is not None}
+
+    def _variable_labels(self) -> np.ndarray:
+        """The variable labels of all terms, ``-1`` for an absent term."""
+        return self.vars.values.ravel()
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -2225,7 +2281,7 @@ class BaseExpression(ABC):
         return self if pruned is data else self.__class__(pruned, self.model)
 
     def equals(self, other: BaseExpression) -> bool:
-        left, right = _dense_copies([self, other], "equals(dense comparison)")
+        left, right = _dense_copies([self, other], None)
         return left.data.equals(_expr_unwrap(right))
 
     def __iter__(self) -> Iterator[Hashable]:
@@ -2252,7 +2308,8 @@ class BaseExpression(ABC):
         """
         if "const" in fields:
             _check_full_const(fields["const"], self.const)
-        return self.__class__(assign_fields(self.data, **fields), self.model)
+        data = self._fallback(f"assignment({', '.join(fields)})").data
+        return self.__class__(assign_fields(data, **fields), self.model)
 
     # Wrapped function which would convert variable to dataarray
 
@@ -2264,7 +2321,7 @@ class BaseExpression(ABC):
 
     bfill = exprwrap(Dataset.bfill)
 
-    broadcast_like = exprwrap(Dataset.broadcast_like)
+    broadcast_like = exprwrap(Dataset.broadcast_like, exclude=HELPER_DIMS)
 
     chunk = exprwrap(Dataset.chunk)
 
@@ -2383,12 +2440,15 @@ class LinearExpression(BaseExpression):
         store = self._store
         if isinstance(store, DenseStore):
             return store
+        if reason is None:
+            _quiet_densify_notice()
         ds = store.to_dense(reason).ds.assign_attrs(self._attrs)
         return DenseStore(ds, self._model)
 
     @property
     def data(self) -> Dataset:
-        return self._dense_store("data(read)").ds
+        """The dense Dataset; for a CSR-backed expression a converted copy."""
+        return self._dense_store(None).ds
 
     def _to_dataset(self) -> Dataset:
         return self._store.to_dataset()
@@ -2640,7 +2700,9 @@ class LinearExpression(BaseExpression):
         args = (indexers, drop, missing_dims)
         return self._gathered("isel", super().isel, *args, **indexers_kwargs)
 
-    def __getitem__(self, selector: int | slice | tuple[Any, ...] | DataArray) -> Self:
+    def __getitem__(
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
+    ) -> Self:
         return self._gathered("__getitem__", super().__getitem__, selector)
 
     def shift(self, *args: Any, **kwargs: Any) -> Self:
@@ -2659,6 +2721,28 @@ class LinearExpression(BaseExpression):
         expression, returns a CSR-backed result.
         """
         return self._gathered("roll", super().roll, *args, **kwargs)
+
+    def rolling(
+        self,
+        dim: Mapping[Any, int] | None = None,
+        min_periods: int | None = None,
+        center: bool | Mapping[Any, bool] = False,
+        **window_kwargs: int,
+    ) -> LinearExpressionRolling:
+        """
+        Rolling window object as :meth:`BaseExpression.rolling`. For a
+        CSR-backed expression, the windows gather the stored rows, so the
+        rolling sum is CSR-backed.
+        """
+        store = self._store
+        if not isinstance(store, CSRStore):
+            return super().rolling(dim, min_periods, center, **window_kwargs)
+        rows = Dataset({"rows": store.grid.dataarray(np.arange(store.n_cells))})
+        rolling = rows.rolling(dim, min_periods, center, **window_kwargs)
+        return LinearExpressionRolling(rolling, self.model, store)
+
+    def _variable_labels(self) -> np.ndarray:
+        return self._store.variable_labels()
 
     def assign_coords(self, *args: Any, **kwargs: Any) -> Self:
         """
@@ -3240,6 +3324,12 @@ class LinearExpression(BaseExpression):
 
             return np.vstack([result_vars, result_coeffs])
 
+        store = self._store
+        if isinstance(store, CSRStore):
+            res = type(self)._from_store(store.canonical().prune(), self._model)
+            res._attrs = dict(self._attrs)
+            return res
+
         # Coeffs and vars have dimensions (.., TERM_DIM) where .. are the coordinate dimensions of the expression
         # An operation is applied over the coordinate dimensions on both coeffs and vars, which are stacked together over a new "CV_DIM" dimension
         data = self.data
@@ -3277,6 +3367,15 @@ class LinearExpression(BaseExpression):
         """
         Create a LinearExpression from a list of lists with different lengths.
         """
+        if model.sparse:
+            grid = Grid({str(d): coords[d].to_index() for d in coords})
+            rows = np.repeat(np.arange(len(exprs)), [len(e.vars) for e in exprs])
+            vars_ = np.concatenate([e.vars for e in exprs]).astype(np.int64)
+            coeffs = np.concatenate([e.coeffs for e in exprs]).astype(float)
+            terms = Dataset({"vars": ("_coo", vars_), "coeffs": ("_coo", coeffs)})
+            store = CSRStore.from_labels(terms, model).aggregate(grid, rows)
+            return cls._from_store(store, model)
+
         shape = list(map(len, coords.values()))
 
         coeffs = array(tuple(zip_longest(*(e.coeffs for e in exprs), fillvalue=nan)))
@@ -3548,8 +3647,8 @@ class LinearExpression(BaseExpression):
         >>> coeffs = np.concatenate([np.ones(4), np.tile([-1.0, 1.0], 2)])
         >>> balance = LinearExpression.from_coo(m, [time, bus], rows, vars, coeffs)
         >>> balance
-        LinearExpression [time: 2, bus: 2]:
-        -----------------------------------
+        LinearExpression (sparse) [time: 2, bus: 2]:
+        --------------------------------------------
         [0, a]: +1 p[0, g1] - 1 line[0]
         [0, b]: +1 p[0, g2] + 1 line[0]
         [1, a]: +1 p[1, g1] - 1 line[1]

@@ -257,6 +257,94 @@ def test_model_to_netcdf_tz_aware_aux_coords(
         assert str(aux.tz) == tz
 
 
+TUPLE_LEVELS: dict[str, list[Any]] = {
+    "str": ["a", "b"],
+    "int": [1, 2],
+    "datetime": list(pd.date_range("2020-01-01", periods=2, freq="h")),
+    "tz": list(pd.date_range("2020-03-29", periods=2, freq="h", tz="Europe/Amsterdam")),
+}
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("level", TUPLE_LEVELS)
+def test_model_to_netcdf_tuple_labels(level: str, sparse: bool, tmp_path: Path) -> None:
+    """Tuples label a flat dimension, e.g. `(period, timestep)` snapshots."""
+    tuples = [(period, step) for period in (2030, 2040) for step in TUPLE_LEVELS[level]]
+    snapshot = pd.Index(tuples, tupleize_cols=False, name="snapshot")
+    m = Model(sparse=sparse)
+    x = m.add_variables(lower=0, coords=[snapshot], name="x")
+    m.add_constraints(x >= 1, name="c")
+    m.add_objective(x.sum())
+    values = snapshot.rename(None).to_numpy()
+    m.parameters = m.parameters.assign(snapshots=("snapshot", values))
+
+    fn = tmp_path / "tuples.nc"
+    m.to_netcdf(fn)
+    p = read_netcdf(fn)
+    assert_model_equal(m, p)
+    assert p.parameters["snapshots"].values.tolist() == tuples
+    for obj in (p.variables["x"], p.constraints["c"]):
+        assert obj.indexes["snapshot"].tolist() == tuples
+
+    if "highs" not in available_solvers:
+        return
+    # as `Model.solve(remote=...)` does with the model solved elsewhere
+    p.solve("highs")
+    m.status = p.status
+    m.variables["x"].solution = p.variables["x"].solution
+    m.constraints["c"].dual = p.constraints["c"].dual
+    assert m.variables["x"].solution.indexes["snapshot"].tolist() == tuples
+    assert m.variables["x"].solution.values.tolist() == [1.0] * 4
+
+
+@pytest.mark.parametrize(
+    ("tuples", "match"),
+    [
+        ([(1, "a"), (2,)], "unequal length"),
+        ([(1, "a"), ("b", 2)], "mixed types"),
+        ([(1, "a"), "b"], "other values"),
+    ],
+)
+def test_model_to_netcdf_tuple_labels_invalid(
+    tuples: list[tuple], match: str, tmp_path: Path
+) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.Index(tuples, tupleize_cols=False, name="i")], name="x")
+    with pytest.raises(TypeError, match=match):
+        m.to_netcdf(tmp_path / "invalid.nc")
+
+
+@pytest.mark.parametrize("missing", [np.nan, None])
+def test_model_to_netcdf_tuple_parameter_with_missing(
+    missing: float | None, tmp_path: Path
+) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.RangeIndex(4, name="row")], name="x")
+    pairs = np.empty(4, dtype=object)
+    pairs[:] = [("a", 1), missing, ("b", 2), ("a", 1)]
+    m.parameters["pairs"] = ("row", pairs)
+    m.to_netcdf(fn := tmp_path / "pairs.nc")
+
+    read = read_netcdf(fn).parameters["pairs"].values.tolist()
+    assert pd.isna(read.pop(1))
+    assert read == [("a", 1), ("b", 2), ("a", 1)]
+
+
+def test_model_to_netcdf_tuple_level_name_collision(tmp_path: Path) -> None:
+    m = Model()
+    m.add_variables(coords=[pd.RangeIndex(2, name="row")], name="x")
+    pairs = np.empty(2, dtype=object)
+    pairs[:] = [("a", 1), ("b", 2)]
+    m.parameters["pairs"] = ("row", pairs)
+    m.parameters["pairs__level0"] = ("row", [100, 200])
+    original = m.parameters.copy(deep=True)
+
+    with pytest.raises(ValueError, match="pairs__level0' already exists"):
+        m.to_netcdf(fn := tmp_path / "pairs.nc")
+    assert not fn.exists()
+    xr.testing.assert_identical(m.parameters, original)
+
+
 def test_read_netcdf_pre_1_0_file_raises() -> None:
     with pytest.raises(ValueError, match="linopy <1.0"):
         read_netcdf(Path(__file__).parent / "data" / "pre-1.0-model.nc")
@@ -379,6 +467,22 @@ def test_model_to_netcdf_masked_variable_nan_bounds(tmp_path: Path) -> None:
     assert_model_equal(m, p.copy())
 
 
+@pytest.mark.skipif("highs" not in available_solvers, reason="HiGHS not installed")
+def test_netcdf_solve_preserves_fractional_solution(tmp_path: Path) -> None:
+    """The remote solve writes a model twice, before and after the solve."""
+    m = Model()
+    x = m.add_variables(lower=1.25, name="x")
+    m.add_objective(x)
+    m.to_netcdf(tmp_path / "input.nc")
+
+    remote = read_netcdf(tmp_path / "input.nc")
+    assert remote.solve(solver_name="highs") == ("ok", "optimal")
+    remote.to_netcdf(tmp_path / "result.nc")
+
+    solved = read_netcdf(tmp_path / "result.nc")
+    assert solved.variables["x"].solution.item() == 1.25
+
+
 def test_model_to_netcdf_with_sense(model: Model, tmp_path: Path) -> None:
     m = model
     m.objective.sense = "max"
@@ -447,6 +551,17 @@ def test_mixed_object_parameters_are_refused(
     model.parameters["s"] = xr.DataArray(np.array(values, dtype=object), dims=["label"])
     with pytest.raises(TypeError, match="mixed types"):
         model.to_netcdf(tmp_path / "test.nc")
+
+
+def test_object_parameter_categories_name_collision(
+    model: Model, tmp_path: Path
+) -> None:
+    model.parameters["s"] = ("label", np.array(["a", "b"], dtype=object))
+    model.parameters["s__categories"] = ("label", [100, 200])
+
+    with pytest.raises(ValueError, match="s__categories' already exists"):
+        model.to_netcdf(fn := tmp_path / "test.nc")
+    assert not fn.exists()
 
 
 def test_parameter_coords_without_data_round_trip(model: Model, tmp_path: Path) -> None:
@@ -756,6 +871,107 @@ def test_to_file_mps_warns_on_unrepresentable_coefficient(
         assert [v for v in h.getModel().hessian_.value_ if v] == [2.0]
     else:
         assert list(h.getLp().a_matrix_.value_) == [1.0, 1.0, 1.0]
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("quadratic", [False, True])
+def test_highs_build_raises_on_rejected_coefficients(quadratic: bool) -> None:
+    from linopy.solvers import Highs
+
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # Both the constraint matrix and the Hessian are subject to large_matrix_value.
+    if quadratic:
+        m.add_constraints(x + y >= 1)
+        m.add_objective(x + 1e16 * y * y)
+        match = "HiGHS rejected the Hessian"
+    else:
+        m.add_constraints(x + 1e16 * y >= 1)
+        m.add_objective(x + y)
+        match = "HiGHS rejected the model"
+
+    with pytest.raises(ValueError, match=match):
+        Highs._build_solver_model(m.matrices, names=None, sos=[])
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize("io_api", ["lp", "mps"])
+def test_highs_raises_on_rejected_model_file(io_api: str) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    m.add_constraints(x + 1e16 * y >= 1)
+    m.add_objective(x + y)
+
+    with pytest.raises(ValueError, match="HiGHS rejected the model file"):
+        m.solve(solver_name="highs", io_api=io_api)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_without_solution_is_not_ok() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, upper=1, name="x")
+    m.add_constraints(x >= 0)
+    m.add_objective(-1 * x * x)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("unknown", "unknown")
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_direct_accepts_matrix_warning() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    # HiGHS warns and drops the tiny coefficient, but accepts the model.
+    m.add_constraints(x + 1e-10 * y >= 1)
+    m.add_objective(x + y)
+
+    assert m.solve(solver_name="highs", io_api="direct") == ("ok", "optimal")
+    assert m.objective.value == pytest.approx(1)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+@pytest.mark.parametrize(
+    ("coefficient", "options"),
+    [(2e15, {"large_matrix_value": 1e16}), (1e-10, {"small_matrix_value": 1e-12})],
+)
+def test_highs_direct_applies_matrix_limits_before_loading(
+    coefficient: float, options: dict[str, Any]
+) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    y = m.add_variables(lower=0, upper=1, name="y")
+    m.add_constraints(x + coefficient * y >= 1)
+    m.add_constraints(y == 0)
+    m.add_objective(x + y)
+
+    assert m.solve(solver_name="highs", io_api="direct", **options) == ("ok", "optimal")
+    assert coefficient in m.solver_model.getLp().a_matrix_.value_
+    assert m.objective.value == pytest.approx(1)
+
+
+@pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")
+def test_highs_direct_raises_on_rejected_named_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import highspy
+
+    # Only the second submission carries names. Accept the initial sparse model.
+    original = highspy.Highs.passModel
+
+    def reject_named_model(self: Any, *args: Any) -> Any:
+        if len(args) == 1 and args[0].lp_.col_names_:
+            return highspy.HighsStatus.kError
+        return original(self, *args)
+
+    monkeypatch.setattr(highspy.Highs, "passModel", reject_named_model)
+    m = Model(set_names_in_solver_io=True)
+    x = m.add_variables(lower=0, name="x")
+    m.add_constraints(x >= 1)
+    m.add_objective(1.0 * x)
+    with pytest.raises(ValueError, match="HiGHS rejected the model with names"):
+        m.solve(solver_name="highs", io_api="direct")
 
 
 @pytest.mark.skipif("highs" not in available_solvers, reason="Highspy not installed")

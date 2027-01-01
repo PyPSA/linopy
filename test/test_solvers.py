@@ -114,6 +114,90 @@ def test_from_name_unknown_solver_raises(simple_model: Model) -> None:
 @pytest.mark.skipif(
     "highs" not in set(solvers.licensed_solvers), reason="HiGHS is not installed"
 )
+@pytest.mark.parametrize("integer", [False, True], ids=["lp", "milp"])
+@pytest.mark.parametrize("io_api", ["direct", "lp"])
+@pytest.mark.parametrize("time_limit", [0.0, None], ids=["timeout", "optimal"])
+def test_highs_primal_feasibility_after_time_limit(
+    integer: bool, io_api: str, time_limit: float | None
+) -> None:
+    """Only import HiGHS solutions with feasible primal values."""
+    m = Model()
+    if integer:
+        x = m.add_variables(binary=True, coords=[range(100)], name="x")
+    else:
+        x = m.add_variables(lower=0, upper=1, coords=[range(100)], name="x")
+
+    m.add_constraints(x.sum() >= 50)
+    m.add_objective(x.sum())
+
+    options: dict[str, Any] = {
+        "presolve": "off",
+        "output_flag": False,
+    }
+    if time_limit is not None:
+        options["time_limit"] = time_limit
+
+    status, condition = m.solve(solver_name="highs", io_api=io_api, **options)
+
+    assert status == "ok"
+
+    if time_limit is not None:
+        assert condition == "time_limit"
+        objective = m.objective.value
+        assert objective is not None
+        assert np.isnan(objective)
+        assert m.solver is not None
+        assert m.solver.solution is not None
+        assert m.solver.solution.primal.size == 0
+    else:
+        assert condition == "optimal"
+        assert m.objective.value == pytest.approx(50.0)
+
+
+@pytest.mark.skipif(
+    "highs" not in set(solvers.licensed_solvers), reason="HiGHS is not installed"
+)
+def test_highs_time_limit_preserves_feasible_incumbent(
+    simple_model: Model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve a feasible HiGHS incumbent when termination is a time limit."""
+    import highspy
+
+    solver = solvers.Solver.from_name(
+        "highs",
+        simple_model,
+        io_api="direct",
+        options={"output_flag": False},
+    )
+    assert isinstance(solver, solvers.Highs)
+    optimal = solver.solve()
+
+    assert optimal.solution is not None
+    assert optimal.status.termination_condition.value == "optimal"
+
+    native = solver.solver_model
+    assert native is not None
+    assert (
+        native.getInfo().primal_solution_status
+        == highspy.SolutionStatus.kSolutionStatusFeasible
+    )
+
+    # Reuse a genuine feasible solution while simulating time-limit termination.
+    monkeypatch.setattr(solvers, "_run_highs_with_keyboard_interrupt", lambda _: None)
+    limited_native = MagicMock(wraps=native)
+    limited_native.getModelStatus.return_value = highspy.HighsModelStatus.kTimeLimit
+
+    result = solver._solve(limited_native, io_api="direct", sense="min")
+
+    assert result.status.termination_condition.value == "time_limit"
+    assert result.solution is not None
+    assert result.solution.objective == pytest.approx(optimal.solution.objective)
+    np.testing.assert_allclose(result.solution.primal, optimal.solution.primal)
+
+
+@pytest.mark.skipif(
+    "highs" not in set(solvers.licensed_solvers), reason="HiGHS is not installed"
+)
 def test_from_name_applies_solver_options(simple_model: Model) -> None:
     built = solvers.Solver.from_name(
         "highs", simple_model, io_api="direct", options={"time_limit": 123}
@@ -121,6 +205,97 @@ def test_from_name_applies_solver_options(simple_model: Model) -> None:
     option_status, time_limit = built.solver_model.getOptionValue("time_limit")
     assert str(option_status) == "HighsStatus.kOk"
     assert time_limit == 123
+
+
+@pytest.mark.skipif(
+    "scip" not in set(solvers.licensed_solvers), reason="SCIP is not installed"
+)
+@pytest.mark.parametrize("integer", [False, True], ids=["lp", "milp"])
+@pytest.mark.parametrize("timeout", [False, True], ids=["optimal", "timeout"])
+def test_scip_solution_availability(
+    integer: bool, timeout: bool, tmp_path: Path
+) -> None:
+    """Only extract or write SCIP solutions when an incumbent exists."""
+    m = Model()
+
+    if integer:
+        x = m.add_variables(binary=True, coords=[range(20)], name="x")
+    else:
+        x = m.add_variables(lower=0, upper=1, coords=[range(20)], name="x")
+
+    m.add_constraints(x.sum() >= 10)
+    m.add_objective(x.sum())
+
+    solution_fn = tmp_path / "scip.sol"
+    options: dict[str, Any] = {"display/verblevel": 0}
+    if timeout:
+        options["limits/time"] = 0.0
+
+    status, condition = m.solve(
+        solver_name="scip",
+        io_api="lp",
+        problem_fn=tmp_path / "scip.lp",
+        solution_fn=solution_fn,
+        keep_files=True,
+        **options,
+    )
+
+    assert status == "ok"
+    assert m.solver_model is not None
+
+    if timeout:
+        assert condition == "time_limit"
+        assert m.solver_model.getNSols() == 0
+        objective = m.objective.value
+        assert objective is not None
+        assert np.isnan(objective)
+        assert not solution_fn.exists()
+    else:
+        assert condition == "optimal"
+        assert m.solver_model.getNSols() > 0
+        assert m.objective.value == pytest.approx(10.0)
+        assert solution_fn.exists()
+
+
+@pytest.mark.skipif(
+    "scip" not in set(solvers.licensed_solvers), reason="SCIP is not installed"
+)
+def test_scip_solution_limit_preserves_feasible_incumbent(tmp_path: Path) -> None:
+    """Preserve a feasible SCIP incumbent when a solution limit is reached."""
+    m = Model()
+
+    x = m.add_variables(binary=True, coords=[range(50)], name="x")
+    m.add_constraints(x.sum() >= 25)
+    m.add_objective(x.sum())
+
+    solution_fn = tmp_path / "scip.sol"
+
+    options: dict[str, Any] = {
+        "limits/solutions": 1,
+        "presolving/maxrounds": 0,
+        "display/verblevel": 0,
+    }
+
+    status, condition = m.solve(
+        solver_name="scip",
+        io_api="lp",
+        problem_fn=tmp_path / "scip.lp",
+        solution_fn=solution_fn,
+        keep_files=True,
+        **options,
+    )
+
+    assert status == "ok"
+    assert condition == "terminated_by_limit"
+    assert m.solver_model is not None
+    assert m.solver_model.getNSols() > 0
+
+    objective = m.objective.value
+    assert objective is not None
+    assert np.isfinite(objective)
+    assert objective >= 25
+
+    assert solution_fn.exists()
 
 
 @pytest.mark.skipif(

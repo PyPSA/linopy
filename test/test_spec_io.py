@@ -2,7 +2,7 @@
 Round trips of a spec-built model through netcdf and through ``copy``.
 
 A spec-built model built with ``store=True`` keeps its raw parameters and
-the tables of its dimensions in ``model.parameters``, so the netcdf file holds
+its dimension tables in ``model.parameters``, so the netcdf file holds
 the data a model is rebuilt from with the spec. Labels are the delicate part, a
 partial mapping holds NaN in an array of strings, so every mapping shape is
 checked value by value,

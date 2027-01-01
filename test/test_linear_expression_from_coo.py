@@ -34,7 +34,7 @@ def balance_triplets(m: Model) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rows = [(t * nb + GEN_BUS).ravel(), (t * nb + 0).ravel(), (t * nb + 1).ravel()]
     vars_ = [p.ravel(), f.ravel(), f.ravel()]
     coeffs = [np.ones(p.size), -np.ones(f.size), np.ones(f.size)]
-    return tuple(map(np.concatenate, (rows, vars_, coeffs)))  # type: ignore[return-value]
+    return np.concatenate(rows), np.concatenate(vars_), np.concatenate(coeffs)
 
 
 def balance_arithmetic(m: Model) -> LinearExpression:

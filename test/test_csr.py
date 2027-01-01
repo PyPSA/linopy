@@ -1339,7 +1339,7 @@ def test_product_over_non_unique_labels(backend: Model) -> None:
 @pytest.mark.parametrize("empty", ["kept", "contracted"], ids=["kept", "contracted"])
 def test_matmul_with_zero_length_dim_matches_dense(empty: str) -> None:
     """A zero-length grid dim contracts to the same empty result as the dense path."""
-    m = Model()
+    m = Model(sparse=False)
     gens = pd.Index(["g0", "g1"], name="gen")
     empties = pd.Index([], name="empty", dtype=object)
     x = m.add_variables(coords=[gens, empties], name="x")
@@ -1563,7 +1563,10 @@ def set_blocks(e: LinearExpression, c: Case) -> None:
 
 
 DENSIFY_OPS: dict[str, tuple[Callable[[LinearExpression, Case], Any], str]] = {
-    "data": (lambda e, c: e.data, r"data\(read\)"),
+    "expand-dims": (
+        lambda e, c: e.expand_dims(new=[0]),
+        r"expand_dims\(no sparse path\)",
+    ),
     "fillna-expr": (lambda e, c: e.fillna(2 * e), r"fillna\(non-scalar value\)"),
     "merge": (
         lambda e, c: linopy.merge([e, 1.0 * c.flow], dim="snapshot"),
@@ -1963,7 +1966,7 @@ def test_merge_over_different_dims_densifies_non_unique_labels_like_dense() -> N
     snaps = pd.Index(range(2), name="snapshot")
     labels = pd.Index(["a", "a", "b"], name="d")
     results = []
-    for m in (Model(), Model(sparse=True)):
+    for m in (Model(sparse=False), Model(sparse=True)):
         expr = 1.0 * m.add_variables(coords=[labels], name="x")
         y = m.add_variables(coords=[snaps], name="y")
         with warnings.catch_warnings(record=True) as caught:

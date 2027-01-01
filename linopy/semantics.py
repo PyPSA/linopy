@@ -193,7 +193,7 @@ def warn_absorbed_terms(
         "every operator, so a constraint built on the result has no row "
         "there. Fill the absent operand explicitly, e.g. with `.fillna(0)`, "
         "if it should count as zero. See "
-        "https://linopy.readthedocs.io/en/latest/migrating-to-v1.html",
+        "https://linopy.readthedocs.io/en/latest/user-guide/migrating-to-v1/",
         AbsorbedTermsWarning,
     )
 

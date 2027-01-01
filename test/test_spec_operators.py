@@ -76,6 +76,8 @@ OPERATORS: dict[str, tuple[str, list[str], list[float]]] = {
     ),
     "sum-by": ("sum(x, over=t, by=t[s])", ["s"], [3, 12]),
     "at": ("x * at(z, by=t[s])", ["t"], [10, 20, 80, 160]),
+    "at-filled": ("x * at(z, by=t[s], missing=5)", ["t"], [10, 20, 80, 160]),
+    "at-of-a-term-filled": ("at(w, by=t[s], missing=0) + 1", ["t"], [11, 11, 21, 21]),
     "cases": ("x_state", ["t"], [100, 1, 2, 4]),
 }
 
@@ -90,8 +92,14 @@ def operator_spec() -> dict[str, Any]:
             "lag": {"dims": ["s"], "dtype": "int"},
             "width": {"dims": ["s"], "dtype": "int"},
         },
-        "variables": {"x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}}},
-        "constraints": {"fix": {"dims": ["t"], "expression": "x == v"}},
+        "variables": {
+            "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
+            "w": {"dims": ["s"]},
+        },
+        "constraints": {
+            "fix": {"dims": ["t"], "expression": "x == v"},
+            "pin": {"dims": ["s"], "expression": "w == z"},
+        },
         "expressions": {
             "x_state": {
                 "dims": ["t"],
@@ -330,7 +338,7 @@ def test_a_trailing_sum_wider_than_its_axis_wraps_onto_the_whole_axis() -> None:
             "sum-back-in-groups",
             {**mapped(TT, s=["a", "a", "b", None])},
             [1, 1, 0, np.nan],
-            id="member-in-no-group-keeps-no-row",
+            id="label-in-no-group-keeps-no-row",
         ),
         pytest.param(
             "sum-back-group-width",
@@ -401,7 +409,7 @@ def test_an_empty_group_on_the_constant_side_is_a_zero_and_not_a_gap() -> None:
 
 
 def test_a_mapping_that_gives_no_label_leaves_every_group_at_the_empty_sum() -> None:
-    """Filtering to the mapped members leaves nothing, and nothing is what xarray will not group."""
+    """Filtering to the mapped labels leaves nothing, and nothing is what xarray will not group."""
     spec = with_(
         GROUPED_SPEC,
         variables={
@@ -451,7 +459,7 @@ def test_a_quadratic_term_sums_by_group_and_stays_quadratic() -> None:
     [({}, True), ({"where": "bus == 'south'"}, False)],
     ids=["read", "group-masked-out"],
 )
-def test_a_member_with_no_value_is_refused_where_its_group_is_read(
+def test_a_missing_row_is_refused_where_its_group_is_read(
     where: dict[str, str], refused: bool
 ) -> None:
     limit = {**GROUPED_SPEC["constraints"]["import_limit"], **where}
@@ -600,6 +608,19 @@ JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
             expressions={"summed": "out + at(2 * imports, by=generator[bus])"},
         ),
         grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+    ),
+    "at-of-a-term-filled": (
+        with_(
+            GROUPED_SPEC,
+            variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
+            expressions={
+                "summed": "out + at(2 * imports, by=generator[bus], missing=0)"
+            },
+        ),
+        {
+            **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+            **mapped(GENS, bus=["south", None]),
+        },
     ),
     "at-along-its-own-key": (
         {
@@ -910,10 +931,15 @@ WHERE_CASES: dict[str, tuple[str, str, list[Any]]] = {
     "position": ("x", "position(t) == -1", [3]),
     "position-in-groups": ("x", "position(t, within=t[s]) == 0", [0, 2]),
     "bool-parameter": ("x", "flag", [0]),
-    "float-parameter-present-and-finite": ("x", "cost", [0, 2]),
+    "float-parameter-present": ("x", "cost", [0, 1, 2]),
     "str-parameter": ("x", "label", [1, 2]),
     "parameter-comparison": ("x", "cost > 2", [2, 1]),
     "condition": ("x", "late", [2, 3]),
+    "count-over-a-list": (
+        "x",
+        "count(day_cost > 1 AND s != 'b' AND t < 2, over=[d, s]) == 3",
+        [0, 1],
+    ),
     "condition-in-a-conjunction": ("x", "late AND t < 3", [2]),
     "datetime-axis": ("y", "d >= '2030-01-03'", list(WHERE_DATA["d"][2:])),
 }
@@ -978,6 +1004,8 @@ def test_a_position_no_coordinate_holds_is_refused(predicate: str, match: str) -
 PARTIAL_CASES: dict[str, list[float]] = {
     "sum-by": [3.0, 4.0],
     "at": [10.0, 20.0, 80.0, np.nan],
+    "at-filled": [10.0, 20.0, 80.0, 40.0],
+    "at-of-a-term-filled": [11.0, 11.0, 21.0, 1.0],
     "shift-wrap-in-groups": [2.0, 1.0, 4.0, np.nan],
     "sum-back-in-groups": [1.0, 3.0, 4.0, np.nan],
 }
@@ -995,7 +1023,37 @@ def test_a_label_a_mapping_gives_none_reaches_nothing(key: str) -> None:
     )
     xr.testing.assert_allclose(folded, want.rename(folded.name))
     if dims == ["t"]:
-        assert int(m.constraints[f"link_{name}"].labels.sel(t=3)) == -1
+        built = int(m.constraints[f"link_{name}"].labels.sel(t=3)) != -1
+        assert built == bool(want.sel(t=3).notnull())
+
+
+@pytest.mark.parametrize(
+    ("fill", "refused"), [("", False), (", missing=0", True)], ids=["bare", "filled"]
+)
+def test_a_lookup_that_reads_nothing_reads_a_hole_beside_it_only_when_filled(
+    fill: str, refused: bool
+) -> None:
+    """At t=3 the bare lookup is absent and takes the row with it; filled, the row stays and reads the hole of ``u``."""
+    spec = with_(
+        operator_spec(),
+        parameters={"u": {"dims": ["t"]}},
+        constraints={
+            "k": {"dims": ["t"], "expression": f"x <= u + at(z, by=t[s]{fill})"}
+        },
+    )
+    data = {
+        **OPERATOR_DATA,
+        **mapped(TT, s=["a", "a", "b", None]),
+        "u": pd.DataFrame({"t": TT[:3], "u": V[:3]}),
+    }
+    if refused:
+        with pytest.raises(
+            SpecDataError, match="constraint 'k' reads parameter 'u' at t=3, where"
+        ):
+            Model.from_spec(spec, data)
+    else:
+        built = Model.from_spec(spec, data).constraints["k"].labels != -1
+        assert built.values.tolist() == [True, True, True, False]
 
 
 def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
@@ -1009,7 +1067,7 @@ def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
     assert "cap" not in m.constraints
 
 
-def test_a_window_width_no_member_carries_is_a_window_of_nothing() -> None:
+def test_a_window_width_no_label_carries_is_a_window_of_nothing() -> None:
     data = {**OPERATOR_DATA, **mapped(TT, s=[None] * 4)}
     m = solved(operator_spec(), data)
     folded = evaluate(operator_spec(), m, "probe_sum_back_group_width")[

@@ -231,7 +231,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
             sources[dim] = _tuples(decl, labels)
             labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
     tables = {dim: sources[dim] for dim, decl in declared.items() if decl.over}
-    for dim, table in program.tables.items():
+    for dim, table in program.dimension_tables.items():
         mapped = program.mappings_of(dim)
         if not mapped:
             continue
@@ -255,7 +255,7 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
 
 def _tuples(declared: ms.Dimension, labels: dict[str, pd.Index]) -> pd.DataFrame:
     """
-    The table of a dimension with members: every other combination of their
+    The tuples of a dimension with members: every other combination of their
     labels, those whose positions add up to an even number, and every one
     where it declares ``missing: refused``.
     """
