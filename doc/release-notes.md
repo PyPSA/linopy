@@ -215,6 +215,7 @@ The following also change code that already ran under v1 in 0.10:
 
 *Solvers*
 
+- `Model.reset_solution()` clears the objective value, status and termination condition along with the primal and dual values. A re-solve that raises during solver selection or setup no longer shows the previous optimum.
 - With `add_objective(..., scaling=...)`, the solve log reports objective and dual bound in model units. ([\#1077](https://github.com/PyPSA/linopy/issues/1077))
 - An unknown solver status becomes `ok` only if the solver returns solution values. ([\#1232](https://github.com/PyPSA/linopy/issues/1232))
 - Gurobi: a solve that stops at a limit without a solution no longer raises an error when reading variable values. ([\#1134](https://github.com/PyPSA/linopy/issues/1134))

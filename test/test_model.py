@@ -162,6 +162,62 @@ def test_solve_without_objective_raises() -> None:
         m.solve()
 
 
+def test_reset_solution_clears_previous_optimum() -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_objective(1.0 * x)
+    m.solve(mock_solve=True)
+    assert m.status == "ok"
+    assert m.termination_condition == "optimal"
+    assert m.objective.value == 0
+
+    m.reset_solution()
+
+    assert m.status == "initialized"
+    assert m.termination_condition == ""
+    assert m.objective.value is None
+
+
+def test_failed_solver_setup_clears_previous_optimum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    m = Model()
+    x = m.add_variables(lower=0, name="x")
+    m.add_objective(1.0 * x)
+    m.solve(mock_solve=True)
+    monkeypatch.setattr("linopy.model.available_solvers", [])
+
+    with pytest.raises(RuntimeError, match="No solver installed"):
+        m.solve()
+
+    assert m.status == "initialized"
+    assert m.termination_condition == ""
+    assert m.objective.value is None
+    assert "solution" not in x.data
+
+
+@pytest.mark.skipif("highs" not in licensed_solvers, reason="HiGHS not installed")
+def test_unsupported_sos_clears_previous_solution() -> None:
+    m = Model()
+    x = m.add_variables(0, 10, coords=[pd.RangeIndex(2, name="i")], name="x")
+    demand = m.add_constraints(x.sum() >= 5, name="demand")
+    m.add_objective(x.sum())
+    m.solve(solver_name="highs", io_api="direct")
+    assert m.objective.value == pytest.approx(5)
+    assert "solution" in x.data
+    assert "dual" in demand
+
+    m.add_sos_constraints(x, sos_type=1, sos_dim="i")
+    with pytest.raises(ValueError, match="does not support SOS"):
+        m.solve(solver_name="highs", io_api="direct", reformulate_sos=False)
+
+    assert m.status == "initialized"
+    assert m.termination_condition == ""
+    assert m.objective.value is None
+    assert "solution" not in x.data
+    assert "dual" not in demand
+
+
 def test_remove_variable() -> None:
     m: Model = Model()
 

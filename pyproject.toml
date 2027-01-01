@@ -78,6 +78,9 @@ dev = [
     "linopy[dask]",
     # sparse-backed (pydata/sparse) `@` operands; optional, tests skip without it
     "sparse",
+    # Numba 0.61 added Python 3.13 support. Older releases can be selected
+    # via sparse when the newest NumPy is ahead of Numba's supported range.
+    "numba>=0.61",
 ]
 # Perf-relevant deps pinned exactly so run-to-run deltas reflect linopy
 # changes, not dependency bumps.
