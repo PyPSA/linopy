@@ -168,6 +168,7 @@ The following also change code that already ran under v1 in 0.10:
 
 - Gurobi direct API: the model loads in one `loadModel` call (gurobipy \>=12) and the solution and duals are read in bulk. A 1M-variable LP builds in 0.43 s instead of 1.8 s, with 150 MB instead of 655 MB peak memory.
 - HiGHS direct API: the model passes in one `passModel` call.
+- Persistent updates apply coefficients that become zero or nonzero in place instead of rebuilding the solver model. HiGHS replaces its matrix in one call when more than 500 entries appear or disappear, and keeps the basis. ([\#1002](https://github.com/PyPSA/linopy/pull/1002))
 - `Model.matrices` and `Constraint.to_polars` allocate less. ([\#1058](https://github.com/PyPSA/linopy/issues/1058))
 
 **Bug fixes**
