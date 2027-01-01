@@ -17,7 +17,7 @@ import pytest
 from scipy.sparse import csc_array
 
 from linopy import Model
-from linopy.persistent import ModelDiff
+from linopy.persistent import ModelDiff, RebuildReason, RebuildRequiredError
 from linopy.solvers import Highs, Solver
 
 
@@ -148,6 +148,35 @@ def test_native_model_matches_fresh_build() -> None:
     assert updated.objective.value == pytest.approx(fresh.objective.value)
     solver.close()
     fresh_solver.close()
+
+
+def test_rejected_zero_crossing_honors_rebuild_policy(
+    coef_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import highspy
+
+    solver = Solver.from_name(
+        "highs",
+        model=_activation_model(1.0, False),
+        io_api="direct",
+        track_updates=True,
+    )
+    solver.solve(assign=True)
+    updated = _activation_model(0.0, False)
+    method = "passModel" if coef_path == "bulk" else "changeCoeff"
+    monkeypatch.setattr(
+        solver.solver_model, method, lambda *_: highspy.HighsStatus.kError
+    )
+    with pytest.raises(RebuildRequiredError, match="HiGHS rejected") as exc:
+        solver.solve(updated, disallow_rebuild=True, assign=True)
+    assert exc.value.reason is RebuildReason.BACKEND_REJECTED
+    assert solver._rebuilds == 0
+
+    # A refused update must leave the change pending for a retry.
+    solver.solve(updated, assign=True)
+    assert solver._rebuilds == 1
+    assert updated.objective.value == pytest.approx(0.0)
+    solver.close()
 
 
 def test_update_keeps_basis() -> None:
