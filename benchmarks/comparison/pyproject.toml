@@ -1,0 +1,23 @@
+[project]
+name = "linopy-comparison"
+version = "0.1.0"
+description = "Speed and memory of linopy against other optimisation modelling tools"
+requires-python = ">=3.13"
+dependencies = [
+    "linopy",
+    "highspy==1.15.1",
+    "highsbox==1.15.1",
+    "pyoptinterface==0.6.1",
+    "pyoframe==1.9.1",
+    "cvxpy==1.9.4",
+    "pyomo==6.11.0",
+    "pulp==4.3.1",
+    "ortools==9.15.6755",
+    "matplotlib>=3.10",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+linopy = { path = "../..", editable = true }

@@ -90,6 +90,7 @@ SPEC = register_pattern(
         build=build_nodal_balance,
         sweep=SEVERITIES,
         axis="severity",
+        fixed_layout=True,
     )
 )
 
@@ -100,5 +101,6 @@ SPARSE_SPEC = register_pattern(
         sweep=SEVERITIES,
         axis="severity",
         phases=frozenset({BUILD, MATRICES, TO_LP}),
+        fixed_layout=True,
     )
 )

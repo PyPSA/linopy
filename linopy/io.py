@@ -31,8 +31,10 @@ from linopy.common import (
 )
 from linopy.constants import SOS_DIM_ATTR, SOS_TYPE_ATTR
 from linopy.constraints import Constraint
+from linopy.matrices import _indicator_rows
 from linopy.objective import Objective, linear_part
 from linopy.scaling import constraint_scaling_lookup, variable_scaling_lookup
+from linopy.semantics import warn_outside_linopy
 from linopy.store import Store
 
 if TYPE_CHECKING:
@@ -58,6 +60,9 @@ TZ_ATTR = "_linopy_tz"
 
 
 TQDM_COLOR = "#80bfff"
+
+# Lowest value HiGHS accepts for its option `small_matrix_value`.
+HIGHS_MIN_SMALL_MATRIX_VALUE = 1e-12
 
 
 name_sanitizer = str.maketrans("-+*^[] ", "_______")
@@ -604,41 +609,31 @@ def indicator_constraints_to_file(
     )
 
     for con in m.constraints.indicator.data.values():
-        ic_data = con._dataset()
-        labels_flat = ic_data.labels.values.flatten()
-        binary_var_flat = ic_data.binary_var.values.flatten()
-        binary_val_flat = np.broadcast_to(
-            ic_data.binary_val.values, labels_flat.shape
-        ).flatten()
-        coeffs_flat = ic_data.coeffs.values.reshape(len(labels_flat), -1)
-        vars_flat = ic_data.vars.values.reshape(len(labels_flat), -1)
-        sign_flat = np.broadcast_to(ic_data.sign.values, labels_flat.shape).flatten()
-        rhs_flat = np.broadcast_to(ic_data.rhs.values, labels_flat.shape).flatten()
-        scaling_flat = np.broadcast_to(
-            ic_data.scaling.values, labels_flat.shape
-        ).flatten()
+        labels = con._label_values()
+        active = con.active_row_mask()
+        counts, vars_, coeffs = con.lhs._store.terms(active=active)
+        ends = np.cumsum(counts)
+        binary_var, binary_val = _indicator_rows(con, active)
+        sign = np.broadcast_to(con.sign.values, labels.shape).reshape(-1)
+        rhs = np.broadcast_to(con.rhs.values, labels.shape).reshape(-1)
+        scaling = np.broadcast_to(con.scaling.values, labels.shape).reshape(-1)
 
-        for i in range(len(labels_flat)):
-            if labels_flat[i] == -1:
-                continue
-
-            row_scale = float(scaling_flat[i])
-            bvar_name = print_variable_scalar(binary_var_flat[i : i + 1])[0]
-            valid = vars_flat[i] != -1
-            var_names = print_variable_scalar(vars_flat[i][valid])
+        for j, i in enumerate(np.flatnonzero(active)):
+            row_scale = float(scaling[i])
+            bvar_name = print_variable_scalar(binary_var[j : j + 1])[0]
+            row = slice(ends[i] - counts[i], ends[i])
+            var_names = print_variable_scalar(vars_[row])
 
             terms = []
-            for coeff, var_label, var_name in zip(
-                coeffs_flat[i][valid], vars_flat[i][valid], var_names
-            ):
+            for coeff, var_label, var_name in zip(coeffs[row], vars_[row], var_names):
                 coeff = float(coeff) / variable_scaling[int(var_label)] * row_scale
                 prefix = "+" if coeff >= 0 else ""
                 terms.append(f"{prefix}{coeff} {var_name}")
 
             lhs_str = " ".join(terms)
             line = (
-                f"ic{labels_flat[i]}: {bvar_name} = {int(binary_val_flat[i])} -> "
-                f"{lhs_str} {sign_flat[i]} {float(rhs_flat[i]) * row_scale}\n"
+                f"ic{labels[i]}: {bvar_name} = {binary_val[j]} -> "
+                f"{lhs_str} {sign[i]} {float(rhs[i]) * row_scale}\n"
             )
             f.write(line.encode())
 
@@ -876,7 +871,33 @@ def matrices_to_file(M: Matrices, fn: Path, names: Printers, sos: list[SosSet]) 
             "Indicator constraints cannot be written with HiGHS, which "
             "linopy uses for MPS files. Use io_api='lp' or io_api='direct'."
         )
-    h = solvers.Highs._build_solver_model(M, names=names, sos=sos)
+    # On passing a model, HiGHS drops matrix and Hessian entries with
+    # |value| <= small_matrix_value (default 1e-9) and rejects ones above
+    # large_matrix_value (default 1e15). The file must hold the model as it is,
+    # down to the lowest cut HiGHS allows.
+    for values, what in ((M.A, "constraint matrix"), (M.Q, "quadratic objective")):
+        if values is None:
+            continue
+        tiny = np.abs(values.data)
+        tiny = tiny[(tiny > 0) & (tiny <= HIGHS_MIN_SMALL_MATRIX_VALUE)]
+        if tiny.size:
+            warn_outside_linopy(
+                f"The {what} has {tiny.size} nonzero coefficient(s) with an "
+                f"absolute value in [{tiny.min():.3g}, {tiny.max():.3g}], at or "
+                f"below {HIGHS_MIN_SMALL_MATRIX_VALUE:g}. HiGHS, which linopy "
+                "uses for MPS files, cannot write them, so the file omits them. "
+                "Use io_api='lp' or io_api='direct' to keep them.",
+                UserWarning,
+            )
+    h = solvers.Highs._build_solver_model(
+        M,
+        names=names,
+        sos=sos,
+        options={
+            "small_matrix_value": HIGHS_MIN_SMALL_MATRIX_VALUE,
+            "large_matrix_value": np.inf,
+        },
+    )
     h.writeModel(str(fn))
 
 
@@ -1099,7 +1120,7 @@ CATEGORY_DIM_SUFFIX = "__category"
 
 def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     """
-    Write each object-dtype data variable as int32 codes into its own categories.
+    Write each object-dtype data variable and non-index coordinate as int32 codes into its own categories.
 
     A hole is ``-1``. A variable without any present value gets no categories
     variable, since netCDF3 holds one zero-length (unlimited) dimension only.
@@ -1108,9 +1129,11 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     ------
     TypeError
         A variable mixes values of different types, e.g. ``str`` and ``int``.
+    ValueError
+        A variable named ``<name>__categories`` already exists.
     """
     encoded = ds.copy()
-    for name, arr in ds.data_vars.items():
+    for name, arr in _not_indexes(ds):
         if arr.dtype != object:
             continue
         codes, categories = pd.factorize(arr.to_numpy().ravel())
@@ -1119,14 +1142,16 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
             raise TypeError(
                 f"Cannot write object variable '{name}' holding mixed types ({inferred})."
             )
-        encoded[name] = xr.DataArray(
-            codes.astype(np.int32).reshape(arr.shape),
-            arr.coords,
+        encoded[name] = xr.Variable(
             arr.dims,
+            codes.astype(np.int32).reshape(arr.shape),
             attrs=arr.attrs | {CODED_ATTR: "object"},
         )
         if len(categories):
-            encoded[f"{name}{CATEGORIES_SUFFIX}"] = (
+            table = f"{name}{CATEGORIES_SUFFIX}"
+            if table in ds.variables:
+                raise ValueError(f"Cannot write '{name}': '{table}' already exists.")
+            encoded[table] = (
                 f"{name}{CATEGORY_DIM_SUFFIX}",
                 np.asarray(categories.tolist()),
             )
@@ -1134,9 +1159,9 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
 
 
 def _decode_objects(ds: xr.Dataset) -> xr.Dataset:
-    """Restore the object-dtype data variables :func:`_encode_objects` wrote, NaN at the holes."""
+    """Restore the object-dtype variables :func:`_encode_objects` wrote, NaN at the holes."""
     decoded = ds.copy()
-    for name, arr in ds.data_vars.items():
+    for name, arr in _not_indexes(ds):
         if arr.attrs.get(CODED_ATTR) != "object":
             continue
         table = f"{name}{CATEGORIES_SUFFIX}"
@@ -1147,8 +1172,14 @@ def _decode_objects(ds: xr.Dataset) -> xr.Dataset:
             values[codes >= 0] = categories[codes[codes >= 0]]
             decoded = decoded.drop_vars(table)
         attrs = {k: v for k, v in arr.attrs.items() if k != CODED_ATTR}
-        decoded[name] = xr.DataArray(values, arr.coords, arr.dims, attrs=attrs)
+        decoded[name] = xr.Variable(arr.dims, values, attrs=attrs)
     return decoded
+
+
+def _not_indexes(ds: xr.Dataset) -> list[tuple[Hashable, xr.DataArray]]:
+    """The data variables of *ds* and its coordinates that are no index, which netCDF holds alike."""
+    coords = [(n, c) for n, c in ds.coords.items() if n not in ds.indexes]
+    return [*ds.data_vars.items(), *coords]
 
 
 def with_prefix(ds: xr.Dataset, prefix: str) -> xr.Dataset:
@@ -1203,6 +1234,79 @@ def _replace_variables(
     coords = {k: v for k, v in variables.items() if k in ds.coords}
     data = {k: v for k, v in variables.items() if k not in ds.coords}
     return ds.assign_coords(coords).assign(data)
+
+
+TUPLE_ATTR = "_linopy_tuple"
+TUPLE_LEVEL_SUFFIX = "__level"
+TUPLE_DIM_SUFFIX = "__tuple"
+
+
+def _tuples_to_levels(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Write each variable holding tuples, e.g. ``(period, timestep)`` labels, as int32 codes into its distinct tuples.
+
+    netCDF has no data type for tuples. Element ``i`` of the distinct tuples
+    goes to ``<name>__level<i>``, their count to ``TUPLE_ATTR``. A missing
+    value is ``-1``. Reverse with :func:`_tuples_from_levels`.
+
+    Raises
+    ------
+    TypeError
+        The tuples differ in length, sit next to other values, or one element
+        mixes types, e.g. ``str`` and ``int``.
+    ValueError
+        A variable named ``<name>__level<i>`` already exists.
+    """
+    encoded: dict[Hashable, xr.Variable] = {}
+    for name, var in ds.variables.items():
+        values = np.ravel(var.values) if var.dtype == object else np.empty(0)
+        if not any(isinstance(v, tuple) for v in values):
+            continue
+        codes, uniques = pd.factorize(values)
+        lengths = {len(u) if isinstance(u, tuple) else None for u in uniques}
+        if len(lengths) != 1 or None in lengths:
+            raise TypeError(
+                f"Cannot write '{name}' holding tuples of unequal length or other values."
+            )
+        for i, elements in enumerate(zip(*uniques)):
+            level_name = f"{name}{TUPLE_LEVEL_SUFFIX}{i}"
+            if level_name in ds.variables:
+                raise ValueError(
+                    f"Cannot write '{name}': '{level_name}' already exists."
+                )
+            level: Any = pd.Index(elements)
+            if pd.api.types.is_string_dtype(level):
+                level = level.to_numpy(dtype=str)
+            elif level.dtype == object:
+                raise TypeError(
+                    f"Cannot write '{name}' holding tuples with mixed types at position {i}."
+                )
+            encoded[level_name] = xr.Variable(f"{name}{TUPLE_DIM_SUFFIX}", level)
+        attrs = var.attrs | {TUPLE_ATTR: len(uniques[0])}
+        codes = codes.astype(np.int32).reshape(var.shape)
+        encoded[name] = xr.Variable(var.dims, codes, attrs, var.encoding)
+    return _replace_variables(ds, encoded)
+
+
+def _tuples_from_levels(ds: xr.Dataset) -> xr.Dataset:
+    """Restore the tuples :func:`_tuples_to_levels` wrote, NaN at the holes."""
+    restored: dict[Hashable, xr.Variable] = {}
+    drop: list[str] = []
+    for name, var in ds.variables.items():
+        attrs = dict(var.attrs)
+        if (n_levels := attrs.pop(TUPLE_ATTR, None)) is None:
+            continue
+        names = [f"{name}{TUPLE_LEVEL_SUFFIX}{i}" for i in range(n_levels)]
+        levels = [pd.Index(ds.variables[k].values).tolist() for k in names]
+        uniques = np.empty(len(levels[0]) + 1, dtype=object)
+        uniques[:-1] = list(zip(*levels))
+        uniques[-1] = np.nan
+        values: Any = uniques[var.values]
+        if var.dims == (name,):
+            values = pd.Index(values, tupleize_cols=False, name=name)
+        restored[name] = xr.Variable(var.dims, values, attrs)
+        drop += names
+    return _replace_variables(ds.drop_vars(drop), restored)
 
 
 def to_netcdf(
@@ -1276,7 +1380,8 @@ def to_netcdf(
     if m.objective.value is not None:
         objective = objective.assign_attrs(value=m.objective.value)
     obj = [with_prefix(objective, "objective")]
-    params = [with_prefix(_encode_objects(m.parameters), "parameters")]
+    parameters = _encode_objects(_tuples_to_levels(m.parameters))
+    params = [with_prefix(parameters, "parameters")]
 
     scalars = {k: getattr(m, k) for k in m.scalar_attrs}
     scalars["sparse"] = m.sparse
@@ -1315,7 +1420,7 @@ def to_netcdf(
         for v in ds.variables.values():
             v.encoding = compression | v.encoding
 
-    _tz_to_naive_utc(ds).to_netcdf(*args, **kwargs)
+    _tz_to_naive_utc(_tuples_to_levels(ds)).to_netcdf(*args, **kwargs)
 
 
 def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
@@ -1352,7 +1457,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
     if isinstance(path, str):
         path = Path(path)
 
-    ds = _tz_from_naive_utc(xr.load_dataset(path, **kwargs))
+    ds = _tuples_from_levels(_tz_from_naive_utc(xr.load_dataset(path, **kwargs)))
     if NETCDF_VERSION_ATTR not in ds.attrs:
         raise ValueError(
             f"{path} is not a linopy netcdf: it has no {NETCDF_VERSION_ATTR!r} "
@@ -1376,7 +1481,7 @@ def read_netcdf(path: Path | str, **kwargs: Any) -> Model:
             [c for c in ds.coords if ds[c].ndim == 0 and owners[str(c)] != prefix]
         )
         to_rename = set([*ds.dims, *ds.coords, *ds])
-        ds = ds.rename({d: remove_prefix(d, prefix) for d in to_rename})
+        ds = ds.rename({d: remove_prefix(str(d), prefix) for d in to_rename})
         ds.attrs = {
             remove_prefix(k, prefix): v
             for k, v in ds.attrs.items()

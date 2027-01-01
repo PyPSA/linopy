@@ -12,6 +12,7 @@ import xarray as xr
 import yaml
 
 from linopy import Model
+from linopy.spec import terms
 
 EXAMPLES_DIR = os.environ.get("MATHSPEC_EXAMPLES")
 needs_examples = pytest.mark.skipif(
@@ -73,6 +74,22 @@ def table(series: pd.Series, column: str) -> pd.DataFrame:
     return series.rename(column).reset_index()
 
 
+def mapped(index: pd.Index, **mappings: Any) -> dict[str, Any]:
+    """The sources of the dimension *index* labels: its labels, and per mapping the label it gives each of them, a row left out for ``None``."""
+    dim = index.name
+    out: dict[str, Any] = {dim: index}
+    for role, values in mappings.items():
+        rows = [(label, v) for label, v in zip(index, values) if v is not None]
+        out[f"{dim}.{role}"] = pd.DataFrame(rows, columns=[dim, role])
+    return out
+
+
+def eager(spec: Any, sources: Any, **kwargs: Any) -> Model:
+    """*spec* built with the eager evaluator alone, the reference the term path is held to."""
+    with terms.eager_only():
+        return Model.from_spec(spec, sources, **kwargs)
+
+
 def solved(spec: Any, sources: Any, store: bool = True, **kwargs: Any) -> Model:
     m = Model.from_spec(spec, sources, store=store, **kwargs)
     m.solve(solver_name="highs", output_flag=False, reformulate_sos=True)
@@ -100,9 +117,8 @@ WHERE_SPEC: dict[str, Any] = {
         "s": {"dtype": "str"},
         "d": {"dtype": "datetime", "ordered": True},
     },
-    "relations": {
-        "season_of": {"key": "t", "values": "s", "missing": "absent"},
-        "other_of": {"key": "t", "values": "s"},
+    "mappings": {
+        "t": {"s": {"dim": "s", "missing": "absent"}, "other": {"dim": "s"}},
     },
     "parameters": {
         "flag": {"dims": ["t"], "dtype": "bool", "missing": "absent"},
@@ -118,13 +134,11 @@ WHERE_SPEC: dict[str, Any] = {
     "objective": {"sense": "minimize", "expression": "sum(x) + sum(y)"},
 }
 WHERE_DATA: dict[str, Any] = {
-    "t": TT,
+    **mapped(TT, s=["a", "a", "b", None], other=["a", "b", "b", "a"]),
     "s": S,
     "d": DAYS,
-    "season_of": pd.DataFrame({"t": TT[:3], "s": ["a", "a", "b"]}),
-    "other_of": pd.DataFrame({"t": TT, "s": ["a", "b", "b", "a"]}),
     "flag": pd.DataFrame({"t": TT[:2], "flag": [True, False]}),
-    "cost": pd.DataFrame({"t": TT[:3], "cost": [1.0, float("inf"), 3.0]}),
+    "cost": pd.DataFrame({"t": TT[:3], "cost": [1.0, 5.0, 3.0]}),
     "label": pd.DataFrame({"t": TT[1:3], "label": ["u", "v"]}),
     "day_cost": pd.DataFrame({"d": DAYS, "day_cost": [1.0, 2.0, 3.0, 4.0]}),
 }

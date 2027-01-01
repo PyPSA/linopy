@@ -1308,7 +1308,7 @@ def test_matmul_operand_errors_match_multiplication(kind: str) -> None:
 
 
 def test_matmul_falls_back_to_dense_on_non_unique_labels() -> None:
-    m = Model()
+    m = Model(sparse=True)
     x = m.add_variables(coords=[pd.Index(["a", "a", "b"], name="d")], name="x")
     expr = 1.0 * x
     operand = xr.DataArray(
@@ -1321,10 +1321,25 @@ def test_matmul_falls_back_to_dense_on_non_unique_labels() -> None:
     assert_linequal(res, (expr * operand).sum("d"))
 
 
+def test_product_over_non_unique_labels(backend: Model) -> None:
+    d = pd.Index(["a", "a", "b"], name="d")
+    x = backend.add_variables(coords=[d], name="x")
+    operand = xr.DataArray(
+        np.arange(6.0).reshape(3, 2), coords={"d": d, "s": [0, 1]}, dims=["d", "s"]
+    )
+
+    res = (1.0 * x) * operand
+
+    coeffs = res.coeffs.squeeze(TERM_DIM).transpose("d", "s")
+    vars_ = res.vars.squeeze(TERM_DIM).transpose("d", "s")
+    np.testing.assert_array_equal(coeffs, operand)
+    np.testing.assert_array_equal(vars_, [[0, 0], [1, 1], [2, 2]])
+
+
 @pytest.mark.parametrize("empty", ["kept", "contracted"], ids=["kept", "contracted"])
 def test_matmul_with_zero_length_dim_matches_dense(empty: str) -> None:
     """A zero-length grid dim contracts to the same empty result as the dense path."""
-    m = Model()
+    m = Model(sparse=False)
     gens = pd.Index(["g0", "g1"], name="gen")
     empties = pd.Index([], name="empty", dtype=object)
     x = m.add_variables(coords=[gens, empties], name="x")
@@ -1548,7 +1563,10 @@ def set_blocks(e: LinearExpression, c: Case) -> None:
 
 
 DENSIFY_OPS: dict[str, tuple[Callable[[LinearExpression, Case], Any], str]] = {
-    "data": (lambda e, c: e.data, r"data\(read\)"),
+    "expand-dims": (
+        lambda e, c: e.expand_dims(new=[0]),
+        r"expand_dims\(no sparse path\)",
+    ),
     "fillna-expr": (lambda e, c: e.fillna(2 * e), r"fillna\(non-scalar value\)"),
     "merge": (
         lambda e, c: linopy.merge([e, 1.0 * c.flow], dim="snapshot"),
@@ -1557,10 +1575,6 @@ DENSIFY_OPS: dict[str, tuple[Callable[[LinearExpression, Case], Any], str]] = {
     "matmul": (
         lambda e, c: e @ loc_operand(c.gbus.index),
         r"matmul\(operand sharing no dimension",
-    ),
-    "rhs": (
-        lambda e, c: e <= xr.DataArray([1.0, 2.0], dims="pt"),
-        r"to_constraint\(rhs over dimensions outside the grid\)",
     ),
     "set-blocks": (set_blocks, "`set_blocks`"),
     "update-coeffs": (
@@ -1952,7 +1966,7 @@ def test_merge_over_different_dims_densifies_non_unique_labels_like_dense() -> N
     snaps = pd.Index(range(2), name="snapshot")
     labels = pd.Index(["a", "a", "b"], name="d")
     results = []
-    for m in (Model(), Model(sparse=True)):
+    for m in (Model(sparse=False), Model(sparse=True)):
         expr = 1.0 * m.add_variables(coords=[labels], name="x")
         y = m.add_variables(coords=[snaps], name="y")
         with warnings.catch_warnings(record=True) as caught:

@@ -25,7 +25,7 @@ from linopy.constants import (
 from linopy.constraints import Constraint, Constraints
 from linopy.expressions import LinearExpression, QuadraticExpression, merge
 from linopy.io import read_netcdf
-from linopy.long import Relation, from_long
+from linopy.long import Mapping, from_long
 from linopy.model import Model, Variable, Variables
 from linopy.objective import Objective
 from linopy.piecewise import (
@@ -51,13 +51,13 @@ __all__ = (
     "LESS_EQUAL",
     "LinearExpression",
     "LinopySemanticsWarning",
+    "Mapping",
     "Model",
     "Objective",
     "PiecewiseFormulation",
     "QuadraticExpression",
     "RemoteHandler",
     "Slopes",
-    "Relation",
     "SolverFeature",
     "Variable",
     "Variables",

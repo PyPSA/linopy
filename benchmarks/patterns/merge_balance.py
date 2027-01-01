@@ -16,7 +16,7 @@ from __future__ import annotations
 import pandas as pd
 
 import linopy
-from benchmarks.registry import SEVERITIES, BenchSpec, register_pattern
+from benchmarks.registry import SEVERITIES, BenchSpec, new_model, register_pattern
 
 N_BLOCKS = 30
 N_ROW = 128  # broadcast/volume dim — the ragged padding is on _term, not row
@@ -37,7 +37,7 @@ def build_merge_balance(severity: int) -> linopy.Model:
     rows = pd.RangeIndex(N_ROW, name="row")
     widest = max(NARROW, round(NARROW + severity / 100 * (WIDE - NARROW)))
 
-    m = linopy.Model()
+    m = new_model()
     blocks = [_block(m, rows, f"narrow{i}", NARROW) for i in range(N_BLOCKS - 1)]
     blocks.append(_block(m, rows, "wide", widest))
 

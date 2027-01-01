@@ -7,13 +7,14 @@ This module contains variable related definitions of the package.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from types import NotImplementedType
 from typing import (
     TYPE_CHECKING,
     Any,
     Concatenate,
+    Literal,
     ParamSpec,
     Protocol,
     cast,
@@ -34,6 +35,7 @@ from xarray.core.types import JoinOptions
 from xarray.core.utils import Frozen
 
 import linopy.expressions as expressions
+from linopy import long
 from linopy.alignment import as_dataarray, broadcast_to_coords
 from linopy.common import (
     LocIndexer,
@@ -66,7 +68,7 @@ from linopy.constants import (
     TERM_DIM,
 )
 from linopy.containers import LabelContainer
-from linopy.long import Relation
+from linopy.csr import CSRStore
 from linopy.scaling import ensure_scaling, scalar_scaling, validate_scaling
 from linopy.semantics import (
     FillValueLike,
@@ -400,11 +402,14 @@ class Variable:
         self, store_cls: type[Store], coefficient: ConstantLike = 1
     ) -> expressions.LinearExpression:
         """:meth:`to_linexpr` built on ``store_cls``."""
-        if store_cls is DenseStore:
-            on_labels = self._on_labels(coefficient)
-            if on_labels is not None:
-                dense = self._dense_term(*on_labels)
-                return expressions.LinearExpression._from_store(dense, self.model)
+        on_labels = self._on_labels(coefficient)
+        if on_labels is not None:
+            term = (
+                self._dense_term(*on_labels)
+                if store_cls is DenseStore
+                else CSRStore.from_term(*on_labels, self.model)
+            )
+            return expressions.LinearExpression._from_store(term, self.model)
         if not np.isscalar(coefficient):
             coeff_da = as_dataarray(coefficient)
             enforce_aux_conflict([self.labels, coeff_da])
@@ -430,6 +435,7 @@ class Variable:
         labels = self.labels
         if isinstance(coefficient, DataArray):
             enforce_no_multiindex(coefficient, context="The constant")
+            enforce_aux_conflict([labels, coefficient])
             extra = [d for d in coefficient.dims if d not in labels.dims]
             if any(d not in coefficient.indexes for d in extra):
                 return None
@@ -840,7 +846,7 @@ class Variable:
 
     def groupby(
         self,
-        group: DataFrame | pd.Series | DataArray | Relation,
+        group: DataFrame | pd.Series | DataArray | long.Mapping,
         restore_coord_dims: bool | None = None,
     ) -> LinearExpressionGroupby:
         """
@@ -851,12 +857,11 @@ class Variable:
 
         Parameters
         ----------
-        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Relation
+        group : str, DataArray, IndexVariable, pandas.Series, pandas.DataFrame or linopy.Mapping
             Array whose unique values should be used to group this array. If a
             string, must be the name of a variable contained in this dataset.
-            A :class:`~linopy.long.Relation` maps members to groups, possibly
-            several groups per member: ``sum`` adds each member to each of
-            its groups.
+            A :class:`~linopy.long.Mapping` gives every subject cell one label:
+            ``sum`` adds each subject cell to its label.
         restore_coord_dims : bool, optional
             If True, also restore the dimension order of multi-dimensional
             coordinates.
@@ -902,7 +907,7 @@ class Variable:
         -------
         linopy.expression.LinearExpressionRolling
         """
-        return self._linexpr(DenseStore).rolling(
+        return self.to_linexpr().rolling(
             dim=dim, min_periods=min_periods, center=center, **window_kwargs
         )
 
@@ -942,7 +947,7 @@ class Variable:
         -------
         linopy.expression.LinearExpression
         """
-        return self._linexpr(DenseStore).cumsum(
+        return self.to_linexpr().cumsum(
             dim=dim, skipna=skipna, keep_attrs=keep_attrs, **kwargs
         )
 
@@ -1073,8 +1078,8 @@ class Variable:
         lower : ConstantLike, optional
             New lower bound. Accepts any constant — scalars, numpy
             arrays, pandas Series / DataFrame, xarray DataArray (e.g.
-            time-varying bounds). Aligned via xarray broadcast against
-            the variable's existing shape; new dims are rejected.
+            time-varying bounds). Aligned to the variable's coords as in
+            ``add_variables``.
             Decision variables / linear expressions are not accepted.
         upper : ConstantLike, optional
             New upper bound. Same.
@@ -1090,8 +1095,8 @@ class Variable:
             If either bound is a Variable / Expression (bounds must be
             numeric, not symbolic).
         ValueError
-            If the new bound introduces dimensions not in the variable's
-            coords, contains NaN at a non-masked position, or if the
+            If the new bound has dimensions or coordinate values not in
+            the variable's coords, contains NaN at a non-masked position, or if the
             resulting ``lower > upper`` anywhere.
         """
         if lower is None and upper is None:
@@ -1114,11 +1119,7 @@ class Variable:
         before any mutation if any input is wrong.
         """
         updates: dict[str, DataArray] = {}
-        own_dims = self.model.variables[self.name].dims
-        for name, val, ref in (
-            ("lower", lower, self.lower),
-            ("upper", upper, self.upper),
-        ):
+        for name, val in (("lower", lower), ("upper", upper)):
             if val is None:
                 continue
             if not isinstance(val, ConstantLike):
@@ -1126,9 +1127,7 @@ class Variable:
                     f"Variable.update({name}=...) must be a constant; "
                     f"got {type(val).__name__}."
                 )
-            new_val = DataArray(val).broadcast_like(ref)
-            if not set(new_val.dims).issubset(own_dims):
-                raise ValueError("Cannot assign new dimensions to existing variable.")
+            new_val = broadcast_to_coords(val, self.coords, label=f"{name} bound")
             if (new_val.isnull() & (self.labels != -1)).any():
                 check_user_nan("variable bound")
             updates[name] = new_val
@@ -1495,6 +1494,46 @@ class Variable:
     assign_attrs = varwrap(Dataset.assign_attrs)
 
     assign_coords = varwrap(assign_flat_coords)
+
+    def drop_vars(
+        self,
+        names: Hashable | Iterable[Hashable],
+        *,
+        errors: Literal["raise", "ignore"] = "raise",
+    ) -> Variable:
+        """
+        Drop auxiliary (non-dimension) coordinates, e.g. to resolve a §11
+        conflict or clash: ``x.drop_vars("week") <= peak`` broadcasts.
+
+        The labels, bounds and model are kept, so the result is the same
+        variable without the coordinates. A dimension or a data field such as
+        ``labels`` cannot be dropped and raises; ``errors="ignore"`` skips only
+        names that are not coordinates.
+
+        Parameters
+        ----------
+        names : hashable or iterable of hashable
+            The auxiliary coordinates to drop.
+        errors : {"raise", "ignore"}, default "raise"
+            Whether a name that is not a coordinate raises or is skipped.
+
+        Returns
+        -------
+        Variable
+        """
+        if isinstance(names, str) or not isinstance(names, Iterable):
+            names = [names]
+        names = list(names)
+        data = self.data
+        protected = [n for n in names if n in data.dims or n in data.data_vars]
+        if protected:
+            raise ValueError(
+                f"Variable.drop_vars drops auxiliary coordinates only; "
+                f"{protected} is a dimension or data field of the variable. "
+                "Select with `.sel(...)` / `.isel(...)` to remove a dimension."
+            )
+        data = data.drop_vars(names, errors=errors)
+        return self.__class__(data, self.model, self.name)
 
     assign = varwrap(assign_fields)  # type: ignore[arg-type]
 

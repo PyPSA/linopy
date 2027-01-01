@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import operator
 import warnings
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from functools import reduce
-from typing import cast
+from typing import Any, TypeAlias, cast
 
 import numpy as np
 import pandas as pd
@@ -27,7 +27,45 @@ from linopy.spec.context import Array, as_expression
 from linopy.spec.errors import SpecDataError
 
 Amount = int | xr.DataArray
+Labels: TypeAlias = np.ndarray | pd.Index
 _ROW = "_row"
+
+
+def binary(
+    op: Callable[[Any, Any], Any],
+    left: xr.DataArray,
+    right: xr.DataArray,
+) -> xr.DataArray:
+    """
+    *op* of two arrays as xarray gives it, computed in numpy where both lie on
+    the same indexes and hold no other coordinate or attribute: aligning costs
+    more than the operation on the arrays a build combines.
+    """
+    if not (_bare(left) and _bare(right)) or any(
+        not left.indexes[d].equals(right.indexes[d])
+        for d in left.dims
+        if d in right.dims
+    ):
+        return op(left, right)
+    dims = (*left.dims, *(d for d in right.dims if d not in left.dims))
+    order = [right.dims.index(d) for d in dims if d in right.dims]
+    shape = [right.sizes.get(d, 1) for d in dims]
+    a = left.values.reshape(left.shape + (1,) * (len(dims) - left.ndim))
+    with np.errstate(all="ignore"):
+        values = op(a, right.values.transpose(order).reshape(shape))
+    name = left.name if left.name == right.name else None
+    like = (
+        left if len(dims) == left.ndim else right if len(dims) == right.ndim else None
+    )
+    if like is None:
+        indexes = {**right.indexes, **left.indexes}
+        coords = {d: indexes[d] for d in dims}
+        return xr.DataArray(values, coords=coords, dims=dims, name=name)
+    return like._replace(variable=xr.Variable(dims, values), name=name)
+
+
+def _bare(arr: xr.DataArray) -> bool:
+    return not arr.attrs and set(arr.coords) == set(arr.dims) == set(arr.indexes)
 
 
 def _filled(expression: Array, fill: float) -> Array:
@@ -69,19 +107,19 @@ def sum_over(array: Array, over: str) -> Array:
 
 def grouped_sum(
     array: Array,
-    joined: Mapping[str, np.ndarray],
-    grouped: Mapping[str, np.ndarray],
+    joined: Mapping[str, Labels],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> Array:
     """
-    Sum *array* through the rows of a relation: join, then group by.
+    Sum *array* through the rows of a table: join, then group by.
 
-    Row *i* of the relation reads *array* where each dimension of *joined*
+    Row *i* of the table reads *array* where each dimension of *joined*
     holds its label ``joined[d][i]``, and adds it to the group at the labels
     ``grouped[d][i]``. The result is put onto every label of *onto*, the
     grouped dimensions: a group no row reaches holds the empty sum, which is
-    0 and not an absence. A row lands in as many groups as the relation lists
-    it, so a bare relation sums as a keyed one does.
+    0 and not an absence. A row lands in as many groups as the table lists
+    it, so a flat view sums as a keyed one does.
     """
     rows = pd.RangeIndex(len(next(iter(joined.values()))), name=_ROW)
     if not len(rows):
@@ -105,7 +143,7 @@ def grouped_sum(
 
 def _gathered(
     picked: LinearExpression,
-    grouped: Mapping[str, np.ndarray],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> LinearExpression:
     """The rows of *picked* gathered into their groups, each row's terms in row order behind the term slot it fills."""
@@ -142,7 +180,7 @@ def _gathered(
 
 def _scattered(
     picked: xr.DataArray,
-    grouped: Mapping[str, np.ndarray],
+    grouped: Mapping[str, Labels],
     onto: Mapping[str, pd.Index],
 ) -> xr.DataArray:
     """The rows of *picked* added into their groups, a hole adding nothing."""
@@ -176,7 +214,7 @@ def _zeros(
 
 def constant_term(model: Model, constant: xr.DataArray) -> LinearExpression:
     """
-    *constant* as a term of *model* without a variable, on the model's store.
+    *constant* as a term of the sparse *model* without a variable, on the model's store.
 
     It is laid out the way a term is, so nothing is aligned, which makes it
     cheaper than :meth:`~linopy.expressions.LinearExpression.from_constant`.
@@ -188,8 +226,6 @@ def constant_term(model: Model, constant: xr.DataArray) -> LinearExpression:
         coeffs=(dims, slots), vars=(dims, labels)
     )
     term = LinearExpression(data, model)
-    if not model.sparse:
-        return term
     store = term._store.to_sparse()
     return term if isinstance(store, str) else term._from_store(store, model)
 
@@ -207,7 +243,7 @@ def at(
     Read *array* at *positions*: the adjoint of :func:`grouped_sum`.
 
     *positions* holds, for each dimension *array* is read along, the position
-    to read over the relation's key. A key tuple *present* leaves out reads
+    to read over the table's key. A key tuple *present* leaves out reads
     nothing, and its row keeps the operand's own absence rather than a zero.
     """
     expression = as_expression(array)
@@ -221,7 +257,13 @@ def at(
         expression = expression.drop_vars(
             [d for d in positions if d in expression.coords]
         )
-    picked = expression.isel(_keyed(positions, present))
+    along = set(positions)
+    aux = [
+        n
+        for n, c in expression.coords.items()
+        if n not in along and set(c.dims) & along
+    ]
+    picked = expression.drop_vars(aux).isel(_keyed(positions, present))
     joined = [d for d in positions if d not in picked.dims and d in picked.coords]
     picked = picked.drop_vars(joined).assign_coords(present.coords)
     if bool(present.all()):
@@ -232,7 +274,7 @@ def at(
 def nothing_read(
     array: Array, along: tuple[str, ...], onto: Mapping[str, pd.Index]
 ) -> Array:
-    """:func:`at` of *array* read *along* dimensions through a relation keyed *onto* that has no row: absent throughout."""
+    """:func:`at` of *array* read *along* dimensions through a table keyed *onto* that has no row: absent throughout."""
     return _zeros(as_expression(array), along, onto).where(xr.DataArray(False))
 
 
@@ -286,7 +328,7 @@ def positions_of(labels: xr.DataArray, index: pd.Index) -> xr.DataArray:
 
 @dataclass(frozen=True)
 class Groups:
-    """How a relation partitions an axis: the shape every group-wise operator reads."""
+    """How a mapping partitions an axis: the shape every group-wise operator reads."""
 
     labels: np.ndarray
     grouped: xr.DataArray
@@ -300,9 +342,9 @@ class Groups:
 
 def grouped(over: str, labels: np.ndarray, groups: xr.DataArray) -> Groups:
     """
-    How the relation *groups* partitions the axis *over*, groups in order of first appearance.
+    How the mapping *groups* partitions the axis *over*, groups in order of first appearance.
 
-    A coordinate the relation sends nowhere belongs to no group: its ``within``
+    A coordinate the mapping sends nowhere belongs to no group: its ``within``
     is 0, its ``size`` 1 and its ``grouped`` False.
     """
     codes, names = pd.factorize(groups.sel({over: labels}).to_numpy())
@@ -342,7 +384,7 @@ def shift(
 
     *wrap* is cyclic and vacates nothing, *fill* is what the vacated
     positions contribute, and neither leaves them absent. An *offset* that
-    is an array differs per entity and is a gather. *by* is the relation
+    is an array differs per entity and is a gather. *by* is the mapping
     whose groups the translation stays inside.
     """
     offset, partition = _grouping(array, over, offset, by)
@@ -373,7 +415,7 @@ def sum_back(
 
     A position the window cannot reach contributes a zero, as an absent term
     does, so a window of nothing but such positions is 0, as :func:`sum_over`
-    is. A window that is not defined there, at a member *by* places in no
+    is. A window that is not defined there, at a label *by* places in no
     group or where the width is absent, keeps no row. *by* stops the window
     at each group's edge.
 
@@ -406,7 +448,7 @@ def sum_back(
 
 
 def _widest(within: Amount) -> int:
-    """The widest window the data asks for; a width no member carries is a window of nothing."""
+    """The widest window the data asks for; a width no label carries is a window of nothing."""
     if not isinstance(within, xr.DataArray):
         return int(within)
     widths = np.asarray(within, dtype=float)
@@ -423,7 +465,7 @@ def _merged(values: list[Array]) -> Array:
 def _grouping(
     array: Array, over: str, amount: Amount, by: xr.DataArray | None
 ) -> tuple[Amount, Groups | None]:
-    """*amount* read per group, beside how *by* partitions *over*; no relation keeps the axis whole."""
+    """*amount* read per group, beside how *by* partitions *over*; no mapping keeps the axis whole."""
     if by is None:
         return amount, None
     return per_group(amount, by), grouped(over, np.asarray(array.indexes[over]), by)

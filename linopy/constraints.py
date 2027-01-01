@@ -12,9 +12,11 @@ from collections.abc import (
     Callable,
     Generator,
     Hashable,
+    Iterator,
     Mapping,
     Sequence,
 )
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import product
 from typing import (
@@ -36,7 +38,7 @@ from xarray.core.indexes import Indexes
 from xarray.core.utils import Frozen
 
 from linopy import expressions, variables
-from linopy.alignment import as_dataarray, broadcast_to_coords
+from linopy.alignment import broadcast_to_coords
 from linopy.common import (
     ConstraintLabelIndex,
     LocIndexer,
@@ -76,7 +78,7 @@ from linopy.containers import LabelContainer
 from linopy.csr import CSRStore, _densify_notice
 from linopy.scaling import scalar_scaling, validate_scaling
 from linopy.semantics import assign_flat_coords, check_user_nan
-from linopy.store import NETCDF_STORE_ATTRS, DenseStore, Reason, Store, as_sparse
+from linopy.store import NETCDF_STORE_ATTRS, Reason, Store, as_sparse
 from linopy.types import (
     ConstantLike,
     ConstraintLike,
@@ -101,15 +103,36 @@ FILL_VALUE = {
 
 
 def conwrap(
-    method: Callable, *default_args: Any, **new_default_kwargs: Any
+    method: Callable,
+    *default_args: Any,
+    name: str | None = None,
+    sparse: bool = False,
+    **new_default_kwargs: Any,
 ) -> Callable:
+    """
+    The Constraint method ``method`` on the Constraint's Dataset.
+
+    With ``sparse``, a sparse lhs stays sparse: the LinearExpression method
+    of the same name runs on the lhs and ``method`` on the other fields. A
+    second positional argument or a ``fill_value`` take the Dataset path.
+    """
+    name = name or method.__name__
+    reason = f"{name}(no sparse path)"
+
     @functools.wraps(method)
     def _conwrap(con: Constraint, *args: Any, **kwargs: Any) -> Constraint:
-        for k, v in new_default_kwargs.items():
-            kwargs.setdefault(k, v)
-        return con.from_dataset(
-            method(con.data, *default_args, *args, **kwargs), con.model, con.name
-        )
+        on_fields = {**new_default_kwargs, **kwargs}
+        if (
+            sparse
+            and con._lhs.is_sparse
+            and len(args) <= 1
+            and "fill_value" not in kwargs
+        ):
+            lhs = getattr(con._lhs, name)(*args, **kwargs)
+            fields = method(Dataset(con._fields()), *default_args, *args, **on_fields)
+            return con._on_lhs(lhs, {str(k): v for k, v in fields.items()})
+        data = method(con._dataset(reason), *default_args, *args, **on_fields)
+        return con.from_dataset(data, con.model, con.name)
 
     _conwrap.__doc__ = (
         f"Wrapper for the xarray {method.__qualname__} function for linopy.Constraint"
@@ -150,34 +173,6 @@ def _sparse_if(store: Store, sparse: bool, reason: Reason | None = None) -> Stor
 def model_store(store: Store, model: Model) -> Store:
     """``store`` on the store class of ``model`` where it converts, without a notice."""
     return _sparse_if(store, model.store_cls is CSRStore)
-
-
-def rhs_on_grid(store: CSRStore, rhs: Any) -> DataArray | Reason:
-    """
-    The constant ``rhs`` as a DataArray on the grid of ``store``, with dense
-    parity: NaN in the rhs raises (§5) and a reordered or differing index on
-    a shared dim raises (§8). An rhs with helper dims or dims outside the
-    grid returns the reason to fall back to the dense path. An expression
-    rhs is moved to the lhs before, see :meth:`LinearExpression.to_constraint`.
-    """
-    da = as_dataarray(rhs)
-    grid = store.grid
-    if set(da.dims) & set(HELPER_DIMS) or not set(da.dims) <= set(grid.dims):
-        return "to_constraint(rhs over dimensions outside the grid)"
-    if bool(da.isnull().any()):
-        check_user_nan()
-    for d in da.dims:
-        if not da.get_index(d).equals(grid.indexes[str(d)]):
-            raise ValueError(
-                f"Coordinate mismatch on shared dimension {d!r} between "
-                "the rhs and the grouped result. Align the rhs with "
-                ".sel(...) / .reindex(...) before combining (§8)."
-            )
-    missing = {d: i for d, i in grid.indexes.items() if d not in da.dims}
-    if missing:
-        da = da.expand_dims(missing)
-    values = da.transpose(*grid.dims).to_numpy().reshape(-1)
-    return grid.dataarray(values.astype(float), name="rhs")
 
 
 class Slack(NamedTuple):
@@ -457,6 +452,12 @@ class Constraint:
         lhs = expressions.LinearExpression._from_store(store, model)
         return Constraint(lhs, model=model, name=self.name, attrs=self._attrs, **fields)
 
+    def _on_lhs(
+        self, lhs: expressions.LinearExpression, fields: Mapping[str, DataArray]
+    ) -> Constraint:
+        """:meth:`_on_store` with ``lhs`` on the store class of the model."""
+        return self._on_store(model_store(lhs._store, self._model), self._model, fields)
+
     def _copy(self, model: Model, deep: bool, include_solution: bool) -> Constraint:
         """A copy on ``model``, without the solve artifacts unless ``include_solution``."""
         keep = self._fields().keys() if include_solution else set(self.data_attrs)
@@ -469,27 +470,19 @@ class Constraint:
         return self._on_store(self._lhs._store.isel(indexers), self._model, fields)
 
     def __getitem__(
-        self, selector: str | int | slice | list | tuple | dict
+        self, selector: int | slice | list | tuple[Any, ...] | dict | DataArray
     ) -> Constraint:
         """
         Get selection from the constraint.
         Returns a Constraint with the selected data.
         """
-        terms = self._lhs._dense_store("__getitem__").ds
-        selected = DenseStore(
-            Dataset({k: terms[k][selector] for k in terms}), self._model
-        )
         fields = {k: v[selector] for k, v in self._fields().items()}
-        store = model_store(selected, self._model)
-        return self._on_store(store, self._model, fields)
+        return self._on_lhs(self._lhs[selector], fields)
 
     @property
     def data(self) -> Dataset:
-        """
-        The dense Dataset derived from the lhs and the fields, for a sparse
-        lhs with a densify notice.
-        """
-        return self._dataset("data(read)")
+        """The dense Dataset derived from the lhs and the fields."""
+        return self._dataset()
 
     def _dataset(self, reason: Reason | None = None) -> Dataset:
         """:attr:`data`, with a densify notice naming ``reason`` if given."""
@@ -746,6 +739,26 @@ class Constraint:
         check_has_nulls(df, name=f"{self.type} {self.name}")
         return df
 
+    def _check_rhs(self, rhs: DataArray, user: bool = False) -> None:
+        """
+        Raise if ``rhs`` is NaN at a present row: one with a label, or one
+        with an rhs before the constraint is added to a model. ``user`` tells
+        a NaN of a constant the user passed from one an absent cell left.
+        """
+        mask = self.mask
+        present = self.rhs.notnull() if mask is None else mask
+        if not bool((rhs.isnull() & present).any()):
+            return
+        if user:
+            check_user_nan("constraint rhs")
+        raise ValueError(
+            "Constraint.update would leave a NaN right-hand side on a row "
+            "with a label, e.g. where the new expression is absent. An update "
+            "does not switch a row off: keep the expression present on every "
+            "labelled row, or remove the constraint and add it again with "
+            "mask=."
+        )
+
     def _assign_lhs(
         self,
         expr: expressions.LinearExpression,
@@ -758,7 +771,10 @@ class Constraint:
         with a densify notice naming ``reason`` if given. Sets ``_coef_dirty``.
         """
         base_rhs = self.rhs if rhs is None else rhs
-        fields = self._fields() | {"rhs": base_rhs - expr.const}
+        new_rhs = base_rhs - expr.const
+        if self.is_assigned:
+            self._check_rhs(new_rhs)
+        fields = self._fields() | {"rhs": new_rhs}
         store = _sparse_if(expr.reset_const()._store, self._lhs.is_sparse, reason)
         self._rebind(store, fields)
         self._coef_dirty = True
@@ -922,7 +938,9 @@ class Constraint:
             if residual.nterm != 0:
                 self._assign_lhs(self.lhs - residual, rhs=expr.const)
             else:
-                self._rhs = _on_grid(expr.const, self._grid_template(), "rhs")
+                new_rhs = _on_grid(expr.const, self._grid_template(), "rhs")
+                self._check_rhs(new_rhs, user=constraint is None)
+                self._rhs = new_rhs
 
         if coeffs is not None or variables is not None:
             self._assign_terms(coeffs, variables)
@@ -1031,6 +1049,7 @@ class Constraint:
         """Mask out rows where all variables are missing (-1)."""
         has_terms = self._lhs._store.dataarray(self._lhs._store.has_terms(), "labels")
         self._labels = self.labels.where(has_terms, -1)
+        self.model.constraints._invalidate_label_position_index()
         return self
 
     def sanitize_infinities(self) -> Constraint:
@@ -1039,6 +1058,7 @@ class Constraint:
             (self.sign == GREATER_EQUAL) & (self.rhs == -np.inf)
         )
         self._labels = self.labels.where(~valid_infinity_values, -1)
+        self.model.constraints._invalidate_label_position_index()
         return self
 
     def to_dense(self) -> Constraint:
@@ -1319,15 +1339,15 @@ class Constraint:
         for indexers in slice_indexers(sizes, slice_size, dims):
             yield self._isel(indexers) if indexers else self
 
-    assign = conwrap(assign_fields)
+    assign = conwrap(assign_fields, name="assign")
     assign_attrs = conwrap(Dataset.assign_attrs)
-    assign_coords = conwrap(assign_flat_coords)
+    assign_coords = conwrap(assign_flat_coords, name="assign_coords", sparse=True)
     broadcast_like = conwrap(Dataset.broadcast_like, exclude=[TERM_DIM])
     chunk = conwrap(Dataset.chunk)
     drop_sel = conwrap(Dataset.drop_sel)
     drop_isel = conwrap(Dataset.drop_isel)
     expand_dims = conwrap(Dataset.expand_dims)
-    sel = skip_full_indexers(conwrap(Dataset.sel))
+    sel = skip_full_indexers(conwrap(Dataset.sel, sparse=True))
 
     def _shallow_copy(self) -> Constraint:
         """A new, unregistered Constraint sharing this one's arrays."""
@@ -1336,15 +1356,15 @@ class Constraint:
         obj._coef_dirty = False
         return obj
 
-    isel = conwrap(Dataset.isel)
-    shift = conwrap(Dataset.shift)
+    isel = conwrap(Dataset.isel, sparse=True)
+    shift = conwrap(Dataset.shift, sparse=True)
     swap_dims = conwrap(Dataset.swap_dims)
     set_index = conwrap(Dataset.set_index)
-    reindex = conwrap(Dataset.reindex, fill_value=FILL_VALUE)
+    reindex = conwrap(Dataset.reindex, sparse=True, fill_value=FILL_VALUE)
     reindex_like = conwrap(Dataset.reindex_like, fill_value=FILL_VALUE)
-    rename = conwrap(Dataset.rename)
+    rename = conwrap(Dataset.rename, sparse=True)
     rename_dims = conwrap(Dataset.rename_dims)
-    roll = conwrap(Dataset.roll)
+    roll = conwrap(Dataset.roll, sparse=True)
     stack = conwrap(Dataset.stack)
     unstack = conwrap(Dataset.unstack)
 
@@ -1521,6 +1541,26 @@ class Constraints(LabelContainer[Constraint]):
         """
         for con in self.data.values():
             con.sanitize_infinities()
+
+    @contextmanager
+    def infinities_masked(self) -> Iterator[None]:
+        """
+        Mask the rows with an invalid infinite RHS for the duration of the block.
+
+        Rows ``<= inf`` and ``>= -inf`` hold for any value and are left out of
+        what the solver sees, as with :meth:`sanitize_infinities`. On exit each
+        constraint gets its labels back, so the model is unchanged and a later
+        finite RHS on such a row reaches the next solve.
+        """
+        saved = {name: con._labels for name, con in self.data.items()}
+        self.sanitize_infinities()
+        try:
+            yield
+        finally:
+            for name, labels in saved.items():
+                if name in self.data:
+                    self.data[name]._labels = labels
+            self._invalidate_label_position_index()
 
     def format_labels(
         self, values: Sequence[int], display_max_terms: int | None = None

@@ -38,7 +38,7 @@ def objwrap(
         for k, v in new_default_kwargs.items():
             kwargs.setdefault(k, v)
         return obj.__class__(
-            method(obj.expression, *default_args, *args, **kwargs),
+            method(obj.expression._fallback(None), *default_args, *args, **kwargs),
             obj.model,
             obj.sense,
             obj.scaling,

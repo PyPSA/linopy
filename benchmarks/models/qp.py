@@ -25,6 +25,7 @@ import linopy
 from benchmarks.registry import (
     DEFAULT_PHASES,
     BenchSpec,
+    new_model,
     register,
 )
 
@@ -36,7 +37,7 @@ def build_qp(n_assets: int) -> linopy.Model:
     q = rng.uniform(0.5, 2.0, size=n_assets)
     r = rng.uniform(0.05, 0.15, size=n_assets)
 
-    m = linopy.Model()
+    m = new_model()
     x = m.add_variables(
         lower=0,
         upper=0.3,

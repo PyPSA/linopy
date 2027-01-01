@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -15,6 +16,7 @@ import xarray as xr
 
 pytest.importorskip("mathspec")
 
+from arrow_helpers import ArrowStream  # noqa: E402
 from spec_helpers import table, with_  # noqa: E402
 
 from linopy.spec import SpecDataError  # noqa: E402
@@ -27,7 +29,6 @@ SPEC: dict[str, Any] = {
         "t": {"dtype": "int", "ordered": True},
         "g": {"dtype": "str"},
     },
-    "relations": {"grp": {"key": "f", "values": "g", "missing": "absent"}},
     "parameters": {
         "cost": {"dims": ["f"], "missing": "absent"},
         "cap": {"dims": ["f", "t"], "missing": "absent"},
@@ -43,7 +44,7 @@ SPEC: dict[str, Any] = {
         }
     },
     "constraints": {
-        "k": {"dims": ["g", "t"], "expression": "sum(x, over=f, by=grp[g]) <= 10"},
+        "k": {"dims": ["t"], "expression": "sum(x, over=f) <= 10"},
         "s": {
             "dims": ["f", "t"],
             "expression": "shift(x, along=t, offset=lead, edge=0) >= 0",
@@ -62,7 +63,6 @@ CAP = xr.DataArray(np.arange(9.0).reshape(3, 3), coords={"f": F, "t": T}, name="
 COST = pd.Series([1.0, 2.0, 3.0], index=F)
 CAP_TABLE = table(CAP.to_series(), "cap")
 COST_TABLE = table(COST, "cost")
-GRP_TABLE = pd.DataFrame({"f": F, "g": ["n", "e", "n"]})
 
 DUP_ROWS = pd.DataFrame({"f": ["a", "a", "b"], "cost": [1.0, 9.0, 2.0]})
 DEEP_INDEX = pd.MultiIndex.from_tuples([("a", 0), ("b", 0)], names=["f", "k"])
@@ -100,12 +100,11 @@ def good() -> dict[str, Any]:
         "flag": pd.DataFrame({"f": F, "flag": [True, False, True]}),
         "rate": 0.5,
         "lead": pd.DataFrame({"f": F, "lead": [1, 0, 1]}),
-        "grp": GRP_TABLE,
     }
 
 
 def filled(attached: Attached, name: str) -> xr.DataArray:
-    return fill(attached.program, name, attached.read(name))
+    return fill(attached.program, name, attached.read(name), attached.tables)
 
 
 def read_all(
@@ -123,6 +122,7 @@ CAP_SHAPES = {
     "table-dims-reordered": table(CAP.transpose("t", "f").to_series(), "cap"),
     "table-unnamed-index": CAP_TABLE.set_axis(range(10, 19)),
     "polars-table": polars(CAP_TABLE),
+    "arrow-table": ArrowStream(polars(CAP_TABLE)),
 }
 
 
@@ -141,6 +141,8 @@ COST_SHAPES = {
     "whole-numbers": table(COST.astype(int), "cost"),
     "polars-table": polars(COST_TABLE),
     "polars-whole-numbers": polars(table(COST.astype(int), "cost")),
+    "arrow-table": ArrowStream(polars(COST_TABLE)),
+    "polars-decimal": polars(COST_TABLE).cast({"cost": pl.Decimal(10, 2)}),
 }
 
 
@@ -168,6 +170,9 @@ DIMENSION_SHAPES = {
     "ndarray": F.to_numpy(),
     "series": pd.Series(F),
     "polars-series": pl.Series("f", list(F)),
+    "pandas-table": pd.DataFrame({"f": F}),
+    "polars-table": pl.DataFrame({"f": list(F)}),
+    "arrow-table": ArrowStream(pl.DataFrame({"f": list(F)})),
 }
 
 
@@ -179,6 +184,20 @@ def test_dimension_shapes_keep_source_order(
     assert coords["f"].tolist() == ["b", "a", "c"]
     assert coords["f"].name == "f"
     assert list(coords) == ["f", "g", "t"]
+
+
+@pytest.mark.parametrize("wrap", [ArrowStream, lambda f: f], ids=["arrow", "polars"])
+def test_an_empty_dimension_reads_an_empty_table(wrap: Callable[[Any], Any]) -> None:
+    spec = {
+        "dimensions": {"e": {}, "c": {}},
+        "mappings": {"c": {"e": {"dim": "e", "missing": "absent"}}},
+    }
+    empty = pl.Series([], dtype=pl.String)
+    labels = wrap(pl.DataFrame({"c": empty}))
+    rows = wrap(pl.DataFrame({"c": empty, "e": empty}))
+    attached = attach(lower(spec), {"e": ["a"], "c": labels, "c.e": rows})
+    assert attached.coords["c"].empty
+    assert attached.tables["c"].column("e").size == 0
 
 
 def test_a_table_column_gives_a_dimension_through_unique(
@@ -215,45 +234,76 @@ def test_dimension_sources_beyond_sequences(
     xr.testing.assert_equal(filled(attached, "cap"), CAP.sel({dim: expected}))
 
 
-def test_relation_is_padded_onto_the_dimension(
-    program: Any, good: dict[str, Any]
-) -> None:
-    grp = pd.DataFrame({"f": ["a"], "g": ["n"]})
-    column = attach(program, {**good, "grp": grp}).relations["grp"].column("g")
-    assert column.dims == ("f",)
-    assert column.sel(f="a").item() == "n"
-    assert pd.isna(column.sel(f=["b", "c"])).all()
+G = ["w", "s", "h"]
+G_TABLE = pd.DataFrame({"g": G, "b": ["n", "e", "n"]})
+MAPPING_SPEC: dict[str, Any] = {
+    "dimensions": {"g": {}, "b": {"dtype": "str"}},
+    "mappings": {"g": {"b": {"dim": "b"}}},
+    "parameters": {"p_max": {"dims": ["g"]}},
+    "variables": {"x": {"dims": ["g"], "bounds": {"lower": 0, "upper": "p_max"}}},
+    "constraints": {
+        "k": {"dims": ["b"], "expression": "sum(x, over=g, by=g[b]) <= 10"}
+    },
+    "objective": {"sense": "maximize", "expression": "sum(x)"},
+}
+MAPPING_GOOD: dict[str, Any] = {
+    "p_max": pd.DataFrame({"g": G, "p_max": [5.0, 5.0, 5.0]}),
+    "g": G,
+    "g.b": G_TABLE,
+    "b": ["n", "e"],
+}
+PARTIAL_SPEC = with_(
+    MAPPING_SPEC, mappings={"g": {"b": {"dim": "b", "missing": "absent"}}}
+)
 
 
-RELATION_SHAPES = {
-    "table": GRP_TABLE,
-    "table-columns-reordered": pd.DataFrame(
-        {"g": ["e", "n", "n"], "f": ["a", "b", "c"]}
-    ),
-    "table-unnamed-index": GRP_TABLE.set_axis([7, 3, 5]),
-    "polars-table": polars(GRP_TABLE),
+def mapping(program: Any, rows: Any) -> xr.DataArray:
+    """The mapping 'b' of the dimension 'g' as *rows* gives it."""
+    return attach(program, {**MAPPING_GOOD, "g.b": rows}).tables["g"].column("b")
+
+
+@pytest.mark.parametrize("missing", ["absent", "refused"])
+def test_a_label_without_a_row_reads_as_its_missing_says(missing: str) -> None:
+    """A label a mapping gives no label is a row left out of its source, which only ``missing: absent`` admits."""
+    spec = with_(MAPPING_SPEC, mappings={"g": {"b": {"dim": "b", "missing": missing}}})
+    rows = G_TABLE.drop(index=1)
+    if missing == "refused":
+        with pytest.raises(
+            SpecDataError,
+            match=r"mapping 'g\.b' gives no label to 1 label\(s\) of 'g': g='s'",
+        ):
+            mapping(lower(spec), rows)
+        return
+    column = mapping(lower(spec), rows)
+    assert column.dims == ("g",)
+    assert column.sel(g=["w", "h"]).values.tolist() == ["n", "n"]
+    assert pd.isna(column.sel(g="s").item())
+
+
+MAPPING_SHAPES = {
+    "table": G_TABLE,
+    "table-columns-reordered": G_TABLE[["b", "g"]],
+    "table-unnamed-index": G_TABLE.set_axis([7, 3, 5]),
+    "polars-table": polars(G_TABLE),
+    "arrow-table": ArrowStream(polars(G_TABLE)),
 }
 
 
-@pytest.mark.parametrize("grp", RELATION_SHAPES.values(), ids=RELATION_SHAPES.keys())
-def test_relation_shapes_attach_alike(
-    program: Any, good: dict[str, Any], grp: Any
-) -> None:
-    got = attach(program, {**good, "grp": grp}).relations["grp"].column("g")
-    assert got.values.tolist() == ["n", "e", "n"]
+@pytest.mark.parametrize("rows", MAPPING_SHAPES.values(), ids=MAPPING_SHAPES.keys())
+def test_mapping_shapes_attach_alike(rows: Any) -> None:
+    attached = attach(lower(MAPPING_SPEC), {**MAPPING_GOOD, "g.b": rows})
+    assert attached.coords["g"].tolist() == G
+    assert attached.tables["g"].column("b").values.tolist() == ["n", "e", "n"]
 
 
 @pytest.mark.parametrize("storage", ["python", "pyarrow"])
-def test_extension_strings_attach_as_numpy_objects(
-    program: Any, good: dict[str, Any], storage: str
-) -> None:
+def test_extension_strings_attach_as_numpy_objects(storage: str) -> None:
     values = pd.array(["n", "e"], dtype=pd.StringDtype(storage))
-    grp = pd.DataFrame({"f": F[:2], "g": values})
-    got = attach(program, {**good, "grp": grp}).relations["grp"].column("g")
+    got = mapping(lower(PARTIAL_SPEC), G_TABLE.iloc[:2].assign(b=values))
     assert got.dtype == np.dtype(object)
     assert got.values[:2].tolist() == ["n", "e"]
     assert pd.isna(got.values[2])
-    assert got.sel(f=["b", "a"]).values.tolist() == ["n", "e"]
+    assert got.sel(g=["s", "w"]).values.tolist() == ["e", "n"]
 
 
 @pytest.mark.parametrize("storage", ["python", "pyarrow"])
@@ -458,17 +508,32 @@ REFUSALS = [
     pytest.param(
         {"f": ["a", "a", "b"]},
         rf"dimension 'f' lists 'a' more than once.*{UNIQUE}",
-        id="duplicate-member",
+        id="duplicate-label",
     ),
     pytest.param(
         {"f": pl.Series("f", ["b", "a", "b"])},
         r"dimension 'f' lists 'b' more than once.*maintain_order=True",
-        id="duplicate-member-in-a-polars-column",
+        id="duplicate-label-in-a-polars-column",
     ),
     pytest.param(
         {"cost": pd.DataFrame({"f": ["a", "zz"], "cost": [1.0, 2.0]})},
         r"parameter 'cost'.*'f'.*'zz'",
         id="unknown-label",
+    ),
+    pytest.param(
+        {"cost": pd.DataFrame({"f": ["a", None], "cost": [1.0, 2.0]})},
+        r"parameter 'cost' carries 1 row\(s\) with a null label in 'f': f=",
+        id="null-label",
+    ),
+    pytest.param(
+        {"cost": pl.DataFrame({"f": [None], "cost": [1.0]})},
+        r"parameter 'cost' carries 1 row\(s\) with a null label in 'f'",
+        id="null-label-of-polars-dtype-null",
+    ),
+    pytest.param(
+        {"cost": pl.DataFrame({"f": [["a"]], "cost": [1.0]})},
+        r"parameter 'cost' has label\(s\) of dtype List\(String\) in dimension 'f'",
+        id="list-label",
     ),
     pytest.param(
         {"cap": CAP.assign_coords(t=[0, 1, 9])},
@@ -585,7 +650,8 @@ REFUSALS = [
     ),
     pytest.param(
         {"cap": CAP.assign_coords(t=["0", "1", "2"])},
-        r"parameter 'cap' has 'str' label\(s\) in dimension 't'.*differ in type, not spelling",
+        r"parameter 'cap' has 'string' label\(s\) of dtype \w+ in dimension 't', and 't' holds "
+        r"'numeric' labels: '0', '1', '2' differ in type",
         id="str-labels-on-an-int-dimension",
     ),
     pytest.param(
@@ -645,6 +711,11 @@ REFUSALS = [
         id="str-for-float",
     ),
     pytest.param(
+        {"cost": pd.DataFrame({"f": F, "cost": pd.date_range("2030", periods=3)})},
+        r"(?s)'cost' is declared 'float'.*A parameter cannot declare 'datetime'",
+        id="datetime-for-float",
+    ),
+    pytest.param(
         {"f": None},
         rf"dimension 'f' has no index.*{UNIQUE}",
         id="missing-dimension",
@@ -695,74 +766,20 @@ REFUSALS = [
         id="dimension-str-for-int",
     ),
     pytest.param(
-        {"grp": None}, r"no data provided for relation 'grp'", id="missing-relation"
+        {"f": [0.5, 1.5, 2.5]},
+        r"(?s)'f' is declared 'str'.*A dimension cannot declare 'float': its dtype "
+        r"is one of 'int', 'str', 'datetime'",
+        id="dimension-float-for-str",
     ),
     pytest.param(
-        {"grp": pd.Series(["n", "e", "n"], index=F)},
-        r"relation 'grp': cannot read rows out of Series; pass a pandas or polars "
-        r"DataFrame with exactly the columns \['f', 'g'\]",
-        id="relation-series",
+        {"f": pd.DataFrame({"f": F, "g": F})},
+        r"dimension 'f' arrived as a DataFrame with the columns \['f', 'g'\]",
+        id="dimension-two-columns",
     ),
     pytest.param(
-        {"grp": {"b": "n", "a": "e", "c": "n"}},
-        r"relation 'grp': cannot read rows out of dict",
-        id="relation-dict",
-    ),
-    pytest.param(
-        {"grp": xr.DataArray(["n", "e", "n"], coords={"f": F})},
-        r"relation 'grp': cannot read rows out of DataArray",
-        id="relation-dataarray",
-    ),
-    pytest.param(
-        {"grp": ["n"]},
-        r"relation 'grp': cannot read rows out of list",
-        id="relation-shape",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": ["zz"], "g": ["n"]})},
-        r"relation 'grp' maps 'zz', which are not labels of 'f'",
-        id="relation-stray-key",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": [1], "g": ["n"]})},
-        r"relation 'grp' has 'int' label\(s\) in dimension 'f'.*differ in type",
-        id="relation-int-key-on-a-str-dimension",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": ["a"], "g": ["zz"]})},
-        r"relation 'grp' has value\(s\) that are not 'g' labels: 'zz'",
-        id="relation-stray-value",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": ["a", "a"], "g": ["n", "e"]})},
-        r"relation 'grp' maps 1 'f' label\(s\) more than once: 'a'",
-        id="relation-two-values",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": ["a", "b"], "g": [None, "n"]})},
-        r"relation 'grp' carries 1 row\(s\) with a null in 'g': f='a'",
-        id="relation-null",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"f": ["a"], "bus": ["n"]})},
-        rf"relation 'grp' arrived as a DataFrame with the columns \['f', 'bus'\], and "
-        rf"{EXACT_COLUMNS} \['f', 'g'\]",
-        id="relation-table-without-a-column",
-    ),
-    pytest.param(
-        {"grp": GRP_TABLE.assign(note="x")},
-        rf"relation 'grp'.*{EXACT_COLUMNS} \['f', 'g'\]",
-        id="relation-table-extra-column",
-    ),
-    pytest.param(
-        {"grp": polars(GRP_TABLE.assign(note="x"))},
-        rf"relation 'grp'.*{EXACT_COLUMNS} \['f', 'g'\]",
-        id="relation-polars-table-extra-column",
-    ),
-    pytest.param(
-        {"grp": pd.DataFrame({"g": ["n", "e", "n"]}, index=F)},
-        rf"relation 'grp' arrived as a DataFrame {IN_INDEX}",
-        id="relation-key-in-the-index",
+        {"f": ArrowStream(pl.Series("f", list(F)))},
+        r"index for dimension 'f': cannot read labels out of ArrowStream",
+        id="dimension-arrow-array",
     ),
 ]
 
@@ -772,6 +789,36 @@ def test_malformed_data_is_refused_naming_the_symbol(
     program: Any, good: dict[str, Any], override: dict[str, Any], match: str
 ) -> None:
     with pytest.raises(SpecDataError, match=match):
+        read_all(program, sources_from(good, override))
+
+
+@pytest.mark.parametrize(
+    ("override", "at"),
+    [
+        pytest.param(
+            {"cost": pd.DataFrame({"f": F, "cost": [1.0, np.inf, 2.0]})},
+            "f='a'",
+            id="table",
+        ),
+        pytest.param(
+            {"cost": pl.DataFrame({"f": list(F), "cost": [1.0, 2.0, -np.inf]})},
+            "f='c'",
+            id="polars-table",
+        ),
+        pytest.param(
+            {"cost": xr.DataArray([np.inf, 1.0, np.nan], coords=[F])},
+            "f='b'",
+            id="grid",
+        ),
+        pytest.param({"rate": -np.inf}, "the only row", id="scalar"),
+        pytest.param({"rate": xr.DataArray(np.inf)}, "the only row", id="0-d"),
+    ],
+)
+def test_an_infinite_value_is_refused_like_a_hole(
+    program: Any, good: dict[str, Any], override: dict[str, Any], at: str
+) -> None:
+    refusal = rf"holds 1 infinite value\(s\), inf or -inf, at {at}\..*missing: absent"
+    with pytest.raises(SpecDataError, match=refusal):
         read_all(program, sources_from(good, override))
 
 
@@ -791,22 +838,21 @@ def test_dataset_is_a_source() -> None:
         xr.testing.assert_equal(filled(from_dataset, name), filled(from_mapping, name))
 
 
-def test_a_relation_in_a_dataset_reads_as_its_value_column_over_the_key(
-    good: dict[str, Any],
-) -> None:
-    grp = xr.DataArray(np.array(["n", np.nan, "n"], dtype=object), coords={"f": F})
-    dataset = xr.Dataset({"grp": grp}, coords={"t": T, "g": ["n", "e"]})
-    from_dataset = attach(lower(SPEC), dataset).relations["grp"]
-    rows = pd.DataFrame({"f": ["b", "c"], "g": ["n", "n"]})
-    from_table = attach(lower(SPEC), {**good, "grp": rows}).relations["grp"]
-    xr.testing.assert_identical(from_dataset.column("g"), from_table.column("g"))
+def test_a_mapping_in_a_dataset_reads_off_the_coordinate_along_its_subject() -> None:
+    b = np.array(["n", np.nan, "n"], dtype=object)
+    dataset = xr.Dataset(coords={"g": G, "g.b": ("g", b), "b": ["n", "e"]})
+    from_dataset = attach(lower(PARTIAL_SPEC), dataset).tables["g"]
+    rows = {**MAPPING_GOOD, "g.b": G_TABLE.drop(index=1)}
+    from_table = attach(lower(PARTIAL_SPEC), rows)
+    xr.testing.assert_identical(
+        from_dataset.column("b"), from_table.tables["g"].column("b")
+    )
 
 
-def test_a_relation_over_another_dimension_in_a_dataset_is_refused() -> None:
-    grp = xr.DataArray(["n"], coords={"t": [0]})
-    dataset = xr.Dataset({"grp": grp}, coords={"f": F, "g": ["n", "e"]})
-    with pytest.raises(SpecDataError, match=r"relation 'grp': cannot read rows"):
-        attach(lower(SPEC), dataset)
+def test_a_dataset_without_the_coordinate_of_a_mapping_is_refused() -> None:
+    dataset = xr.Dataset(coords={"g": G, "b": ["n", "e"]})
+    with pytest.raises(SpecDataError, match=r"without the coordinate\(s\) \['g.b'\]"):
+        attach(lower(MAPPING_SPEC), dataset)
 
 
 class Unlisted(Mapping[str, Any]):
@@ -834,6 +880,14 @@ def test_sources_are_read_by_key_once_never_iterated(
     source = Unlisted(good)
     read_all(program, source)
     assert Counter(source.reads) == dict.fromkeys(good, 1)
+
+
+def test_an_arrow_table_is_read_once_however_often_its_parameter_is(
+    program: Any, good: dict[str, Any]
+) -> None:
+    attached = attach(program, {**good, "cost": ArrowStream(polars(COST_TABLE))})
+    first, second = (filled(attached, "cost") for _ in range(2))
+    xr.testing.assert_equal(first, second)
 
 
 def test_a_source_key_close_to_a_declared_name_warns(
@@ -918,72 +972,130 @@ def test_a_flag_attaches_by_its_declaration(values: list[Any], verdict: Any) -> 
         read_all(program, sources)
 
 
-RELATION_SPEC = {
-    "dimensions": {"g": {}, "b": {"dtype": "str"}},
-    "relations": {"gen_bus": {"key": "g", "values": "b", "missing": "absent"}},
-    "parameters": {"p_max": {"dims": ["g"]}},
-    "variables": {"x": {"dims": ["g"], "bounds": {"lower": 0, "upper": "p_max"}}},
-    "constraints": {
-        "k": {"dims": ["b"], "expression": "sum(x, over=g, by=gen_bus[b]) <= 10"}
-    },
-    "objective": {"sense": "maximize", "expression": "sum(x)"},
-}
-G_TWICE = ["w", "w", "s"]
-RELATION_GOOD = {
-    "p_max": pd.DataFrame({"g": ["w", "s"], "p_max": [5.0, 5.0]}),
-    "g": ["w", "s"],
-    "b": ["n", "e"],
-    "gen_bus": pd.DataFrame({"g": ["w", "s"], "b": ["n", "e"]}),
-}
+MAPPING_REFUSALS = [
+    pytest.param(
+        {"g": None, "b": None}, "dimension 'b' has no index", id="a-mapping-no-labels"
+    ),
+    pytest.param(
+        {"g": None},
+        r"dimension 'g' has no index: pass its labels under key 'g' as a pandas Index",
+        id="no-labels",
+    ),
+    pytest.param(
+        {"g.b": None},
+        r"no data provided for mapping 'g\.b': pass it under key 'g\.b' as a "
+        r"pandas or polars DataFrame with exactly the columns \['g', 'b'\]",
+        id="no-mapping-source",
+    ),
+    *(
+        pytest.param(
+            {"g.b": shape},
+            rf"mapping 'g\.b': cannot read {type(shape).__name__} as the label each "
+            rf"label of 'g' maps to; pass a pandas or polars DataFrame with exactly "
+            rf"the columns \['g', 'b'\]",
+            id=f"mapping-as-{type(shape).__name__}",
+        )
+        for shape in (
+            ["n", "e", "n"],
+            pd.Series(["n", "e", "n"], index=G),
+            dict(zip(G, "nen")),
+            xr.DataArray(["n", "e", "n"], coords={"g": G}),
+        )
+    ),
+    pytest.param(
+        {"g": G_TABLE},
+        r"dimension 'g' arrived as a table carrying the mapping\(s\) \['b'\] beside "
+        r"its labels.*as sources\['g\.b'\]: a table with the columns \['g', 'b'\]",
+        id="a-mapping-column-beside-the-labels",
+    ),
+    pytest.param(
+        {"g": polars(G_TABLE)},
+        r"dimension 'g' arrived as a table carrying the mapping\(s\) \['b'\]",
+        id="a-mapping-column-beside-the-labels-in-polars",
+    ),
+    pytest.param(
+        {"g": pd.DataFrame({"g": G, "note": "x"})},
+        rf"dimension 'g'.*{EXACT_COLUMNS} \['g'\]",
+        id="labels-with-another-column",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.assign(b=["n", "e", "zz"])},
+        r"mapping 'g\.b' maps labels to value\(s\) in 'b' that are not 'b' labels: "
+        r"'zz'",
+        id="a-stray-value",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.assign(g=["w", "s", "zz"])},
+        r"mapping 'g\.b' has label\(s\) in dimension 'g' that are not coordinates "
+        r"of it: 'zz'",
+        id="a-row-at-a-label-its-subject-lacks",
+    ),
+    pytest.param(
+        {"g.b": pd.DataFrame({"g": ["w", "w", "s", "h"], "b": ["n", "e", "e", "n"]})},
+        r"mapping 'g\.b' has more than one row for a coordinate: g='w' \(2 rows\)",
+        id="two-values-for-one-label",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.assign(b=[None, "e", "n"])},
+        r"mapping 'g\.b' carries 1 row\(s\) with no value, null or NaN: g='w'.*"
+        r"Drop those rows",
+        id="a-null-value",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.assign(g=["w", None, "h"])},
+        r"mapping 'g\.b' carries 1 row\(s\) with a null label in 'g'",
+        id="a-null-label",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.iloc[1:]},
+        r"mapping 'g\.b' gives no label to 1 label\(s\) of 'g': g='w'.*missing: "
+        r"refused.*\{g: \{b: \{dim: b, missing: absent\}\}\}",
+        id="a-label-left-out",
+    ),
+    pytest.param(
+        {"g.b": pl.DataFrame({"g": G, "b": [["n"], ["e"], ["n"]]})},
+        r"mapping 'g\.b' has label\(s\) of dtype List\(String\) in dimension 'b'",
+        id="list-label",
+    ),
+    pytest.param(
+        {"g.b": pd.DataFrame({"g": G, "bus": ["n", "e", "n"]})},
+        rf"mapping 'g\.b' arrived as a DataFrame with the columns \['g', 'bus'\], "
+        rf"and {EXACT_COLUMNS} \['g', 'b'\]",
+        id="table-without-a-mapping-column",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.assign(note="x")},
+        rf"mapping 'g\.b'.*{EXACT_COLUMNS} \['g', 'b'\]",
+        id="table-extra-column",
+    ),
+    pytest.param(
+        {"g.b": polars(G_TABLE.assign(note="x"))},
+        rf"mapping 'g\.b'.*{EXACT_COLUMNS} \['g', 'b'\]",
+        id="polars-table-extra-column",
+    ),
+    pytest.param(
+        {"g.b": G_TABLE.set_index("g")},
+        r"mapping 'g\.b' arrived as a DataFrame indexed by \['g'\].*never in its "
+        r"index",
+        id="labels-in-the-index",
+    ),
+]
 
 
-@pytest.mark.parametrize(
-    ("override", "match"),
-    [
-        pytest.param(
-            {"g": None, "b": None}, "dimension 'b' has no index", id="a-map-no-labels"
-        ),
-        pytest.param(
-            {"gen_bus": None}, "no data provided for relation", id="an-index-no-map"
-        ),
-        pytest.param(
-            {"gen_bus": pd.DataFrame({"g": ["w", "s"], "b": ["n", "zz"]})},
-            "not 'b' labels",
-            id="a-stray-value",
-        ),
-        pytest.param(
-            {"gen_bus": pd.DataFrame({"g": G_TWICE, "b": ["n", "e", "e"]})},
-            "more than once",
-            id="two-values-for-one-label",
-        ),
-        pytest.param(
-            {"gen_bus": pd.DataFrame({"g": ["w", "s"], "b": [None, "e"]})},
-            "null in 'b'",
-            id="mapping-a-label-to-nothing",
-        ),
-        pytest.param(
-            {"gen_bus": pd.DataFrame({"g": G_TWICE, "b": [None, "n", "n"]})},
-            "null in 'b'",
-            id="a-label-held-twice-with-a-null",
-        ),
-    ],
-)
-def test_a_relation_defect_is_refused(override: dict[str, Any], match: str) -> None:
-    program = lower(RELATION_SPEC)
+@pytest.mark.parametrize(("override", "match"), MAPPING_REFUSALS)
+def test_a_mapping_defect_is_refused(override: dict[str, Any], match: str) -> None:
     with pytest.raises(SpecDataError, match=match):
-        read_all(program, sources_from(RELATION_GOOD, override))
+        read_all(lower(MAPPING_SPEC), sources_from(MAPPING_GOOD, override))
 
 
-def test_a_relation_leaving_a_key_out_is_partial(good: dict[str, Any]) -> None:
-    grp = pd.DataFrame({"f": ["b", "c"], "g": ["n", "n"]})
-    column = attach(lower(SPEC), {**good, "grp": grp}).relations["grp"].column("g")
-    assert column.sel(f=["b", "c"]).values.tolist() == ["n", "n"]
-    assert pd.isna(column.sel(f="a").item())
-    refused = with_(SPEC, relations={"grp": {"key": "f", "values": "g"}})
-    with pytest.raises(
-        SpecDataError, match=r"relation 'grp' has no row for 1 'f' label"
-    ):
-        attach(lower(refused), {**good, "grp": grp})
+@pytest.mark.parametrize("missing", ["refused", "absent"])
+def test_a_mapping_without_a_source_is_refused_whatever_its_missing(
+    missing: str,
+) -> None:
+    spec = with_(MAPPING_SPEC, mappings={"g": {"b": {"dim": "b", "missing": missing}}})
+    sources = sources_from(MAPPING_GOOD, {"g.b": None})
+    with pytest.raises(SpecDataError, match=r"no data provided for mapping 'g\.b'"):
+        read_all(lower(spec), sources)
 
 
 SNAPSHOTS = pd.date_range("2025-01-01", periods=3, freq="h", name="snapshot")
@@ -1000,9 +1112,7 @@ def test_datetime_labels_given_as_text_are_a_type_mismatch() -> None:
         {"snapshot": SNAPSHOTS.astype(str), "load": [1.0, 2.0, 3.0]}
     )
     attached = attach(lower(LOAD_SPEC), {"snapshot": SNAPSHOTS, "load": from_sql})
-    with pytest.raises(
-        SpecDataError, match=r"differ in type, not spelling.*pd\.to_datetime"
-    ):
+    with pytest.raises(SpecDataError, match=r"differ in type.*pd\.to_datetime"):
         attached.read("load")
 
 
@@ -1017,10 +1127,154 @@ def test_polars_datetimes_attach_like_pandas_ones() -> None:
     xr.testing.assert_equal(filled(attach(program, from_polars), "load"), expected)
 
 
-def test_a_stray_relation_value_over_an_int_target_is_shown_as_written() -> None:
-    program = lower({**RELATION_SPEC, "dimensions": {"g": {}, "b": {"dtype": "int"}}})
-    numbered = {"b": [1, 2], "gen_bus": pd.DataFrame({"g": ["w", "s"], "b": [1, 99]})}
-    sources = sources_from(RELATION_GOOD, numbered)
+US_SNAPSHOTS = SNAPSHOTS.as_unit("us")
+NS_SNAPSHOTS = SNAPSHOTS.as_unit("ns")
+BERLIN_SNAPSHOTS = SNAPSHOTS.tz_localize("Europe/Berlin")
+FAMILY_KEYS: dict[str, tuple[str, pd.Index, pd.Series]] = {
+    "int32-on-int64": (
+        "int",
+        pd.Index([10, 20, 30]),
+        pd.Series([30, 10, 20], dtype="int32"),
+    ),
+    "object-int-on-int64": (
+        "int",
+        pd.Index([10, 20, 30]),
+        pd.Series([30, 10, 20], dtype=object),
+    ),
+    "us-on-ns": ("datetime", NS_SNAPSHOTS, pd.Series(US_SNAPSHOTS[[2, 0, 1]])),
+    "ns-on-us": ("datetime", US_SNAPSHOTS, pd.Series(NS_SNAPSHOTS[[2, 0, 1]])),
+    "utc-on-berlin": (
+        "datetime",
+        BERLIN_SNAPSHOTS,
+        pd.Series(BERLIN_SNAPSHOTS[[2, 0, 1]].tz_convert("UTC")),
+    ),
+    "categorical-on-str": (
+        "str",
+        pd.Index(["a", "b", "c"]),
+        pd.Series(pd.Categorical(list("cab"))),
+    ),
+}
+
+
+@pytest.mark.parametrize("lib", ["pandas", "polars"])
+@pytest.mark.parametrize("into", ["parameter", "mapping"])
+@pytest.mark.parametrize("case", FAMILY_KEYS)
+def test_a_table_label_of_its_dimensions_dtype_family_attaches(
+    case: str, into: str, lib: str
+) -> None:
+    dtype, index, keys = FAMILY_KEYS[case]
+    program = lower(
+        {
+            "dimensions": {"d": {"dtype": dtype}, "h": {"dtype": "str"}},
+            "mappings": {"h": {"d": {"dim": "d"}}},
+            "parameters": {"p": {"dims": ["d"]}},
+        }
+    )
+    frames = {
+        "p": pd.DataFrame({"d": keys, "p": [3.0, 1.0, 2.0]}),
+        "h.d": pd.DataFrame({"h": ["w", "u", "v"], "d": keys}),
+    }
+    convert = pl.from_pandas if lib == "polars" else (lambda f: f)
+    sources = {"d": index, "h": ["w", "u", "v"]}
+    sources |= {k: convert(f) for k, f in frames.items()}
+    attached = attach(program, sources)
+    if into == "parameter":
+        values = filled(attached, "p")
+        assert values.indexes["d"].equals(index)
+        assert values.values.tolist() == [1.0, 2.0, 3.0]
+    else:
+        column = attached.tables["h"].column("d").sel(h=["u", "v", "w"])
+        assert pd.Index(column.values).equals(index)
+
+
+DAYS = pl.Series("snapshot", [dt.date(2025, 1, 3), dt.date(2025, 1, 1)])
+
+
+@pytest.mark.parametrize("into", ["parameter", "mapping"])
+@pytest.mark.parametrize(
+    ("dtype", "labels", "want"),
+    [
+        ("datetime", DAYS.sort(), [2.0, 1.0]),
+        (
+            "int",
+            [1, 2, 3],
+            "datetime.date(2025, 1, 3), datetime.date(2025, 1, 1) differ",
+        ),
+    ],
+    ids=["datetime", "int"],
+)
+def test_polars_dates_attach_like_a_dimension_of_them(
+    dtype: str, labels: Any, want: Any, into: str
+) -> None:
+    program = lower(
+        {
+            "dimensions": {"snapshot": {"dtype": dtype}, "h": {"dtype": "str"}},
+            "mappings": {"h": {"snapshot": {"dim": "snapshot"}}},
+            "parameters": {"p": {"dims": ["snapshot"], "missing": "absent"}},
+        }
+    )
+    sources = {
+        "snapshot": labels,
+        "h": ["v", "u"],
+        "h.snapshot": pl.DataFrame({"h": ["v", "u"], "snapshot": DAYS}),
+        "p": pl.DataFrame({"snapshot": DAYS, "p": [1.0, 2.0]}),
+    }
+    read = (
+        (lambda a: filled(a, "p").values)
+        if into == "parameter"
+        else (lambda a: a.tables["h"].column("snapshot").sel(h=["u", "v"]).values)
+    )
+    if isinstance(want, str):
+        with pytest.raises(SpecDataError, match=re.escape(want)):
+            read(attach(program, sources))
+    elif into == "parameter":
+        np.testing.assert_array_equal(read(attach(program, sources)), want)
+    else:
+        assert pd.Index(read(attach(program, sources))).equals(
+            pd.DatetimeIndex(DAYS.to_list()[::-1], dtype="datetime64[ms]")
+        )
+
+
+@pytest.mark.parametrize("lib", ["pandas", "polars"])
+def test_a_table_label_finer_than_its_dimension_is_a_stray(lib: str) -> None:
+    keys = pd.Series(NS_SNAPSHOTS[[0]] + pd.Timedelta(1, "ns"))
+    load = pd.DataFrame({"snapshot": keys, "load": [1.0]})
+    frame = pl.from_pandas(load) if lib == "polars" else load
+    attached = attach(lower(LOAD_SPEC), {"snapshot": US_SNAPSHOTS, "load": frame})
+    with pytest.raises(SpecDataError, match="not coordinates of it"):
+        attached.read("load")
+
+
+@pytest.mark.parametrize("lib", ["pandas", "polars"])
+@pytest.mark.parametrize(
+    ("labels", "want"),
+    [(["a"], [1.0, np.nan]), (["a", "b"], "not coordinates of it: 'b'")],
+    ids=["label", "stray"],
+)
+def test_a_table_label_of_a_mixed_type_dimension_matches_by_value(
+    labels: list[str], want: Any, lib: str
+) -> None:
+    program = lower(
+        {
+            "dimensions": {"d": {"dtype": "str"}},
+            "parameters": {"p": {"dims": ["d"], "missing": "absent"}},
+        }
+    )
+    rows = pd.DataFrame({"d": labels, "p": [1.0] * len(labels)})
+    frame = pl.from_pandas(rows) if lib == "polars" else rows
+    mixed = pd.Index(["a", 1], dtype=object)
+    attached = attach(program, {"d": mixed, "p": frame})
+    if isinstance(want, str):
+        with pytest.raises(SpecDataError, match=want):
+            attached.read("p")
+    else:
+        np.testing.assert_array_equal(filled(attached, "p").values, want)
+
+
+def test_a_stray_mapping_value_over_an_int_target_is_shown_as_written() -> None:
+    program = lower({**MAPPING_SPEC, "dimensions": {"g": {}, "b": {"dtype": "int"}}})
+    numbered = {"b": [1, 2], "g.b": G_TABLE.assign(b=[1, 99, 2])}
+    sources = sources_from(MAPPING_GOOD, numbered)
     with pytest.raises(SpecDataError, match=r"not 'b' labels: 99\b") as error:
         read_all(program, sources)
     assert "int64" not in str(error.value)
@@ -1028,7 +1282,6 @@ def test_a_stray_relation_value_over_an_int_target_is_shown_as_written() -> None
 
 STRAY_KINDS: dict[str, tuple[str, pd.Index, Any]] = {
     "int": ("int", pd.Index([0, 1, 2]), 9),
-    "float": ("float", pd.Index([0.5, 1.5, 2.5]), 9.5),
     "datetime": (
         "datetime",
         pd.date_range("2030-01-01", periods=3),
@@ -1046,23 +1299,23 @@ def _stray_sources(
     column = pd.Series([labels[0], stray, labels[1]], dtype=labels.dtype)
     if into == "parameter":
         parameter = pd.DataFrame({"d": column, "p": [1.0, 2.0, 3.0]})
-        relation = pd.DataFrame({"h": ["u"], "d": column[:1]})
+        h = pd.DataFrame({"h": ["u", "v", "w"], "d": labels})
         message = f"not coordinates of it: {stray!r}.\n"
     else:
         parameter = pd.DataFrame({"d": labels, "p": [1.0, 2.0, 3.0]})
-        relation = pd.DataFrame({"h": ["u", "v", "w"], "d": column})
+        h = pd.DataFrame({"h": ["u", "v", "w"], "d": column})
         message = f"not 'd' labels: {stray!r}. Every"
-    return {"d": labels, "h": ["u", "v", "w"], "p": parameter, "r": relation}, message
+    return {"d": labels, "p": parameter, "h": ["u", "v", "w"], "h.d": h}, message
 
 
-@pytest.mark.parametrize("into", ["parameter", "relation"])
+@pytest.mark.parametrize("into", ["parameter", "mapping"])
 @pytest.mark.parametrize("kind", STRAY_KINDS)
 def test_a_label_outside_its_dimension_is_named(kind: str, into: str) -> None:
     dtype, labels, stray = STRAY_KINDS[kind]
     program = lower(
         {
             "dimensions": {"d": {"dtype": dtype}, "h": {"dtype": "str"}},
-            "relations": {"r": {"key": "h", "values": "d", "missing": "absent"}},
+            "mappings": {"h": {"d": {"dim": "d"}}},
             "parameters": {"p": {"dims": ["d"], "missing": "absent"}},
         }
     )
@@ -1088,5 +1341,5 @@ def test_a_table_label_equal_to_a_coordinate_in_value_only_is_refused() -> None:
     )
     rows = pd.DataFrame({"y": pd.Series([True], dtype=object), "p": [1.0]})
     attached = attach(program, {"y": pd.Index([1, 2], name="y"), "p": rows})
-    with pytest.raises(SpecDataError, match="in value but not in type: True"):
+    with pytest.raises(SpecDataError, match="True differ in type from 1, 2"):
         attached.read("p")

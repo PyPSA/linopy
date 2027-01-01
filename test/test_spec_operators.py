@@ -23,6 +23,8 @@ from spec_helpers import (  # noqa: E402
     WHERE_DATA,
     WHERE_SPEC,
     S,
+    eager,
+    mapped,
     solved,
     table,
     with_,
@@ -47,12 +49,12 @@ OPERATORS: dict[str, tuple[str, list[str], list[float]]] = {
     "shift-ahead-edge-0": ("shift(x, along=t, offset=-1, edge=0)", ["t"], [2, 4, 8, 0]),
     "shift-wrap": ("shift(x, along=t, offset=1, edge='wrap')", ["t"], [8, 1, 2, 4]),
     "shift-wrap-in-groups": (
-        "shift(x, along=t, offset=1, edge='wrap', within=season_of[s])",
+        "shift(x, along=t, offset=1, edge='wrap', within=t[s])",
         ["t"],
         [2, 1, 8, 4],
     ),
     "shift-by-group-offset": (
-        "shift(x, along=t, offset=lag, edge=0, within=season_of[s])",
+        "shift(x, along=t, offset=lag, edge=0, within=t[s])",
         ["t"],
         [0, 1, 0, 0],
     ),
@@ -63,17 +65,19 @@ OPERATORS: dict[str, tuple[str, list[str], list[float]]] = {
         [9, 3, 6, 12],
     ),
     "sum-back-in-groups": (
-        "sum_back(x, along=t, window=2, within=season_of[s])",
+        "sum_back(x, along=t, window=2, within=t[s])",
         ["t"],
         [1, 3, 4, 12],
     ),
     "sum-back-group-width": (
-        "sum_back(x, along=t, window=width, within=season_of[s])",
+        "sum_back(x, along=t, window=width, within=t[s])",
         ["t"],
         [1, 2, 4, 12],
     ),
-    "sum-by": ("sum(x, over=t, by=season_of[s])", ["s"], [3, 12]),
-    "at": ("x * at(z, by=season_of[s])", ["t"], [10, 20, 80, 160]),
+    "sum-by": ("sum(x, over=t, by=t[s])", ["s"], [3, 12]),
+    "at": ("x * at(z, by=t[s])", ["t"], [10, 20, 80, 160]),
+    "at-filled": ("x * at(z, by=t[s], missing=5)", ["t"], [10, 20, 80, 160]),
+    "at-of-a-term-filled": ("at(w, by=t[s], missing=0) + 1", ["t"], [11, 11, 21, 21]),
     "cases": ("x_state", ["t"], [100, 1, 2, 4]),
 }
 
@@ -81,15 +85,21 @@ OPERATORS: dict[str, tuple[str, list[str], list[float]]] = {
 def operator_spec() -> dict[str, Any]:
     spec: dict[str, Any] = {
         "dimensions": {"t": {"dtype": "int", "ordered": True}, "s": {"dtype": "str"}},
-        "relations": {"season_of": {"key": "t", "values": "s", "missing": "absent"}},
+        "mappings": {"t": {"s": {"dim": "s", "missing": "absent"}}},
         "parameters": {
             "v": {"dims": ["t"]},
             "z": {"dims": ["s"]},
             "lag": {"dims": ["s"], "dtype": "int"},
             "width": {"dims": ["s"], "dtype": "int"},
         },
-        "variables": {"x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}}},
-        "constraints": {"fix": {"dims": ["t"], "expression": "x == v"}},
+        "variables": {
+            "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
+            "w": {"dims": ["s"]},
+        },
+        "constraints": {
+            "fix": {"dims": ["t"], "expression": "x == v"},
+            "pin": {"dims": ["s"], "expression": "w == z"},
+        },
         "expressions": {
             "x_state": {
                 "dims": ["t"],
@@ -113,10 +123,14 @@ def operator_spec() -> dict[str, Any]:
     return spec
 
 
+def labels(data: dict[str, Any], dim: str) -> Any:
+    source = data[dim]
+    return source[dim] if isinstance(source, pd.DataFrame) else source
+
+
 OPERATOR_DATA: dict[str, Any] = {
-    "t": TT,
+    **mapped(TT, s=["a", "a", "b", "b"]),
     "s": S,
-    "season_of": pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]}),
     "v": pd.DataFrame({"t": TT, "v": V}),
     "z": pd.DataFrame({"s": S, "z": [10.0, 20.0]}),
     "lag": pd.DataFrame({"s": S, "lag": [1, 2]}),
@@ -133,7 +147,9 @@ def operators_model() -> Model:
 def test_an_operator_builds_and_folds_alike(operators_model: Model, key: str) -> None:
     _, dims, expected = OPERATORS[key]
     name = key.replace("-", "_")
-    want = xr.DataArray(expected, coords={dims[0]: OPERATOR_DATA[dims[0]]}, dims=dims)
+    want = xr.DataArray(
+        expected, coords={dims[0]: labels(OPERATOR_DATA, dims[0])}, dims=dims
+    )
     built = operators_model.solution[f"y_{name}"]
     folded = evaluate(operator_spec(), operators_model, f"probe_{name}")[
         f"probe_{name}"
@@ -155,7 +171,7 @@ def hourly_shift(offset: int, edge: str, within: str) -> dict[str, Any]:
             "t": {"dtype": "datetime", "ordered": True},
             "s": {"dtype": "str"},
         },
-        "relations": {"season_of": {"key": "t", "values": "s"}},
+        "mappings": {"t": {"s": {"dim": "s"}}},
         "parameters": {"v": {"dims": ["t"]}},
         "variables": {
             "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
@@ -183,11 +199,10 @@ def pandas_shift(
 def test_a_shift_on_a_datetime_axis_matches_a_pandas_shift(
     offset: int, edge: str, grouped: bool
 ) -> None:
-    within = ", within=season_of[s]" if grouped else ""
+    within = ", within=t[s]" if grouped else ""
     sources = {
-        "t": HOURS,
+        **mapped(HOURS, s=HOURLY.s),
         "s": ["a", "b", "c"],
-        "season_of": HOURLY.s.rename_axis("t").reset_index(),
         "v": HOURLY.v.rename_axis("t").reset_index(),
     }
     m = solved(hourly_shift(offset, edge, within), sources)
@@ -199,7 +214,7 @@ def test_a_shift_on_a_datetime_axis_matches_a_pandas_shift(
 
 AMOUNT_SPEC: dict[str, Any] = {
     "dimensions": {"t": {"dtype": "int", "ordered": True}, "g": {"dtype": "int"}},
-    "relations": {"grp": {"key": "t", "values": "g", "missing": "absent"}},
+    "mappings": {"t": {"g": {"dim": "g", "missing": "absent"}}},
     "parameters": {"v": {"dims": ["t"]}, "lag": {"dims": ["g"], "dtype": "int"}},
     "variables": {
         "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 100}},
@@ -209,7 +224,7 @@ AMOUNT_SPEC: dict[str, Any] = {
         "fix": {"dims": ["t"], "expression": "x == v"},
         "link": {
             "dims": ["t"],
-            "expression": "y == shift(x, along=t, offset=lag, edge=0, within=grp[g])",
+            "expression": "y == shift(x, along=t, offset=lag, edge=0, within=t[g])",
         },
     },
     "objective": {"sense": "minimize", "expression": "sum(x)"},
@@ -227,9 +242,8 @@ def test_a_missing_shift_amount_is_refused_where_a_live_row_reads_it(
     t = pd.Index([0, 1, 2], name="t")
     g = pd.Index([0, 1], name="g")
     data = {
-        "t": t,
+        **mapped(t, g=[0, 0, 1]),
         "g": g,
-        "grp": pd.DataFrame({"t": t, "g": [0, 0, 1]}),
         "v": pd.DataFrame({"t": t, "v": [0.0, 4.0, 5.0]}),
         "lag": pd.DataFrame({"g": g[:1], "lag": [1]}),
     }
@@ -249,13 +263,9 @@ def test_a_missing_shift_amount_is_refused_where_a_live_row_reads_it(
         ]
 
 
-@pytest.mark.parametrize(
-    "within", ["", ", within=season_of[s]"], ids=["axis", "groups"]
-)
+@pytest.mark.parametrize("within", ["", ", within=t[s]"], ids=["axis", "groups"])
 @pytest.mark.parametrize("edge", ["edge=0", "edge='wrap'"])
-def test_an_absent_entity_offset_shifts_to_no_row(
-    backend: Model, edge: str, within: str
-) -> None:
+def test_an_absent_entity_offset_shifts_to_no_row(edge: str, within: str) -> None:
     e = pd.Index(["a", "b"], name="e")
     shifted = f"shift(x, along=t, offset=lag, {edge}{within})"
     spec = {
@@ -264,19 +274,18 @@ def test_an_absent_entity_offset_shifts_to_no_row(
             "s": {"dtype": "str"},
             "e": {"dtype": "str"},
         },
-        "relations": {"season_of": {"key": "t", "values": "s"}},
+        "mappings": {"t": {"s": {"dim": "s"}}},
         "parameters": {"lag": {"dims": ["e"], "dtype": "int", "missing": "absent"}},
         "variables": {"x": {"dims": ["t", "e"]}},
         "constraints": {"c": {"dims": ["t", "e"], "expression": f"x + {shifted} >= 0"}},
     }
     data = {
-        "t": TT,
+        **mapped(TT, s=["a", "a", "b", "b"]),
         "s": S,
         "e": e,
-        "season_of": pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]}),
         "lag": pd.DataFrame({"e": ["a"], "lag": [1]}),
     }
-    m = Model.from_spec(spec, data, sparse=backend.sparse)
+    m = Model.from_spec(spec, data)
     live = m.constraints["c"].labels != -1
     assert live.sum("t").values.tolist() == [4, 0]
 
@@ -327,9 +336,9 @@ def test_a_trailing_sum_wider_than_its_axis_wraps_onto_the_whole_axis() -> None:
         ),
         pytest.param(
             "sum-back-in-groups",
-            {"season_of": pd.DataFrame({"t": TT[:3], "s": list("aab")})},
+            {**mapped(TT, s=["a", "a", "b", None])},
             [1, 1, 0, np.nan],
-            id="member-in-no-group-keeps-no-row",
+            id="label-in-no-group-keeps-no-row",
         ),
         pytest.param(
             "sum-back-group-width",
@@ -371,15 +380,13 @@ def test_a_defined_window_of_absent_terms_sums_to_zero_like_sum(
 
 GROUPED_SPEC: dict[str, Any] = {
     "dimensions": {"generator": {}, "bus": {"dtype": "str"}},
-    "relations": {
-        "gen_bus": {"key": "generator", "values": "bus", "missing": "absent"}
-    },
+    "mappings": {"generator": {"bus": {"dim": "bus", "missing": "absent"}}},
     "parameters": {"capacity": {"dims": ["generator"]}},
     "variables": {"imports": {"dims": ["bus"], "bounds": {"lower": 0, "upper": 100}}},
     "constraints": {
         "import_limit": {
             "dims": ["bus"],
-            "expression": "imports <= sum(capacity, over=generator, by=gen_bus[bus])",
+            "expression": "imports <= sum(capacity, over=generator, by=generator[bus])",
         }
     },
     "objective": {"sense": "maximize", "expression": "sum(imports, over=bus)"},
@@ -390,8 +397,7 @@ GENS = pd.Index(["g1", "g2"], name="generator")
 def grouped_sources(capacity: pd.Series) -> dict[str, Any]:
     return {
         "bus": ["north", "south"],
-        "generator": GENS,
-        "gen_bus": pd.DataFrame({"generator": GENS, "bus": ["north", "north"]}),
+        **mapped(GENS, bus=["north", "north"]),
         "capacity": table(capacity, "capacity"),
     }
 
@@ -402,8 +408,8 @@ def test_an_empty_group_on_the_constant_side_is_a_zero_and_not_a_gap() -> None:
     assert float(m.solution["imports"].sel(bus="south")) == pytest.approx(0.0)
 
 
-def test_a_relation_that_maps_nothing_leaves_every_group_at_the_empty_sum() -> None:
-    """Filtering to the mapped members leaves nothing, and nothing is what xarray will not group."""
+def test_a_mapping_that_gives_no_label_leaves_every_group_at_the_empty_sum() -> None:
+    """Filtering to the mapped labels leaves nothing, and nothing is what xarray will not group."""
     spec = with_(
         GROUPED_SPEC,
         variables={
@@ -412,15 +418,15 @@ def test_a_relation_that_maps_nothing_leaves_every_group_at_the_empty_sum() -> N
                 "bounds": {"lower": 0, "upper": "capacity"},
             }
         },
-        expressions={"per_bus": "sum(out, over=generator, by=gen_bus[bus])"},
+        expressions={"per_bus": "sum(out, over=generator, by=generator[bus])"},
     )
     sources = grouped_sources(pd.Series([3.0, 4.0], index=GENS))
-    sources["gen_bus"] = pd.DataFrame({"generator": [], "bus": []}, dtype=object)
+    sources.update(mapped(GENS, bus=[None, None]))
     m = solved(spec, sources)
 
     assert m.objective.value == pytest.approx(0.0)
     assert isinstance(m.expressions["per_bus"], LinearExpression)
-    assert m.expressions["per_bus"].nterm == 0
+    assert not m.expressions["per_bus"].has_terms.any()
     per_bus = evaluate(spec, m, "per_bus")["per_bus"]
     assert per_bus.indexes["bus"].tolist() == ["north", "south"]
     np.testing.assert_allclose(per_bus.values, [0.0, 0.0])
@@ -429,13 +435,13 @@ def test_a_relation_that_maps_nothing_leaves_every_group_at_the_empty_sum() -> N
 def test_a_quadratic_term_sums_by_group_and_stays_quadratic() -> None:
     spec = {
         "dimensions": GROUPED_SPEC["dimensions"],
-        "relations": GROUPED_SPEC["relations"],
+        "mappings": GROUPED_SPEC["mappings"],
         "variables": {"p": {"dims": ["generator"], "bounds": {"lower": 1, "upper": 2}}},
         "objective": {
             "sense": "minimize",
-            "expression": "sum(sum(p * p, over=generator, by=gen_bus[bus]), over=bus)",
+            "expression": "sum(sum(p * p, over=generator, by=generator[bus]), over=bus)",
         },
-        "expressions": {"per_bus": "sum(p * p, over=generator, by=gen_bus[bus])"},
+        "expressions": {"per_bus": "sum(p * p, over=generator, by=generator[bus])"},
     }
     sources = grouped_sources(pd.Series(dtype=float))
     del sources["capacity"]
@@ -453,7 +459,7 @@ def test_a_quadratic_term_sums_by_group_and_stays_quadratic() -> None:
     [({}, True), ({"where": "bus == 'south'"}, False)],
     ids=["read", "group-masked-out"],
 )
-def test_a_member_with_no_value_is_refused_where_its_group_is_read(
+def test_a_missing_row_is_refused_where_its_group_is_read(
     where: dict[str, str], refused: bool
 ) -> None:
     limit = {**GROUPED_SPEC["constraints"]["import_limit"], **where}
@@ -487,7 +493,7 @@ def test_a_sum_over_several_axes_collapses_each() -> None:
 
 SELF_MAP_SPEC: dict[str, Any] = {
     "dimensions": {"t": {"dtype": "int", "ordered": True}},
-    "relations": {"next_of": {"key": "t", "values": {"next": "t"}}},
+    "mappings": {"t": {"next": {"dim": "t"}}},
     "parameters": {"v": {"dims": ["t"]}},
     "variables": {
         "x": {"dims": ["t"], "bounds": {"lower": 0, "upper": 10}},
@@ -496,15 +502,15 @@ SELF_MAP_SPEC: dict[str, Any] = {
     },
     "constraints": {
         "fix": {"dims": ["t"], "expression": "x == v"},
-        "link": {"dims": ["t"], "expression": "y == sum(x, over=t, by=next_of[next])"},
-        "ahead": {"dims": ["t"], "expression": "a == at(x, by=next_of[next])"},
+        "link": {"dims": ["t"], "expression": "y == sum(x, over=t, by=t[next])"},
+        "ahead": {"dims": ["t"], "expression": "a == at(x, by=t[next])"},
     },
     "objective": {"sense": "minimize", "expression": "sum(y)"},
     "expressions": {
-        "terms": "sum(x, over=t, by=next_of[next])",
-        "data": "sum(v, over=t, by=next_of[next])",
-        "ahead_terms": "at(x, by=next_of[next])",
-        "ahead_data": "at(v, by=next_of[next])",
+        "terms": "sum(x, over=t, by=t[next])",
+        "data": "sum(v, over=t, by=t[next])",
+        "ahead_terms": "at(x, by=t[next])",
+        "ahead_data": "at(v, by=t[next])",
     },
 }
 
@@ -516,16 +522,15 @@ SELF_MAP_SPEC: dict[str, Any] = {
         ("a", ["ahead_terms", "ahead_data"], [2.0, 4.0, 4.0]),
     ],
 )
-def test_a_relation_into_its_own_dimension_joins_on_it(
-    backend: Model, built: str, folds: list[str], want: list[float]
+def test_a_mapping_into_its_own_dimension_joins_on_it(
+    built: str, folds: list[str], want: list[float]
 ) -> None:
     t = TT[:3]
     data = {
-        "t": t,
+        **mapped(t, next=[1, 2, 2]),
         "v": pd.DataFrame({"t": t, "v": V[:3]}),
-        "next_of": pd.DataFrame({"t": t, "next": [1, 2, 2]}),
     }
-    m = Model.from_spec(SELF_MAP_SPEC, data, sparse=backend.sparse)
+    m = Model.from_spec(SELF_MAP_SPEC, data)
     m.solve(solver_name="highs", output_flag=False)
     assert m.solution[built].values.tolist() == pytest.approx(want)
     for folded in evaluate(SELF_MAP_SPEC, m, *folds, sources=data).values():
@@ -533,41 +538,40 @@ def test_a_relation_into_its_own_dimension_joins_on_it(
 
 
 E = pd.Index(["e1", "e2", "e3"], name="e")
-RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+JOIN_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "into-another-dim": (
         with_(
             GROUPED_SPEC,
             variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
-            expressions={"summed": "sum(out, over=generator, by=gen_bus[bus])"},
+            expressions={"summed": "sum(out, over=generator, by=generator[bus])"},
         ),
         {
             **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
-            "gen_bus": pd.DataFrame({"generator": GENS, "bus": ["south", "south"]}),
+            **mapped(GENS, bus=["south", "south"]),
         },
     ),
     "into-its-own-dim": (
         {
             **SELF_MAP_SPEC,
             "constraints": {},
-            "expressions": {"summed": "sum(x, over=t, by=next_of[next])"},
+            "expressions": {"summed": "sum(x, over=t, by=t[next])"},
         },
         {
-            "t": TT,
+            **mapped(TT, next=[1, 2, 2, 0]),
             "v": pd.DataFrame({"t": TT, "v": V}),
-            "next_of": pd.DataFrame({"t": TT, "next": [1, 2, 2, 0]}),
         },
     ),
-    "beside-a-relation-that-maps-nothing": (
+    "beside-a-mapping-that-gives-no-label": (
         with_(
             GROUPED_SPEC,
             variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
             expressions={
-                "summed": "imports + sum(out, over=generator, by=gen_bus[bus])"
+                "summed": "imports + sum(out, over=generator, by=generator[bus])"
             },
         ),
         {
             **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
-            "gen_bus": pd.DataFrame({"generator": [], "bus": []}, dtype=object),
+            **mapped(GENS, bus=[None, None]),
         },
     ),
     **{
@@ -578,9 +582,7 @@ RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
                     "s": {"dtype": "str"},
                     "e": {"dtype": "str"},
                 },
-                "relations": {
-                    "season_of": {"key": "t", "values": "s", "missing": "absent"}
-                },
+                "mappings": {"t": {"s": {"dim": "s", "missing": "absent"}}},
                 "parameters": {"lag": {"dims": ["e"], "dtype": "int"}},
                 "variables": {"x": {"dims": ["t", "e"]}},
                 "expressions": {
@@ -588,48 +590,56 @@ RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
                 },
             },
             {
-                "t": TT,
+                **mapped(TT, s=["a", "a", "b", "b"]),
                 "s": S,
                 "e": E,
-                "season_of": pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]}),
                 "lag": pd.DataFrame({"e": E, "lag": [0, 1, 1]}),
             },
         )
         for name, edge in {
             "shift-by-an-entity-offset": "edge=0",
-            "shift-in-groups-by-an-entity-offset": "edge='wrap', within=season_of[s]",
+            "shift-in-groups-by-an-entity-offset": "edge='wrap', within=t[s]",
         }.items()
     },
     "at-of-a-term": (
         with_(
             GROUPED_SPEC,
             variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
-            expressions={"summed": "out + at(2 * imports, by=gen_bus[bus])"},
+            expressions={"summed": "out + at(2 * imports, by=generator[bus])"},
         ),
         grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+    ),
+    "at-of-a-term-filled": (
+        with_(
+            GROUPED_SPEC,
+            variables={"out": {"dims": ["generator"], "bounds": {"lower": 0}}},
+            expressions={
+                "summed": "out + at(2 * imports, by=generator[bus], missing=0)"
+            },
+        ),
+        {
+            **grouped_sources(pd.Series([3.0, 4.0], index=GENS)),
+            **mapped(GENS, bus=["south", None]),
+        },
     ),
     "at-along-its-own-key": (
         {
             "dimensions": {
                 "t": {"dtype": "int", "ordered": True},
                 "e": {"dtype": "str"},
+                "source_of": {"over": ["e", "t"], "missing": "absent"},
             },
-            "relations": {
-                "source_of": {
-                    "key": ["e", "t"],
-                    "values": {"source": "t"},
-                    "missing": "absent",
-                }
-            },
+            "mappings": {"source_of": {"source": {"dim": "t"}}},
             "variables": {"x": {"dims": ["e", "t"]}},
             "expressions": {
-                "summed": "at(shift(2 * x, along=t, offset=1), by=source_of[source])"
+                "summed": "at(shift(2 * x, along=t, offset=1), by=source_of[e, source])"
             },
         },
         {
             "t": TT,
             "e": E,
-            "source_of": pd.DataFrame(
+            "source_of": pd.DataFrame({"e": ["e1", "e1", "e3"], "t": [1, 3, 0]}),
+            "source_of.source": pd.DataFrame(
                 {"e": ["e1", "e1", "e3"], "t": [1, 3, 0], "source": [0, 2, 3]}
             ),
         },
@@ -663,23 +673,19 @@ RELATION_SUMS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
 }
 
 
-@pytest.mark.parametrize(
-    ("spec", "data"), RELATION_SUMS.values(), ids=list(RELATION_SUMS)
-)
-def test_a_relation_sum_keeps_the_backing_and_matches_dense(
-    backend: Model, spec: dict[str, Any], data: dict[str, Any]
+@pytest.mark.parametrize(("spec", "data"), JOIN_SUMS.values(), ids=list(JOIN_SUMS))
+def test_a_join_keeps_the_backing_and_matches_the_eager_path(
+    spec: dict[str, Any], data: dict[str, Any]
 ) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", PerformanceWarning)
-        m = Model.from_spec(spec, data, sparse=backend.sparse)
+        m = Model.from_spec(spec, data)
     summed = m.expressions["summed"]
-    assert summed.is_sparse == backend.sparse
-    assert_linequal(summed, Model.from_spec(spec, data).expressions["summed"])
+    assert summed.is_sparse
+    assert_linequal(summed, eager(spec, data).expressions["summed"])
 
 
-def test_a_rhs_over_a_dimension_the_term_lacks_keeps_the_backing(
-    backend: Model,
-) -> None:
+def test_a_rhs_over_a_dimension_the_term_lacks_keeps_the_backing() -> None:
     """A sparse term met a rhs over another dimension by densifying."""
     spec = {
         "dimensions": {"t": {"dtype": "int", "ordered": True}, "e": {"dtype": "str"}},
@@ -691,35 +697,48 @@ def test_a_rhs_over_a_dimension_the_term_lacks_keeps_the_backing(
     data = {"t": TT, "e": E, "cap": cap}
     with warnings.catch_warnings():
         warnings.simplefilter("error", PerformanceWarning)
-        m = Model.from_spec(spec, data, sparse=backend.sparse)
+        m = Model.from_spec(spec, data)
     limit = m.constraints["limit"]
-    assert limit.lhs.is_sparse == backend.sparse
-    assert_conequal(limit, Model.from_spec(spec, data).constraints["limit"])
+    assert limit.lhs.is_sparse
+    assert_conequal(limit, eager(spec, data).constraints["limit"])
 
 
 # ---------------------------------------------------------------------------
-# relations of several columns: bare, multi-key and multi-value
+# tables of several columns: two mappings, a flat view and its unnamed member
 # ---------------------------------------------------------------------------
 
 K = pd.Index(["p", "q"], name="k")
-RELATIONS: dict[str, dict[str, Any]] = {
-    "cover": {"key": {"start": "t", "covered": "t"}, "missing": "absent"},
-    "ends": {"key": "t", "values": {"from": "s", "to": "s"}},
-    "slot": {"key": "t", "values": ["s", "k"]},
-    "zone_of": {"key": ["t", "k"], "values": "s"},
+TABLES: dict[str, Any] = {
+    "dimensions": {
+        "t": {"dtype": "int", "ordered": True},
+        "s": {"dtype": "str"},
+        "k": {"dtype": "str"},
+        "start": {"alias": "t"},
+        "cover": {"over": ["start", "t"], "missing": "absent"},
+        "zone_of": {"over": ["k", "t"], "missing": "refused"},
+    },
+    "mappings": {
+        "t": {
+            "from": {"dim": "s"},
+            "to": {"dim": "s"},
+            "s": {"dim": "s"},
+            "k": {"dim": "k"},
+        },
+        "zone_of": {"s": {"dim": "s"}},
+    },
 }
-RELATION_DATA: dict[str, Any] = {
-    "t": TT,
+TABLE_DATA: dict[str, Any] = {
+    **mapped(
+        TT,
+        **{"from": ["a", "b", "a", "b"], "to": ["b", "a", "a", "b"]},
+        s=["a", "a", "b", "a"],
+        k=["p", "q", "p", "p"],
+    ),
     "s": S,
     "k": K,
-    "cover": pd.DataFrame({"start": [0, 0, 1, 1, 2, 3], "covered": [0, 1, 1, 2, 2, 3]}),
-    "ends": pd.DataFrame(
-        {"t": TT, "from": ["a", "b", "a", "b"], "to": ["b", "a", "a", "b"]}
-    ),
-    "slot": pd.DataFrame(
-        {"t": TT, "s": ["a", "a", "b", "a"], "k": ["p", "q", "p", "p"]}
-    ),
-    "zone_of": table(
+    "cover": pd.DataFrame({"start": [0, 0, 1, 1, 2, 3], "t": [0, 1, 1, 2, 2, 3]}),
+    "zone_of": pd.MultiIndex.from_product([K, TT]).swaplevel().to_frame(index=False),
+    "zone_of.s": table(
         pd.Series(
             list("aabbbbaa"), index=pd.MultiIndex.from_product([K, TT]).swaplevel()
         ),
@@ -731,34 +750,34 @@ RELATION_DATA: dict[str, Any] = {
     "zk": xr.DataArray([[1.0, 2.0], [3.0, 4.0]], coords=[S, K]),
 }
 JOINS: dict[str, tuple[str, list[str], list[Any]]] = {
-    "sum-through-a-bare-relation": (
-        "sum(x, over=start, by=cover[covered])",
+    "sum-through-a-flat-view-onto-a-member": (
+        "sum(at(x, by=start[t]), over=start, by=cover[t])",
         ["t"],
         [1, 3, 6, 8],
     ),
-    "at-one-of-two-columns": ("x * at(z, by=ends[to])", ["t"], [20, 20, 40, 160]),
-    "sum-by-one-of-two-columns": ("sum(x, over=t, by=ends[to])", ["s"], [6, 9]),
+    "at-one-of-two-mappings": ("x * at(z, by=t[to])", ["t"], [20, 20, 40, 160]),
+    "sum-by-one-of-two-mappings": ("sum(x, over=t, by=t[to])", ["s"], [6, 9]),
     "at-a-variable-from-both-ends": (
-        "at(u, by=ends[from]) - at(u, by=ends[to])",
+        "at(u, by=t[from]) - at(u, by=t[to])",
         ["t"],
         [-10, 10, 0, 0],
     ),
-    "sum-by-a-column-list": (
-        "sum(x, over=t, by=slot[s, k])",
+    "sum-by-a-mapping-list": (
+        "sum(x, over=t, by=t[s, k])",
         ["s", "k"],
         [[9, 2], [4, 0]],
     ),
-    "sum-keeping-a-key-column": (
+    "sum-keeping-an-unnamed-member": (
         "sum(x * w, over=t, by=zone_of[s])",
         ["s", "k"],
         [[3, 24], [12, 6]],
     ),
-    "at-adding-a-key-column": (
-        "x * at(z, by=zone_of[s])",
+    "at-adding-a-member": (
+        "x * at(at(z, by=zone_of[s]), by=zone_of[k, t])",
         ["t", "k"],
         [[10, 20], [20, 40], [80, 40], [160, 80]],
     ),
-    "at-joining-on-a-key-column": (
+    "at-joining-on-a-member": (
         "x * at(zk, by=zone_of[s])",
         ["t", "k"],
         [[1, 4], [2, 8], [12, 8], [24, 16]],
@@ -766,14 +785,9 @@ JOINS: dict[str, tuple[str, list[str], list[Any]]] = {
 }
 
 
-def relations_spec() -> dict[str, Any]:
+def tables_spec() -> dict[str, Any]:
     spec: dict[str, Any] = {
-        "dimensions": {
-            "t": {"dtype": "int", "ordered": True},
-            "s": {"dtype": "str"},
-            "k": {"dtype": "str"},
-        },
-        "relations": RELATIONS,
+        **TABLES,
         "parameters": {
             "v": {"dims": ["t"]},
             "z": {"dims": ["s"]},
@@ -806,22 +820,22 @@ def relations_spec() -> dict[str, Any]:
 
 
 @pytest.fixture(scope="module")
-def relations_model() -> Model:
-    return solved(relations_spec(), RELATION_DATA, store=False)
+def tables_model() -> Model:
+    return solved(tables_spec(), TABLE_DATA, store=False)
 
 
 @pytest.mark.parametrize("key", JOINS)
 def test_a_join_through_several_columns_builds_and_folds_alike(
-    relations_model: Model, key: str
+    tables_model: Model, key: str
 ) -> None:
     _, dims, expected = JOINS[key]
     name = key.replace("-", "_")
-    coords = {d: RELATION_DATA[d] for d in dims}
+    coords = {d: labels(TABLE_DATA, d) for d in dims}
     want = xr.DataArray(np.asarray(expected, dtype=float), coords=coords, dims=dims)
     want = want.transpose(*sorted(dims))
-    built = relations_model.solution[f"y_{name}"]
+    built = tables_model.solution[f"y_{name}"]
     probe = f"probe_{name}"
-    folded = evaluate(relations_spec(), relations_model, probe, sources=RELATION_DATA)
+    folded = evaluate(tables_spec(), tables_model, probe, sources=TABLE_DATA)
     xr.testing.assert_allclose(built, want.rename(f"y_{name}"))
     xr.testing.assert_allclose(folded[probe], want.rename(probe))
 
@@ -829,85 +843,71 @@ def test_a_join_through_several_columns_builds_and_folds_alike(
 @pytest.mark.parametrize(
     ("predicate", "labels"),
     [
-        ("ends[to] == 'a'", [1, 2]),
-        ("ends[from] != ends[to]", [0, 1]),
+        ("t[to] == 'a'", [1, 2]),
+        ("t[from] != t[to]", [0, 1]),
     ],
 )
 def test_a_where_reads_one_column_of_several(predicate: str, labels: list[int]) -> None:
     spec = with_(
-        relations_spec(),
+        tables_spec(),
         variables={"x": {"dims": ["t"], "where": predicate, "bounds": {"lower": 0}}},
     )
-    x = Model.from_spec(spec, RELATION_DATA).variables["x"]
+    x = Model.from_spec(spec, TABLE_DATA).variables["x"]
     assert x.labels.t[(x.labels != -1).to_numpy()].values.tolist() == labels
 
 
 @pytest.mark.parametrize(
-    ("relation", "rows", "match"),
+    ("name", "rows", "match"),
     [
         pytest.param(
             "zone_of",
-            RELATION_DATA["zone_of"].iloc[:-1],
-            r"no row for 1 \('k', 't'\) label\(s\), the first at k='q', t=3",
-            id="multi-key-missing-a-tuple",
+            TABLE_DATA["zone_of"].iloc[:-1],
+            r"lists 7 of the 8 combinations of \['k', 't'\], and it declares missing: "
+            r"refused",
+            id="a-tuple-left-out-under-missing-refused",
         ),
         pytest.param(
             "cover",
-            pd.DataFrame({"start": [0, 0], "covered": [1, 1]}),
-            r"maps 1 \('covered', 'start'\) label\(s\) more than once: \(1, 0\)",
-            id="bare-row-twice",
+            pd.DataFrame({"start": [0, 0], "t": [1, 1]}),
+            r"dimension 'cover' lists \(0, 1\) more than once",
+            id="a-tuple-twice",
         ),
         pytest.param(
             "cover",
-            pd.DataFrame({"start": [0], "covered": [9]}),
-            r"maps 9, which are not labels of 't'",
-            id="bare-stray-label",
+            pd.DataFrame({"start": [0], "t": [9]}),
+            r"label\(s\) in member 't' that are not coordinates of it: 9",
+            id="a-member-label-its-dimension-lacks",
         ),
         pytest.param(
-            "ends",
+            "t.to",
             pd.DataFrame({"t": TT, "from": list("abab")}),
-            r"arrived as a DataFrame with the columns \['t', 'from'\]",
-            id="multi-value-frame-lacking-a-column",
+            r"mapping 't\.to' arrived as a DataFrame with the columns \['t', 'from'\]",
+            id="a-table-lacking-its-mapping-column",
         ),
         pytest.param(
-            "ends",
+            "t.to",
             pd.Series(list("abab"), index=TT),
-            r"cannot read rows out of Series",
-            id="multi-value-as-a-series",
+            r"mapping 't\.to': cannot read Series",
+            id="a-mapping-as-a-series",
         ),
     ],
 )
-def test_a_relation_of_several_columns_is_checked_row_by_row(
-    relation: str, rows: Any, match: str
+def test_a_table_of_several_columns_is_checked_row_by_row(
+    name: str, rows: Any, match: str
 ) -> None:
     with pytest.raises(SpecDataError, match=match):
-        Model.from_spec(relations_spec(), {**RELATION_DATA, relation: rows})
+        Model.from_spec(tables_spec(), {**TABLE_DATA, name: rows})
 
 
-@pytest.mark.parametrize("relation", ["cover", "ends", "slot", "zone_of"])
-def test_store_refuses_a_relation_no_single_array_holds(relation: str) -> None:
-    spec = {
-        "dimensions": relations_spec()["dimensions"],
-        "relations": {relation: RELATIONS[relation]},
-        "variables": {"x": {"dims": ["t"], "bounds": {"lower": 0}}},
-        "objective": {"sense": "minimize", "expression": "sum(x)"},
-    }
-    data = {d: RELATION_DATA[d] for d in ("t", "s", "k", relation)}
-    m = Model.from_spec(spec, data)
-    assert m.variables["x"].shape == (4,)
-    with pytest.raises(KeyError, match=f"no '{relation}', and store=True stores no"):
-        evaluate(spec, m)
-    with pytest.raises(
-        SpecDataError,
-        match=f"relation '{relation}' has the key column.* model.parameters",
-    ):
-        Model.from_spec(spec, data, store=True)
-
-
-def test_store_keeps_a_single_valued_relation_read_from_a_frame() -> None:
-    frame = pd.DataFrame({"t": TT, "s": ["a", "a", "b", "b"]})
-    m = Model.from_spec(WHERE_SPEC, {**WHERE_DATA, "season_of": frame}, store=True)
-    assert m.parameters["season_of"].values.tolist() == ["a", "a", "b", "b"]
+def test_every_join_folds_alike_from_the_stored_tables(tables_model: Model) -> None:
+    """``model.parameters`` holds every table: its members and mappings as coordinates along its dimension."""
+    stored = Model.from_spec(tables_spec(), TABLE_DATA, store=True)
+    stored.solve(solver_name="highs", output_flag=False)
+    assert {"t.to", "cover.start", "zone_of.s"} <= set(stored.parameters.coords)
+    from_store = evaluate(tables_spec(), stored)
+    from_sources = evaluate(tables_spec(), tables_model, sources=TABLE_DATA)
+    for name, value in from_sources.items():
+        xr.testing.assert_allclose(from_store[name], value)
 
 
 # ---------------------------------------------------------------------------
@@ -916,25 +916,30 @@ def test_store_keeps_a_single_valued_relation_read_from_a_frame() -> None:
 
 WHERE_CASES: dict[str, tuple[str, str, list[Any]]] = {
     "dimension-comparison": ("x", "t > 1", [2, 3]),
-    "relation-comparison": ("x", "season_of == 'a'", [0, 1]),
-    "relation-not-equal-skips-unmapped": ("x", "season_of != 'a'", [2]),
-    "relation-pair": ("x", "season_of != other_of", [1]),
-    "relation-defined": ("x", "season_of", [0, 1, 2]),
-    "pulled-back-skips-unmapped": (
+    "mapping-comparison": ("x", "t[s] == 'a'", [0, 1]),
+    "mapping-not-equal-skips-no-label": ("x", "t[s] != 'a'", [2]),
+    "mapping-pair": ("x", "t[s] != t[other]", [1]),
+    "mapping-defined": ("x", "t[s]", [0, 1, 2]),
+    "pulled-back-skips-no-label": (
         "x",
-        "at(s != 'a', by=season_of[s])",
+        "at(s != 'a', by=t[s])",
         [2],
     ),
     "not": ("x", "NOT (t > 1)", [0, 1]),
     "and": ("x", "t > 0 AND t < 3", [1, 2]),
     "or": ("x", "t == 0 OR t == 3", [0, 3]),
     "position": ("x", "position(t) == -1", [3]),
-    "position-in-groups": ("x", "position(t, within=season_of[s]) == 0", [0, 2]),
+    "position-in-groups": ("x", "position(t, within=t[s]) == 0", [0, 2]),
     "bool-parameter": ("x", "flag", [0]),
-    "float-parameter-present-and-finite": ("x", "cost", [0, 2]),
+    "float-parameter-present": ("x", "cost", [0, 1, 2]),
     "str-parameter": ("x", "label", [1, 2]),
     "parameter-comparison": ("x", "cost > 2", [2, 1]),
     "condition": ("x", "late", [2, 3]),
+    "count-over-a-list": (
+        "x",
+        "count(day_cost > 1 AND s != 'b' AND t < 2, over=[d, s]) == 3",
+        [0, 1],
+    ),
     "condition-in-a-conjunction": ("x", "late AND t < 3", [2]),
     "datetime-axis": ("y", "d >= '2030-01-03'", list(WHERE_DATA["d"][2:])),
 }
@@ -980,7 +985,7 @@ def test_a_where_joined_by_and_builds_only_the_rows_all_its_conditions_hold(
     ("predicate", "match"),
     [
         ("position(t) == 7", "names position 7 of 't', which has 4"),
-        ("position(t, within=season_of[s]) == 1", "shorter than that: \\['b'\\]"),
+        ("position(t, within=t[s]) == 1", "shorter than that: \\['b'\\]"),
     ],
 )
 def test_a_position_no_coordinate_holds_is_refused(predicate: str, match: str) -> None:
@@ -993,30 +998,62 @@ def test_a_position_no_coordinate_holds_is_refused(predicate: str, match: str) -
 
 
 # ---------------------------------------------------------------------------
-# edges: partial relations and an empty dimension beside a sum
+# edges: partial mappings and an empty dimension beside a sum
 # ---------------------------------------------------------------------------
 
 PARTIAL_CASES: dict[str, list[float]] = {
     "sum-by": [3.0, 4.0],
     "at": [10.0, 20.0, 80.0, np.nan],
+    "at-filled": [10.0, 20.0, 80.0, 40.0],
+    "at-of-a-term-filled": [11.0, 11.0, 21.0, 1.0],
     "shift-wrap-in-groups": [2.0, 1.0, 4.0, np.nan],
     "sum-back-in-groups": [1.0, 3.0, 4.0, np.nan],
 }
 
 
 @pytest.mark.parametrize("key", PARTIAL_CASES)
-def test_a_member_a_relation_sends_nowhere_reaches_nothing(key: str) -> None:
-    data = {**OPERATOR_DATA, "season_of": pd.DataFrame({"t": TT[:3], "s": list("aab")})}
+def test_a_label_a_mapping_gives_none_reaches_nothing(key: str) -> None:
+    data = {**OPERATOR_DATA, **mapped(TT, s=["a", "a", "b", None])}
     m = solved(operator_spec(), data)
     _, dims, _ = OPERATORS[key]
     name = key.replace("-", "_")
     folded = evaluate(operator_spec(), m, f"probe_{name}")[f"probe_{name}"]
     want = xr.DataArray(
-        PARTIAL_CASES[key], coords={dims[0]: OPERATOR_DATA[dims[0]]}, dims=dims
+        PARTIAL_CASES[key], coords={dims[0]: labels(OPERATOR_DATA, dims[0])}, dims=dims
     )
     xr.testing.assert_allclose(folded, want.rename(folded.name))
     if dims == ["t"]:
-        assert int(m.constraints[f"link_{name}"].labels.sel(t=3)) == -1
+        built = int(m.constraints[f"link_{name}"].labels.sel(t=3)) != -1
+        assert built == bool(want.sel(t=3).notnull())
+
+
+@pytest.mark.parametrize(
+    ("fill", "refused"), [("", False), (", missing=0", True)], ids=["bare", "filled"]
+)
+def test_a_lookup_that_reads_nothing_reads_a_hole_beside_it_only_when_filled(
+    fill: str, refused: bool
+) -> None:
+    """At t=3 the bare lookup is absent and takes the row with it; filled, the row stays and reads the hole of ``u``."""
+    spec = with_(
+        operator_spec(),
+        parameters={"u": {"dims": ["t"]}},
+        constraints={
+            "k": {"dims": ["t"], "expression": f"x <= u + at(z, by=t[s]{fill})"}
+        },
+    )
+    data = {
+        **OPERATOR_DATA,
+        **mapped(TT, s=["a", "a", "b", None]),
+        "u": pd.DataFrame({"t": TT[:3], "u": V[:3]}),
+    }
+    if refused:
+        with pytest.raises(
+            SpecDataError, match="constraint 'k' reads parameter 'u' at t=3, where"
+        ):
+            Model.from_spec(spec, data)
+    else:
+        built = Model.from_spec(spec, data).constraints["k"].labels != -1
+        assert built.values.tolist() == [True, True, True, False]
 
 
 def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
@@ -1030,13 +1067,8 @@ def test_a_sum_beside_an_empty_dimension_is_the_empty_sum() -> None:
     assert "cap" not in m.constraints
 
 
-def test_a_window_width_no_member_carries_is_a_window_of_nothing() -> None:
-    data = {
-        **OPERATOR_DATA,
-        "season_of": pd.DataFrame(
-            {"t": pd.Series([], dtype=int), "s": pd.Series([], dtype=object)}
-        ),
-    }
+def test_a_window_width_no_label_carries_is_a_window_of_nothing() -> None:
+    data = {**OPERATOR_DATA, **mapped(TT, s=[None] * 4)}
     m = solved(operator_spec(), data)
     folded = evaluate(operator_spec(), m, "probe_sum_back_group_width")[
         "probe_sum_back_group_width"
@@ -1048,13 +1080,11 @@ def test_a_lookup_into_an_empty_dimension_reads_nothing() -> None:
     """`at` gathered by position, and an empty target has no position 0 to stand in for a hole."""
     spec = {
         "dimensions": {"outage": {}, "line": {}, "transformer": {}},
-        "relations": {
-            "Outage_line": {"key": "outage", "values": "line", "missing": "absent"},
-            "Outage_transformer": {
-                "key": "outage",
-                "values": "transformer",
-                "missing": "absent",
-            },
+        "mappings": {
+            "outage": {
+                "line": {"dim": "line", "missing": "absent"},
+                "transformer": {"dim": "transformer", "missing": "absent"},
+            }
         },
         "variables": {"s": {"dims": ["line"]}, "t": {"dims": ["transformer"]}},
         "expressions": {
@@ -1062,23 +1092,19 @@ def test_a_lookup_into_an_empty_dimension_reads_nothing() -> None:
                 "dims": ["outage"],
                 "cases": {
                     "line": {
-                        "when": "Outage_line",
-                        "expression": "at(s, by=Outage_line[line])",
+                        "when": "outage[line]",
+                        "expression": "at(s, by=outage[line])",
                     }
                 },
-                "otherwise": "at(t, by=Outage_transformer[transformer])",
+                "otherwise": "at(t, by=outage[transformer])",
             }
         },
         "constraints": {"cap": {"dims": ["outage"], "expression": "flow <= 1"}},
     }
     sources = {
-        "outage": ["a"],
+        **mapped(pd.Index(["a"], name="outage"), line=["a"], transformer=[None]),
         "line": ["a"],
         "transformer": pd.Index([], dtype=object),
-        "Outage_line": pd.DataFrame({"outage": ["a"], "line": ["a"]}),
-        "Outage_transformer": pd.DataFrame(
-            {"outage": [], "transformer": []}, dtype=object
-        ),
     }
     m = Model.from_spec(spec, sources)
     assert int((m.constraints["cap"].labels != -1).sum()) == 1

@@ -11,7 +11,7 @@ import operator
 from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
 from functools import cached_property, reduce, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 from warnings import warn
 
 import numpy as np
@@ -606,68 +606,141 @@ def align_lines_by_delimiter(lines: list[str], delimiter: str | list[str]) -> li
     return formatted_lines
 
 
-def index_level_coords(ds: Dataset, dim: Hashable) -> list[str]:
+def split_aux_coords(
+    ds: Dataset | DataArray, dim: Hashable
+) -> tuple[list[str], list[str]]:
     """
-    Auxiliary (non-dimension) coords aligned solely to ``dim``, its levels.
+    Split the auxiliary (non-dimension) coords aligned solely to ``dim`` into
+    ``(levels, annotations)``.
+
+    They are *levels* if they jointly identify every position along ``dim``,
+    as the levels of a decomposed ``pd.MultiIndex`` do, and then label it in
+    place of its index. Otherwise they are *annotations* that merely describe
+    ``dim``, e.g. a ``week`` with repeated values along ``day``: ``dim`` keeps
+    its own labels and the annotations are shown next to them.
     """
-    return [
+    names = [
         str(name)
         for name, coord in ds.coords.items()
         if name != dim and coord.dims == (dim,)
     ]
+    if not names:
+        return [], []
+    if len(names) == 1:
+        index = pd.Index(ds.coords[names[0]].values)
+    else:
+        index = pd.MultiIndex.from_arrays([ds.coords[n].values for n in names])
+    return (names, []) if index.is_unique else ([], names)
+
+
+def index_level_coords(ds: Dataset | DataArray, dim: Hashable) -> list[str]:
+    """
+    Auxiliary coords that act as levels of ``dim``, see ``split_aux_coords``.
+    """
+    return split_aux_coords(ds, dim)[0]
+
+
+def _dim_index(ds: Dataset | DataArray, dim: Hashable) -> pd.Index:
+    """The index of ``dim``, or its positions if it has none."""
+    index = ds.indexes.get(dim)
+    return pd.RangeIndex(ds.sizes[dim]) if index is None else index
 
 
 def get_dims_with_index_levels(
     ds: Dataset, dims: Sequence[Hashable] | None = None
 ) -> list[str]:
     """
-    Get the dimensions of a Dataset with their index levels.
+    Get the dimensions of a Dataset with their auxiliary coords.
 
     A 'node' with aux level coords ['region', 'tech'] renders as
-    "dim (l0, l1)": ['time', 'node (region, tech)'].
+    "node (region, tech)", a 'day' annotated by a 'week' coord as
+    "day (aux: week)": ['time', 'node (region, tech)', 'day (aux: week)'].
     """
     if dims is None:
         dims = list(ds.dims)
-    return [
-        f"{dim} ({', '.join(levels)})"
-        if (levels := index_level_coords(ds, dim))
-        else str(dim)
-        for dim in dims
-    ]
+    names = []
+    for dim in dims:
+        levels, annotations = split_aux_coords(ds, dim)
+        if levels:
+            names.append(f"{dim} ({', '.join(levels)})")
+        elif annotations:
+            names.append(f"{dim} (aux: {', '.join(annotations)})")
+        else:
+            names.append(str(dim))
+    return names
 
 
-def label_coord(obj: Any, dims: Sequence[Hashable], index: Sequence[int]) -> dict:
+def label_coord(
+    obj: Any,
+    dims: Sequence[Hashable],
+    index: Sequence[int],
+    levels: Sequence[list[str]] | None = None,
+) -> dict:
     """
     Identifying coordinate for a single flat position, per dimension:
     several aux levels stack into a tuple, one level is its bare value.
+
+    ``levels`` may pass the per-dim ``index_level_coords`` precomputed, to
+    spare repeated lookups the uniqueness check.
     """
+    if levels is None:
+        levels = [index_level_coords(obj, dim) for dim in dims]
     coord = {}
-    for dim, i in zip(dims, index):
-        levels = index_level_coords(obj, dim)
-        if len(levels) > 1:
-            coord[dim] = tuple(obj.coords[level].values[i] for level in levels)
-        elif len(levels) == 1:
-            coord[dim] = obj.coords[levels[0]].values[i]
+    for dim, i, dim_levels in zip(dims, index, levels):
+        if len(dim_levels) > 1:
+            coord[dim] = tuple(obj.coords[level].values[i] for level in dim_levels)
+        elif len(dim_levels) == 1:
+            coord[dim] = obj.coords[dim_levels[0]].values[i]
         else:
-            coord[dim] = obj.indexes[dim][i]
+            coord[dim] = _dim_index(obj, dim)[i]
     return coord
+
+
+class _AnnotatedLabels(Sequence[str]):
+    """Row labels of a dim followed by its annotations, e.g. ``0 (week1)``."""
+
+    def __init__(self, index: pd.Index, annotations: list[np.ndarray]) -> None:
+        self._index = index
+        self._annotations = annotations
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    @overload
+    def __getitem__(self, i: int) -> str: ...
+
+    @overload
+    def __getitem__(self, i: slice) -> list[str]: ...
+
+    def __getitem__(self, i: int | slice) -> str | list[str]:
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        values = ", ".join(str(a[i]) for a in self._annotations)
+        return f"{self._index[i]} ({values})"
 
 
 def get_printout_labels(ds: Dataset, dims: Sequence[Hashable]) -> list[Any]:
     """
     Per-dim row-label sequences for a repr, indexable by dimension position —
     the vectorised sibling of ``label_coord``: aux levels zipped into tuples,
-    one level as its bare values, else the bare dimension index.
+    one level as its bare values, else the bare dimension index, followed by
+    the dim's annotating aux coords in parentheses, e.g. ``0 (week1)``.
     """
     labels: list[Any] = []
     for dim in dims:
-        levels = index_level_coords(ds, dim)
+        levels, annotations = split_aux_coords(ds, dim)
         if len(levels) > 1:
             labels.append(list(zip(*(ds[level].values for level in levels))))
         elif len(levels) == 1:
             labels.append(ds[levels[0]].values)
+        elif annotations:
+            labels.append(
+                _AnnotatedLabels(
+                    _dim_index(ds, dim), [ds[name].values for name in annotations]
+                )
+            )
         else:
-            labels.append(ds.indexes[dim])
+            labels.append(_dim_index(ds, dim))
     return labels
 
 
@@ -685,13 +758,15 @@ class LabelPositionIndex:
         where val has .labels and .range attributes.
     """
 
-    __slots__ = ("_starts", "_names", "_obj", "_built")
+    __slots__ = ("_starts", "_names", "_obj", "_built", "_levels")
 
     def __init__(self, obj: Any) -> None:
         self._obj = obj
         self._starts: np.ndarray | None = None
         self._names: list[str] | None = None
         self._built = False
+        # per-container index levels of each dim, see ``index_level_coords``
+        self._levels: dict[str, list[list[str]]] = {}
 
     def _build_index(self) -> None:
         """Build the sorted index of label ranges."""
@@ -714,6 +789,7 @@ class LabelPositionIndex:
         self._built = False
         self._starts = None
         self._names = None
+        self._levels = {}
 
     def find_single(self, value: int) -> tuple[str, dict] | tuple[None, None]:
         """Find the name and coordinates for a single label value."""
@@ -753,7 +829,11 @@ class LabelPositionIndex:
 
         labels = val.labels
         index = np.unravel_index(value - start, labels.shape)
-        coord = label_coord(labels, labels.dims, index)
+        levels = self._levels.get(name)
+        if levels is None:
+            levels = [index_level_coords(labels, dim) for dim in labels.dims]
+            self._levels[name] = levels
+        coord = label_coord(labels, labels.dims, index, levels)
         return name, coord, index
 
 

@@ -1,0 +1,24 @@
+date: 2026-12-16, linopy 1.0 rerun 2026-12-18
+cpu: Intel(R) Xeon(R) Processor @ 2.10GHz (4 cores)
+ram: 15 GB
+os: Linux 6.18.44-fc-v2641
+python: 3.13.18
+linopy 1.0: pre-release, commit db162864 (PyPSA/linopy#1246)
+cvxpy: 1.9.4
+highsbox: 1.15.1
+highspy: 1.15.1
+numpy: 2.5.5
+ortools: 9.15.6755
+pandas: 3.1.2
+polars: 1.44.2
+pulp: 4.3.1
+pyoframe: 1.9.1
+pyomo: 6.11.0
+pyoptinterface: 0.6.1
+scipy: 1.18.1
+xarray: 2026.12.0
+linopy 0.10: 0.10.1
+julia: 1.13.5
+HiGHS_jll: 1.15.1+3
+HiGHS: 1.26.1
+JuMP: 1.33.0

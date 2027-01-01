@@ -97,10 +97,24 @@ def test_a_build_frees_the_grids_it_read_when_it_returns(
     assert held < 0.25 * GRID
 
 
+SPREAD = """
+dimensions: {t: {dtype: int}, g: {}, run: {over: [t, g], missing: absent}}
+variables: {x: {dims: [run], bounds: {lower: 0, upper: 1}}}
+constraints: {k: {dims: [g], expression: "sum(at(x, by=run[t, g]), over=t) <= 1"}}
+objective: {sense: minimize, expression: "sum(x)"}
+"""
+
+
+def test_a_sum_over_a_member_of_a_spread_takes_no_grid(sparse: pd.DataFrame) -> None:
+    sources = {"t": T, "g": G, "run": sparse[["t", "g"]]}
+    used = peak(lambda: Model.from_spec(SPREAD, sources))
+    assert used < 0.25 * GRID
+
+
 BUSES = pd.Index([f"b{i}" for i in range(400)], name="b")
 JOINED = """
 dimensions: {t: {dtype: int}, g: {}, b: {}}
-relations: {gen_bus: {key: g, values: b}}
+mappings: {g: {b: {dim: b}}}
 parameters: {c: {dims: [g]}, d: {dims: [b]}}
 variables: {x: {dims: [g, t], bounds: {lower: 0, upper: 1}}}
 expressions:
@@ -115,12 +129,12 @@ objective: {sense: minimize, expression: "sum(x)"}
     [
         pytest.param(
             "{dims: [b, t], where: \"b != 'b0' and t >= 0\", "
-            'expression: "sum(rated, over=g, by=gen_bus[b]) <= 1"}',
+            'expression: "sum(rated, over=g, by=g[b]) <= 1"}',
             id="grouped-sum",
         ),
         pytest.param(
             "{dims: [g, t], where: \"g != 'g0' and t >= 0\", "
-            'expression: "x <= at(rating, by=gen_bus[b])"}',
+            'expression: "x <= at(rating, by=g[b])"}',
             id="lookup",
         ),
     ],
@@ -133,11 +147,32 @@ def test_a_join_checks_its_operand_rows_without_the_dims_it_adds(
     sources = {
         "t": t,
         "g": G,
+        "g.b": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
         "b": BUSES,
-        "gen_bus": pd.DataFrame({"g": G, "b": np.resize(BUSES, len(G))}),
         "c": pd.DataFrame({"g": G, "c": 1.0}),
         "d": pd.DataFrame({"b": BUSES, "d": 1.0}),
     }
     spec = JOINED + f"constraints: {{k: {constraint}}}\n"
     used = peak(lambda: Model.from_spec(spec, sources))
     assert used < 0.5 * len(BUSES) * len(t) * len(G)
+
+
+SUMS = """
+dimensions: {t: {dtype: int}, g: {}}
+variables: {x: {dims: [t, g], bounds: {lower: 0}}, y: {dims: [t], bounds: {lower: 0}}}
+objective: {sense: minimize, expression: "OBJECTIVE"}
+"""
+
+
+@pytest.mark.parametrize(
+    ("objective", "grids"),
+    [("sum(x) + sum(y)", 0.75), ("sum(x) + sum(x)", 4.5)],
+)
+def test_a_second_sum_merges_its_terms_without_copying_the_first(
+    objective: str, grids: float
+) -> None:
+    """Each sum's terms go to the objective as linopy adds expressions, not copied into one long term list (#1228)."""
+    sources = {"t": T, "g": G}
+    alone = peak(lambda: Model.from_spec(SUMS.replace("OBJECTIVE", "sum(x)"), sources))
+    used = peak(lambda: Model.from_spec(SUMS.replace("OBJECTIVE", objective), sources))
+    assert used < alone + grids * GRID

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,7 @@ import xarray as xr
 from _pytest.logging import LogCaptureFixture
 
 from linopy import Model
+from linopy.constants import PerformanceWarning
 from linopy.dualization import (
     _build_label_to_flat_index_lookup,
     _build_obj_coeff_lookup,
@@ -140,6 +142,20 @@ def test_dualize_empty_model() -> None:
     m_dual = dualize(m)
     assert len(m_dual.variables) == 0
     assert len(m_dual.constraints) == 0
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_dual_keeps_primal_layout(sparse: bool) -> None:
+    m = Model(sparse=sparse)
+    x = m.add_variables(lower=0, coords=[pd.RangeIndex(3, name="i")], name="x")
+    m.add_constraints(x >= 1, name="c")
+    m.add_objective(x.sum())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", PerformanceWarning)
+        m_dual = dualize(m)
+
+    assert m_dual.sparse is sparse
 
 
 def test_only_lower_bound_lifted_to_dual_variable() -> None:

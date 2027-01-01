@@ -22,6 +22,7 @@ CoordsLike: TypeAlias = (
     Sequence[Sequence | Index] | Mapping | DataArrayCoordinates | DatasetCoordinates
 )
 DimsLike: TypeAlias = str | Iterable[Hashable]
+Chunks: TypeAlias = str | int | Mapping[Hashable, str | int | tuple[int, ...] | None]
 
 ConstantLike: TypeAlias = (
     int

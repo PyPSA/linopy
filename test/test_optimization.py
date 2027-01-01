@@ -120,7 +120,7 @@ def model_anonymous_constraint() -> Model:
 
 @pytest.fixture
 def model_chunked() -> Model:
-    m = Model(chunk="auto")
+    m = Model(chunk="auto", sparse=False)
 
     x = m.add_variables(name="x")
     y = m.add_variables(name="y")

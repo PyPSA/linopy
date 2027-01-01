@@ -92,7 +92,9 @@ def _coords_to_dict(
 
     - ``xarray.Coordinates``  → kept dim entries only (auxiliary coords
       dropped).
-    - ``Mapping``             → returned as a shallow ``dict`` copy.
+    - ``Mapping``             → returned as a shallow ``dict`` copy; read as
+      ``xarray.Coordinates`` when a value is a ``(dims, values)`` tuple,
+      so auxiliary coords stay off the dims.
     - sequence-of-entries     → each entry handled per the rules below.
 
     Sequence-entry rules (``i`` is the position in ``coords``, ``dims[i]``
@@ -131,6 +133,8 @@ def _coords_to_dict(
             {d: coords[d] for d in coords.dims if d in coords}
         )
     if isinstance(coords, Mapping):
+        if any(isinstance(v, tuple) for v in coords.values()):
+            return _coords_to_dict(Coordinates(coords))
         return _reject_multiindex_coords(dict(coords))
     dim_names: list[Any] | None = None
     if dims is not None:
@@ -539,11 +543,11 @@ def _matmul_operand_to_matrix(
         has_nan = np.isnan(coo.fill_value) or np.isnan(coo.data).any()
     if has_nan:
         check_user_nan()
-    reference = Dataset(coords={d: indexes[d] for d in contracted} | dict(aux_coords))
+    reference = Dataset(coords=dict(indexes) | dict(aux_coords))
     mismatch = first_mismatched_dim(reference, other)
     if mismatch is not None:
         raise ValueError(_shared_dim_mismatch_message(*mismatch))
-    enforce_aux_conflict([reference, other])
+    enforce_aux_conflict([reference, other], contracted=contracted)
     other = other.transpose(*contracted, *new_dims)
     n_contracted = int(np.prod([len(indexes[d]) for d in contracted], dtype=np.int64))
     n_new = int(np.prod([other.sizes[d] for d in new_dims], dtype=np.int64))
@@ -680,6 +684,18 @@ def _broadcast_to_coords(
     return _order_like_coords(arr, expected)
 
 
+def _infer_numeric(da: DataArray) -> DataArray:
+    """Convert object-dtype values that are all numbers to a numeric dtype."""
+    if da.dtype != object:
+        return da
+    if not da.size:
+        return da.astype(float)
+    values = pd.Series(da.values.ravel()).infer_objects().to_numpy()
+    if values.dtype.kind not in "biuf":
+        return da
+    return da.copy(data=values.reshape(da.shape))
+
+
 @overload
 def broadcast_to_coords(
     arr: Any,
@@ -756,8 +772,8 @@ def broadcast_to_coords(
     """
     enforce_no_multiindex(arr, context=label or "The constant")
     if not strict:
-        return _broadcast_to_coords(
-            arr, coords, dims, reindex_reordered=False, **kwargs
+        return _infer_numeric(
+            _broadcast_to_coords(arr, coords, dims, reindex_reordered=False, **kwargs)
         )
 
     if label is None:
@@ -775,7 +791,7 @@ def broadcast_to_coords(
     except (ValueError, CoordinateValidationError) as err:
         raise ValueError(f"{subject} could not be aligned to coords: {err}") from err
     validate_alignment(da, coords, dims=dims, label=label)
-    return da
+    return _infer_numeric(da)
 
 
 def validate_alignment(
@@ -900,7 +916,7 @@ def align(
     for obj in objects:
         if isinstance(obj, LinearExpression | QuadraticExpression):
             finisher.append(partial(obj.__class__, model=obj.model))
-            das.append(obj.data)
+            das.append(obj._fallback("align(no sparse path)").data)
         elif isinstance(obj, Variable):
             finisher.append(
                 partial(

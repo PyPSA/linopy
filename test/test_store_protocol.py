@@ -191,6 +191,26 @@ def test_store_methods_agree(build: str, op: str) -> None:
     assert_equivalent(as_expr(dense), as_expr(sparse))
 
 
+@pytest.mark.parametrize("op", list(OPS))
+@pytest.mark.parametrize("build", list(BUILDS))
+def test_canonical_after_op(build: str, op: str) -> None:
+    derived = OPS[op](build_store(build, CSRStore).canonical())
+    assert isinstance(derived, CSRStore)
+    canonical = derived.canonical()
+    csr = canonical.csr
+    fresh = scipy.sparse.csr_array((csr.data, csr.indices, csr.indptr), shape=csr.shape)
+    assert fresh.has_canonical_format
+    assert canonical.canonical() is canonical
+    assert_equivalent(as_expr(canonical), as_expr(derived))
+
+
+@pytest.mark.parametrize("cls", STORE_CLASSES)
+@pytest.mark.parametrize("build", list(BUILDS))
+def test_prune_without_small_terms_keeps_store(build: str, cls: type[Store]) -> None:
+    store = build_store(build, cls)
+    assert store.prune() is store
+
+
 @pytest.mark.parametrize("cls", STORE_CLASSES)
 @pytest.mark.parametrize("op", list(SAME_GRID))
 @pytest.mark.parametrize("build", list(BUILDS))
@@ -263,7 +283,7 @@ CONSTS: dict[str, xr.DataArray] = {
 
 @pytest.mark.parametrize("const", list(CONSTS))
 def test_const_setter_swaps_the_store(backend: Model, const: str) -> None:
-    expr, want = grid(backend), grid(Model())
+    expr, want = grid(backend), grid(Model(sparse=False))
     with no_densify():
         expr.const = CONSTS[const]
     want.const = CONSTS[const]
@@ -274,7 +294,7 @@ def test_const_setter_swaps_the_store(backend: Model, const: str) -> None:
 
 def test_const_setter_densifies_2d_coords() -> None:
     const = OVER_AB.assign_coords(two=(("a", "b"), np.arange(6).reshape(3, 2)))
-    expr, want = grid(Model(sparse=True)), grid(Model())
+    expr, want = grid(Model(sparse=True)), grid(Model(sparse=False))
     with pytest.warns(PerformanceWarning, match=r"assignment\(const\)"):
         expr.const = const
     want.const = const
@@ -290,13 +310,15 @@ def test_const_setter_rejects_clashing_aux(backend: Model) -> None:
 
 
 def test_dense_store_grid_rejects_2d_coords() -> None:
-    expr = grid(Model()).assign_coords(two=(("a", "b"), np.arange(6).reshape(3, 2)))
+    expr = grid(Model(sparse=False)).assign_coords(
+        two=(("a", "b"), np.arange(6).reshape(3, 2))
+    )
     with pytest.raises(ValueError, match="cannot hold the coordinates"):
         DenseStore(expr.data, expr.model).grid
 
 
 def test_vars_setter_densifies_with_reason() -> None:
-    expr, dense = grid(Model(sparse=True)), grid(Model())
+    expr, dense = grid(Model(sparse=True)), grid(Model(sparse=False))
     with pytest.warns(PerformanceWarning, match=r"assignment\(vars\)"):
         expr.vars = dense.vars
     assert not expr.is_sparse

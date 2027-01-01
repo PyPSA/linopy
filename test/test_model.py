@@ -66,6 +66,16 @@ def test_model_config_defaults(sparse: bool) -> None:
     assert m.set_names_in_solver_io is False
 
 
+def test_model_is_sparse_by_default() -> None:
+    assert Model().sparse is True
+
+
+def test_model_chunk_requires_dense() -> None:
+    with pytest.raises(ValueError, match=r"Model\(sparse=False, chunk=\.\.\.\)"):
+        Model(chunk=5)
+    assert Model(sparse=False, chunk=5).chunk == 5
+
+
 @SPARSE_CONFIG
 def test_model_copy_preserves_config(sparse: bool) -> None:
     copied = Model(sparse=sparse, set_names_in_solver_io=True).copy()
@@ -266,10 +276,10 @@ def test_assert_model_equal() -> None:
     assert_model_equal(m, m)
 
 
-@pytest.fixture(scope="module")
-def copy_test_model() -> Model:
+@pytest.fixture(scope="module", params=[False, True], ids=["dense", "sparse"])
+def copy_test_model(request: pytest.FixtureRequest) -> Model:
     """Small representative model used across copy tests."""
-    m: Model = Model()
+    m: Model = Model(sparse=request.param)
 
     lower: xr.DataArray = xr.DataArray(
         np.zeros((10, 10)), coords=[range(10), range(10)]
@@ -332,6 +342,7 @@ def test_model_copy_shallow(copy_test_model: Model) -> None:
     assert m.variables["x"].lower.values[0, 0] == 123.0
 
 
+@pytest.mark.parametrize("copy_test_model", [False], ids=["dense"], indirect=True)
 def test_model_deepcopy_protocol(copy_test_model: Model) -> None:
     """copy.deepcopy(model) dispatches to Model.__deepcopy__ and stays independent."""
     m = copy_test_model.copy(deep=True)
@@ -410,9 +421,16 @@ def test_copy_model_with_expressions(
     assert m.expressions["lin"].coeffs.values.flat[0] == original_coeff
 
 
+COPY_FNS: list[Callable[[Model], Model]] = [
+    lambda m: m.copy(),
+    pycopy.copy,
+    pycopy.deepcopy,
+]
+
+
 @pytest.mark.parametrize(
     "copy_fn",
-    [lambda m: m.copy(), pycopy.copy, pycopy.deepcopy],
+    COPY_FNS,
     ids=["copy", "shallowcopy", "deepcopy"],
 )
 def test_model_copy_preserves_quadratic_objective(

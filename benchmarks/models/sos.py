@@ -34,6 +34,7 @@ from benchmarks.registry import (
     TO_NETCDF,
     TO_XPRESS,
     BenchSpec,
+    new_model,
     register,
 )
 
@@ -48,7 +49,7 @@ def build_sos(n_gens: int) -> linopy.Model:
     cap = xr.DataArray(np.linspace(20.0, 100.0, _N_MODES), coords=[("mode", modes)])
     cost = xr.DataArray(np.linspace(1.0, 8.0, _N_MODES), coords=[("mode", modes)])
 
-    m = linopy.Model()
+    m = new_model()
     y = m.add_variables(
         lower=0,
         upper=float(cap.max()),

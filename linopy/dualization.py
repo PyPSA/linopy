@@ -448,7 +448,7 @@ def _add_dual_objective(
     ``m.constraints[con_name].dual`` after solving. The objective sense is
     flipped.
     """
-    dual_obj: LinearExpression = LinearExpression(None, m_dual)
+    dual_obj = LinearExpression.from_constant(m_dual, 0)
     sense = "max" if m.objective.sense == "min" else "min"
 
     for name, con in m.constraints.items():
@@ -459,7 +459,7 @@ def _add_dual_objective(
         rhs_masked = con.rhs.where(mask, 0)
         dual_obj += (rhs_masked * dual_vars[name]).sum()
 
-    logger.debug(f"Constructed dual objective with {len(dual_obj.coeffs)} terms.")
+    logger.debug(f"Constructed dual objective with {dual_obj.nterm} terms.")
     logger.debug("Adding dual objective to model.")
     m_dual.add_objective(dual_obj, sense=sense, overwrite=True)
 
@@ -542,7 +542,7 @@ def dualize(
     from linopy.model import Model
 
     m1 = m.copy()
-    m_dual = Model()
+    m_dual = Model(sparse=m.sparse)
 
     if not m1.variables:
         logger.warning("Primal model has no variables. Returning empty dual model.")

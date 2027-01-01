@@ -199,10 +199,12 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
     a mapping or a ``mathspec.Spec``.
 
     Labels are numbered after their dimension, parameters a ramp rising along
-    every dimension,
-    and each relation holds a row for every key tuple, each value column
+    every dimension, and a dimension with members lists every other
+    combination of their labels, those whose positions add up to an even
+    number, or every one under ``missing: refused``. An alias has no source,
+    and each mapping gives every label or tuple of its subject a label,
     cycling through the labels it maps into on its own stride, so that a sum
-    grouping by several columns reaches every group.
+    grouping by several mappings reaches every group.
 
     Raises
     ------
@@ -210,24 +212,58 @@ def synthetic_sources(spec: SpecLike, n: int = 3) -> dict[str, Any]:
         *spec* is none of these, such as a lowered ``Program``.
     """
     from linopy.spec.api import normalize_spec
+    from linopy.spec.attach import attach, mapping_key, mapping_rows, member_coords
 
     program = normalize_spec(spec)
 
-    sources: dict[str, Any] = {
-        dim: _labels(dim, decl.dtype, n) for dim, decl in program.dimensions.items()
+    declared = program.dimensions
+    labels = {
+        dim: _labels(dim, decl.dtype, n)
+        for dim, decl in declared.items()
+        if not decl.over and decl.alias is None
     }
-    for name, relation in program.relations.items():
-        labels = [sources[relation.dim(role)] for role in relation.key]
-        grid = pd.MultiIndex.from_product(labels, names=relation.key)
-        rows = grid.to_frame(index=False)
-        for j, role in enumerate(relation.values):
-            into = sources[relation.dim(role)].to_numpy()
-            turn = sum((1 + j * k) * np.asarray(c) for k, c in enumerate(grid.codes))
-            rows[role] = into[turn % len(into)]
-        sources[name] = rows
+    sources: dict[str, Any] = dict(labels)
+    for dim, decl in declared.items():
+        if decl.alias is not None:
+            labels[dim] = labels[decl.alias].rename(dim)
+    for dim, decl in declared.items():
+        if decl.over:
+            sources[dim] = _tuples(decl, labels)
+            labels[dim] = pd.RangeIndex(len(sources[dim]), name=dim)
+    tables = {dim: sources[dim] for dim, decl in declared.items() if decl.over}
+    for dim, table in program.dimension_tables.items():
+        mapped = program.mappings_of(dim)
+        if not mapped:
+            continue
+        rows = tables[dim] if dim in tables else labels[dim].to_frame(index=False)
+        over = declared[dim].over or (dim,)
+        codes = [pd.Index(labels[m]).get_indexer(rows[m]) for m in over]
+        for j, role in enumerate(mapped):
+            target = table.dim(role)
+            into = labels[target].to_numpy()
+            turn = sum((1 + j * k) * c for k, c in enumerate(codes))
+            values = into[turn % len(into)]
+            sources[mapping_key(dim, role)] = mapping_rows(
+                rows, role, target, values, tables
+            )
+    tuples = attach(program, sources).tuples
     for name, parameter in program.parameters.items():
-        sources[name] = _parameter(name, parameter, sources, n)
+        aux = member_coords(tuples, parameter.dims)
+        sources[name] = _parameter(name, parameter, labels, aux)
     return sources
+
+
+def _tuples(declared: ms.Dimension, labels: dict[str, pd.Index]) -> pd.DataFrame:
+    """
+    The tuples of a dimension with members: every other combination of their
+    labels, those whose positions add up to an even number, and every one
+    where it declares ``missing: refused``.
+    """
+    over = declared.over
+    grid = pd.MultiIndex.from_product([labels[m] for m in over], names=over)
+    if declared.missing == "refused":
+        return grid.to_frame(index=False)
+    return grid[sum(grid.codes) % 2 == 0].to_frame(index=False)
 
 
 def _labels(name: str, dtype: str | None, n: int) -> pd.Index:
@@ -240,10 +276,13 @@ def _labels(name: str, dtype: str | None, n: int) -> pd.Index:
 
 
 def _parameter(
-    name: str, declared: ms.Parameter, sources: dict[str, Any], n: int
+    name: str,
+    declared: ms.Parameter,
+    labels: dict[str, pd.Index],
+    aux: dict[str, tuple[str, np.ndarray]],
 ) -> Any:
     dims = declared.dims
-    shape = [n] * len(dims)
+    shape = [len(labels[d]) for d in dims]
     if declared.dtype == "bool":
         values: Any = np.ones(shape, dtype=bool)
     elif declared.dtype == "int":
@@ -256,4 +295,5 @@ def _parameter(
         values = np.array(1.0)
     if not dims:
         return values.item()
-    return xr.DataArray(values, coords={d: sources[d] for d in dims}, dims=list(dims))
+    coords = {d: labels[d] for d in dims}
+    return xr.DataArray(values, coords=coords | aux, dims=list(dims))

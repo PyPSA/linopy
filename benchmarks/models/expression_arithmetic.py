@@ -6,14 +6,14 @@ import numpy as np
 import xarray as xr
 
 import linopy
-from benchmarks.registry import BenchSpec, register
+from benchmarks.registry import BenchSpec, new_model, register
 
 SIZES = (10, 250)
 
 
 def build_expression_arithmetic(n: int) -> linopy.Model:
     """Build a model that exercises expression arithmetic heavily."""
-    m = linopy.Model()
+    m = new_model()
 
     # Variables on different dimensions to trigger broadcasting
     x = m.add_variables(coords=[range(n), range(n)], dims=["i", "j"], name="x")

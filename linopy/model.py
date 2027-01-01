@@ -11,6 +11,7 @@ import os
 import re
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
@@ -25,7 +26,6 @@ from numpy import inf
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
 from xarray import DataArray, Dataset
-from xarray.core.types import T_Chunks
 
 from linopy import solvers
 from linopy.alignment import (
@@ -110,6 +110,7 @@ from linopy.sos_reformulation import (
 )
 from linopy.store import DenseStore, Store, laid_on, on_cells, on_coords
 from linopy.types import (
+    Chunks,
     ConstantLike,
     ConstraintLike,
     ExpressionLike,
@@ -154,18 +155,25 @@ def _variables_on(
 ) -> tuple[Dataset, np.ndarray | None] | None:
     """
     The dataset of a variable laid out in numpy, with its mask as an array,
-    when ``coords`` labels every dim without auxiliary coordinates and each
-    bound, ``scaling`` and the mask is a number or a DataArray lying on them;
-    else None, for the aligning path.
+    when ``coords`` labels every dim with an index and each bound,
+    ``scaling`` and the mask is a number or a DataArray lying on them; else
+    None, for the aligning path. An ``xarray.Coordinates`` is the grid as it
+    is, its auxiliary coordinates and attrs kept.
     """
-    expected = _coords_to_dict(coords)
-    if not expected or not set(expected).isdisjoint(_VARIABLE_FIELDS):
+    if isinstance(coords, xr.Coordinates):
+        if set(coords.xindexes) != set(coords.dims):
+            return None
+        grid = coords
+    else:
+        expected = _coords_to_dict(coords)
+        if any(
+            isinstance(v, DataArray) and v.coords.keys() - v.dims
+            for v in expected.values()
+        ):
+            return None
+        grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
+    if not grid.dims or not set(grid).isdisjoint(_VARIABLE_FIELDS):
         return None
-    if any(
-        isinstance(v, DataArray) and v.coords.keys() - v.dims for v in expected.values()
-    ):
-        return None
-    grid = xr.Coordinates({str(d): _as_index(v) for d, v in expected.items()})
     like, dims = on_coords({}, grid), tuple(grid.dims)
     shape = tuple(grid.sizes[d] for d in dims)
 
@@ -219,7 +227,7 @@ class Model:
     _connameCounter: int
     _pwlCounter: int
     _blocks: DataArray | None
-    _chunk: T_Chunks
+    _chunk: Chunks | None
     _force_dim_names: bool
     _sparse: bool
     _set_names_in_solver_io: bool
@@ -280,11 +288,11 @@ class Model:
     def __init__(
         self,
         solver_dir: str | None = None,
-        chunk: T_Chunks = None,
+        chunk: Chunks | None = None,
         force_dim_names: bool = False,
         set_names_in_solver_io: bool = False,
         dtypes: Mapping[DtypeKey, type[np.signedinteger]] | None = None,
-        sparse: bool = False,
+        sparse: bool = True,
     ) -> None:
         """
         Initialize the linopy model.
@@ -297,7 +305,8 @@ class Model:
             directory.
         chunk : int, optional
             Chunksize used when assigning data, this can speed up large
-            programs while keeping memory-usage low. The default is None.
+            programs while keeping memory-usage low. Requires
+            ``sparse=False``. The default is None.
         force_dim_names : bool
             Whether assigned variables, constraints and data should always have
             custom dimension names, i.e. not matching dimension names "dim_0",
@@ -321,8 +330,9 @@ class Model:
             (``Model.store_cls``), from :meth:`Variable.to_linexpr` on:
             arithmetic, ``groupby(...).sum()``, ``@``/``dot`` and the
             constraint lhs held by ``add_constraints``. Variables stay dense.
-            Requires no ``chunk``. See :mod:`linopy.csr`. The default is
-            False.
+            ``Model(sparse=False)`` builds every expression on the dense
+            xarray store instead, which ``chunk`` requires. See
+            :mod:`linopy.csr`. The default is True.
 
         Returns
         -------
@@ -512,15 +522,21 @@ class Model:
             file name and is refused.
         sources : mapping or xarray.Dataset
             Data keyed by declared name. A dimension is a flat sequence of
-            unique labels. A parameter is a pandas or polars ``DataFrame``
-            with exactly one column per dimension and its values under its
-            own name, a ``DataArray`` over its dimensions, or one number if
-            it has none. A relation is a pandas or polars ``DataFrame`` with
-            exactly its declared columns. See :doc:`spec-data`.
+            unique labels, or a table with one column named for it. A
+            parameter is a pandas or polars ``DataFrame`` with exactly one
+            column per dimension and its values under its own name, a
+            ``DataArray`` over its dimensions, or one number if it has none.
+            A mapping is keyed ``<subject>.<mapping>`` and is a table with
+            the subject's column and the label each row maps to under the
+            mapping's name; a label without a row maps to nothing, which only
+            ``missing: absent`` admits. A table exporting the Arrow stream
+            interface, e.g. a pyarrow Table or a DuckDB relation, is read into
+            polars once. See :doc:`spec-data`.
         store : bool, default False
             Write the spec's parameters, unfilled with a missing row a NaN
-            hole, and its relations into ``model.parameters`` under their
-            declared names. They travel with the model through netcdf, and
+            hole, into ``model.parameters`` under their declared names, and
+            each member and mapping as the coordinate ``<dimension>.<column>``
+            along its dimension. They travel with the model through netcdf, and
             ``Model.from_spec(spec, model.parameters, store=True)`` rebuilds
             the model from them, edits included. An edit reaches the
             variables, constraints and objective only on that rebuild, while
@@ -549,7 +565,8 @@ class Model:
             ``(snapshot, store)``. Pass the same *dim_order* to
             :func:`linopy.spec.evaluate`.
         **model_kwargs
-            Passed to :class:`Model`, such as ``sparse=True``.
+            Passed to :class:`Model`, such as ``solver_dir``. The model is
+            always sparse, ``Model(sparse=True)``.
 
         Returns
         -------
@@ -559,6 +576,8 @@ class Model:
         ------
         ValueError
             If *spec* is a one-line ``str`` ending in ``.yaml`` or ``.yml``.
+        ValueError
+            If *model_kwargs* holds ``sparse=False``.
         linopy.spec.SpecDataError
             If the data does not fit the spec.
         KeyError
@@ -578,7 +597,11 @@ class Model:
         """
         from linopy.spec.api import build_into
 
-        model = cls(**model_kwargs)
+        if not model_kwargs.pop("sparse", True):
+            raise ValueError(
+                "Model.from_spec builds a sparse model only: drop sparse=False."
+            )
+        model = cls(sparse=True, **model_kwargs)
         build_into(model, spec, sources, store, expressions, rename, dim_order)
         return model
 
@@ -628,19 +651,22 @@ class Model:
             self._termination_condition = TerminationCondition[value].value
 
     @property
-    def chunk(self) -> T_Chunks:
+    def chunk(self) -> Chunks | None:
         """
         Chunk sizes of the model.
         """
         return self._chunk
 
     @chunk.setter
-    def chunk(self, value: T_Chunks) -> None:
+    def chunk(self, value: Chunks | None) -> None:
         """
         Set the chunk sizes of the model.
         """
         if value and self._sparse:
-            raise ValueError("A sparse model does not support `chunk`.")
+            raise ValueError(
+                "A sparse model does not support `chunk`: pass "
+                "`Model(sparse=False, chunk=...)`."
+            )
         self._chunk = value
 
     @property
@@ -667,7 +693,7 @@ class Model:
     def sparse(self) -> bool:
         """
         Whether the model is built on the sparse (CSR) path, set once by
-        ``Model(sparse=True)``.
+        ``Model(sparse=...)``.
         """
         return self._sparse
 
@@ -1533,7 +1559,9 @@ class Model:
             raise ValueError(f"binary_val must be 0 or 1, got {binary_val}.")
 
         name = self._resolve_constraint_name(name, prefix="indcon")
-        if sign is not None:
+        if isinstance(sign, str):
+            sign = maybe_replace_sign(sign)
+        elif sign is not None:
             sign = maybe_replace_signs(as_dataarray(sign))
 
         base = self._constraint_from_lhs(lhs, sign, rhs)
@@ -2154,7 +2182,9 @@ class Model:
             Existing environment passed to the solver (e.g. `gurobipy.Env`).
             Currently only in use for Gurobi. The default is None.
         sanitize_infinities : bool, optional
-            Whether to filter out constraints that are subject to `<= inf` or `>= -inf`.
+            Whether to leave constraint rows subject to `<= inf` or `>= -inf`
+            out of this solve. Their labels are kept, so the model is
+            unchanged afterwards, and their dual is NaN.
         slice_size : int, optional
             Size of the slice to use for writing the lp file. The slice size
             is used to split large variables and constraints into smaller
@@ -2283,10 +2313,12 @@ class Model:
             else:
                 solution_fn = self.get_solution_file()
 
-        with sos_reformulation_context(self, solver_name, reformulate_sos):
-            if sanitize_infinities:
-                self.constraints.sanitize_infinities()
-
+        with (
+            sos_reformulation_context(self, solver_name, reformulate_sos),
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext(),
+        ):
             try:
                 self.solver = None  # closes any previous solver
                 if io_api == "direct":
@@ -2599,7 +2631,10 @@ class Model:
         for _, var in self.variables.items():
             start, end = var.range
             values = primal[start:end].reshape(var.shape) / var.solver_scaling.values
-            var.solution = var.labels.copy(deep=False, data=values)
+            # Keep the label grid, but never serialize primals as integer labels.
+            primal_array = var.labels.copy(deep=False, data=values)
+            primal_array.encoding = {}
+            var.solution = primal_array
 
         if len(result.solution.dual):
             dual = result.solution.dual
@@ -2628,18 +2663,20 @@ class Model:
         # reset result
         self.reset_solution()
 
-        if sanitize_infinities:
-            self.constraints.sanitize_infinities()
+        with (
+            self.constraints.infinities_masked()
+            if sanitize_infinities
+            else nullcontext()
+        ):
+            self.objective._value = 0.0
+            self.status = "ok"
+            self.termination_condition = TerminationCondition.optimal.value
 
-        self.objective._value = 0.0
-        self.status = "ok"
-        self.termination_condition = TerminationCondition.optimal.value
+            for name, var in self.variables.items():
+                var.solution = xr.DataArray(0.0, var.coords)
 
-        for name, var in self.variables.items():
-            var.solution = xr.DataArray(0.0, var.coords)
-
-        for name, con in self.constraints.items():
-            con.dual = xr.DataArray(0.0, con.labels.coords)
+            for name, con in self.constraints.items():
+                con.dual = xr.DataArray(0.0, con.labels.coords)
 
         return "ok", "none"
 
