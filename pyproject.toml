@@ -94,7 +94,7 @@ benchmarks = [
     "pytest-benchmark==5.3.1",
     "pytest-benchmem[plot-static]==0.5.5",
     "pytest-memray==1.11.0",
-    "pytest-codspeed==5.0.4",
+    "pytest-codspeed==5.1.0",
 ]
 solvers = [
     "gurobipy",
