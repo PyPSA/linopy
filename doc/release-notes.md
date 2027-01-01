@@ -77,6 +77,7 @@ Install it with `pip install "linopy[spec]"` (Python >=3.12). The interface is n
 
 **Other features**
 
+- [`Slopes.to_breakpoints()`][linopy.piecewise.Slopes.to_breakpoints] accepts slopes and x-points with more than one entity dimension, e.g. snapshot and component, with a scalar or `DataArray` `y0` over those dimensions. Entity coordinates must match exactly; ragged curves use trailing NaN padding. ([\#1013](https://github.com/PyPSA/linopy/pull/1013))
 - `linopy.options["warn_on_absorbed_terms"] = True` emits an `AbsorbedTermsWarning` wherever an absent operand drops the present terms of another, e.g. in `p - r.reindex(unit=units)`. ([\#1135](https://github.com/PyPSA/linopy/issues/1135))
 - `Solver.from_file(name, problem_fn, options=...)` solves an existing LP/MPS file without a linopy model and leaves the file untouched. ([\#996](https://github.com/PyPSA/linopy/pull/996))
 - `Variable.drop_vars(names)` drops auxiliary coordinates of a variable, e.g. to resolve a conflicting coordinate, and keeps its labels and bounds. A dimension or data field such as `labels` cannot be dropped. ([\#1235](https://github.com/PyPSA/linopy/issues/1235))
