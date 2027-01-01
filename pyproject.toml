@@ -87,7 +87,7 @@ benchmarks = [
     "numpy==2.4.6",
     "scipy==1.17.1",
     "xarray==2026.9.0",
-    "pandas==3.1.0",
+    "pandas==3.1.2",
     "polars==1.44.2",
     "dask==2026.11.0",
     "pytest==9.2.0",
