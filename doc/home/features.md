@@ -37,8 +37,8 @@ flexible data-handling features:
 
 ## Comparison with other tools
 
-linopy formulates models faster and with less memory than most Python
-modelling frameworks. See the [benchmark](../user-guide/benchmark.md) and the
+On large models, linopy spends less time outside the solver than the other
+modelling tools we tested, and it is among the leanest in memory. See the [benchmark](../user-guide/benchmark.md) and the
 [syntax comparison](../user-guide/syntax.md) for details.
 
-![Performance benchmark](../user-guide/benchmark_resource-overhead.png)
+![Time spent outside the solver on an energy dispatch LP, eight modelling tools](../user-guide/benchmark-overhead-teaser.svg)

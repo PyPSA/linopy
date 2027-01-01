@@ -8,8 +8,8 @@ The suite is a set of `pytest-benchmark` tests driven by a model registry.
 **CodSpeed** measures them in CI (walltime on dedicated runners, memory on every
 PR); locally you just run `pytest`.
 
-> `benchmark/` (singular) is the legacy external-framework suite.
-> `benchmarks/` (plural) is this internal suite.
+> To compare linopy with other modelling tools, see [`comparison/`](comparison/README.md).
+> It is a separate project; `pytest` and CI do not run it.
 
 ## Layout
 

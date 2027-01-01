@@ -46,6 +46,7 @@ from linopy.constants import (
     PWL_SELECT_SUFFIX,
     SEGMENT_DIM,
     SIGNS,
+    TERM_DIM,
     _warn_evolving_api,
     sign_replace_dict,
 )
@@ -1151,6 +1152,12 @@ def add_piecewise_formulation(
         ``active=0``, all auxiliary variables are forced to zero.
         Not supported with ``method="lp"``.
 
+        A continuous gate in ``[0, 1]`` (e.g. a relaxed commitment status)
+        scales the curve with the share that is on: the tuples lie on
+        ``active * f(x / active)``.  This holds for ``method="incremental"``
+        and ``method="sos2"``.  Disjunctive curves (``segments(...)``) need
+        a binary gate; a fractional one makes the model infeasible.
+
         ``active`` must cover the formulation's full coordinate.  A
         *partial* gate — one defined over only a subset of the coordinate's
         labels, or carrying masked entries — is rejected.  Pad it
@@ -1707,6 +1714,33 @@ def _add_sos2(
     _add_links(model, name, links, weighted)
 
 
+def _is_binary_gate(model: Model, active: LinearExpression) -> bool:
+    """
+    Whether ``active`` takes only the values 0 and 1.
+
+    True if every cell is a single binary variable with coefficient 1 and no
+    constant, or a constant 0 or 1 (e.g. from ``fillna(1)``). Anything else,
+    such as a continuous variable or a sum of binaries, counts as fractional.
+    """
+    is_binary = np.zeros(model._xCounter + 1, dtype=bool)
+    for name in model.variables.binaries:
+        labels = model.variables[name].labels.values
+        is_binary[labels[labels >= 0]] = True
+
+    data = active.data.transpose(..., TERM_DIM)
+    vars_, coeffs, const = data.vars.values, data.coeffs.values, data.const.values
+    live = (vars_ >= 0) & (coeffs != 0)
+    n_live = live.sum(axis=-1)
+    constant_cell = (n_live == 0) & np.isin(const, (0, 1))
+    variable_cell = (
+        (n_live == 1)
+        & (const == 0)
+        & (np.where(live, coeffs, 0).sum(axis=-1) == 1)
+        & (live & is_binary[np.where(live, vars_, -1)]).any(axis=-1)
+    )
+    return bool((constant_cell | variable_cell).all())
+
+
 def _add_incremental(
     model: Model,
     name: str,
@@ -1776,8 +1810,16 @@ def _add_incremental(
         binary_hi = binary_var.isel(
             {piece_dim: slice(1, None)}, drop=True
         ).assign_coords({piece_dim: delta_lo.coords[piece_dim]})
+        # Piece k+1 opens only once piece k is filled up to the gate, so a
+        # fractional ``active`` scales the whole curve (#1211). A binary gate
+        # keeps the tighter row ``z[k+1] <= delta[k]``.
+        filled: Variable | LinearExpression
+        if active is None or _is_binary_gate(model, active):
+            filled = delta_lo
+        else:
+            filled = delta_lo + (1 - active)
         model.add_constraints(
-            binary_hi <= delta_lo, name=f"{name}{PWL_BINARY_ORDER_SUFFIX}"
+            binary_hi <= filled, name=f"{name}{PWL_BINARY_ORDER_SUFFIX}"
         )
 
     def weighted(bp: DataArray) -> LinearExpression:

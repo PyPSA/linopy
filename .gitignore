@@ -20,6 +20,7 @@ paper/
 monkeytype.sqlite3
 .github/copilot-instructions.md
 uv.lock
+!benchmarks/comparison/**/uv.lock
 *.pyc
 
 
@@ -34,16 +35,6 @@ venv.bak/
 
 # Benchmarks (new pytest-benchmark suite)
 .benchmarks/
-
-# Benchmarks (old Snakemake suite in benchmark/)
-benchmark/*.pdf
-benchmark/benchmarks
-benchmark/.snakemake
-benchmark/gurobi.log
-benchmark/notebooks/.ipynb_checkpoints
-benchmark/scripts/__pycache__
-benchmark/scripts/benchmarks-pypsa-eur/__pycache__
-benchmark/scripts/leftovers/
 
 # Benchmarks (internal suite): regenerable .ipynb viewing artifacts
 benchmarks/walkthrough.ipynb

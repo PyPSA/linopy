@@ -1129,6 +1129,8 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
     ------
     TypeError
         A variable mixes values of different types, e.g. ``str`` and ``int``.
+    ValueError
+        A variable named ``<name>__categories`` already exists.
     """
     encoded = ds.copy()
     for name, arr in _not_indexes(ds):
@@ -1146,7 +1148,10 @@ def _encode_objects(ds: xr.Dataset) -> xr.Dataset:
             attrs=arr.attrs | {CODED_ATTR: "object"},
         )
         if len(categories):
-            encoded[f"{name}{CATEGORIES_SUFFIX}"] = (
+            table = f"{name}{CATEGORIES_SUFFIX}"
+            if table in ds.variables:
+                raise ValueError(f"Cannot write '{name}': '{table}' already exists.")
+            encoded[table] = (
                 f"{name}{CATEGORY_DIM_SUFFIX}",
                 np.asarray(categories.tolist()),
             )
